@@ -1,13 +1,31 @@
 /**
- * Cross-Browser WebExtensions Adapter
+ * Cross-Browser WebExtensions Adapter (V1.1)
  *
- * Abstracts lifecycle and API differences across:
- * - Chrome / Chromium (MV3 ephemeral service worker, callback/promise chrome.*)
- * - Firefox / Firefox ESR (MV2/MV3 event page background scripts, browser.* promises)
- * - Vitest / Node test environments (in-memory fallback adapter)
+ * Fixes V1.0 P0/P1 issues:
+ * 1. Navigation Commit Race: `navigateTabAndWait` attaches `onUpdated` BEFORE or alongside
+ *    `tabs.update` and verifies URL transition / loading->complete cycle so reused tabs
+ *    NEVER return the stale DOM of the previous page.
+ * 2. Intentional Tab Close Tracking: distinguishes operator/engine Pause/Stop tab cleanup
+ *    (`TabClosedError` with `reason = 'intentional_cleanup' | 'external_close'`) from crashes.
  */
 
 export type BrowserKind = 'chrome' | 'firefox' | 'chromium' | 'mock';
+
+export class TabClosedError extends Error {
+  public readonly tabId: number;
+  public readonly intentional: boolean;
+
+  constructor(tabId: number, intentional: boolean) {
+    super(
+      intentional
+        ? `Scanner tab ${tabId} closed cleanly during stop/pause cleanup`
+        : `Scanner tab ${tabId} was closed externally before completing load`
+    );
+    this.name = 'TabClosedError';
+    this.tabId = tabId;
+    this.intentional = intentional;
+  }
+}
 
 export interface TabInfo {
   id: number;
@@ -42,9 +60,18 @@ export interface BrowserAdapter {
   // Tabs API
   createTab(url: string, active?: boolean): Promise<TabInfo>;
   updateTab(tabId: number, url: string): Promise<TabInfo>;
+  navigateTabAndWait(
+    tabId: number | null,
+    targetUrl: string,
+    options: { active: boolean; timeoutMs: number }
+  ): Promise<TabInfo>;
   getTab(tabId: number): Promise<TabInfo | null>;
-  closeTab(tabId: number): Promise<void>;
-  waitForTabComplete(tabId: number, timeoutMs: number): Promise<TabInfo>;
+  closeTab(tabId: number, intentional?: boolean): Promise<void>;
+  waitForTabComplete(
+    tabId: number,
+    timeoutMs: number,
+    options?: { previousUrl?: string | null; requireNavigationCommit?: boolean }
+  ): Promise<TabInfo>;
   openExtensionPage(relativePath: string): Promise<void>;
 
   // Messaging API
@@ -63,11 +90,11 @@ export interface BrowserAdapter {
   getAllAlarms(): Promise<AlarmInfo[]>;
   onAlarm(handler: (alarm: AlarmInfo) => void | Promise<void>): () => void;
 
-  // Lightweight KV Storage (small metadata/theme only; large data uses IndexedDB)
+  // Lightweight KV Storage
   getLocalStorage<T>(key: string): Promise<T | undefined>;
   setLocalStorage<T>(key: string, value: T): Promise<void>;
 
-  // Downloads API (Chrome data/blob URL differences vs Firefox Blob URL)
+  // Downloads API
   downloadFile(options: DownloadOptions): Promise<number>;
 
   // Permissions & Native Messaging
@@ -82,7 +109,6 @@ export interface BrowserAdapter {
   onInstalled(handler: (reason: string) => void | Promise<void>): void;
 }
 
-// Helper to detect raw WebExtension namespace safely (requires active extension runtime.id)
 function getRawApi(): typeof chrome | undefined {
   const g = globalThis as unknown as {
     browser?: typeof chrome;
@@ -129,12 +155,10 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-/**
- * Production WebExtensions adapter handling Chrome MV3 SW & Firefox Background differences.
- */
 export class WebExtBrowserAdapter implements BrowserAdapter {
   public readonly kind: BrowserKind;
   public readonly isServiceWorker: boolean;
+  private readonly intentionallyClosingTabs = new Set<number>();
 
   constructor() {
     this.kind = detectBrowserKind();
@@ -170,6 +194,32 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
     };
   }
 
+  async navigateTabAndWait(
+    tabId: number | null,
+    targetUrl: string,
+    options: { active: boolean; timeoutMs: number }
+  ): Promise<TabInfo> {
+    if (tabId !== null) {
+      const existing = await this.getTab(tabId);
+      if (existing) {
+        const prevUrl = existing.url ?? null;
+        // Start listening BEFORE awaiting load so fast transitions aren't missed
+        const waitPromise = this.waitForTabComplete(tabId, options.timeoutMs, {
+          previousUrl: prevUrl,
+          requireNavigationCommit: true,
+        });
+        await this.updateTab(tabId, targetUrl);
+        return waitPromise;
+      }
+    }
+
+    const created = await this.createTab(targetUrl, options.active);
+    return this.waitForTabComplete(created.id, options.timeoutMs, {
+      previousUrl: 'about:blank',
+      requireNavigationCommit: false,
+    });
+  }
+
   async getTab(tabId: number): Promise<TabInfo | null> {
     try {
       const tab = await this.api.tabs.get(tabId);
@@ -180,22 +230,43 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
     }
   }
 
-  async closeTab(tabId: number): Promise<void> {
+  async closeTab(tabId: number, intentional = true): Promise<void> {
+    if (intentional) {
+      this.intentionallyClosingTabs.add(tabId);
+    }
     try {
       await this.api.tabs.remove(tabId);
     } catch {
-      // Ignore if tab was already closed by user or crash
+      // Ignore if tab was already closed
+    } finally {
+      setTimeout(() => {
+        this.intentionallyClosingTabs.delete(tabId);
+      }, 2000);
     }
   }
 
-  async waitForTabComplete(tabId: number, timeoutMs: number): Promise<TabInfo> {
-    const existing = await this.getTab(tabId);
-    if (existing?.status === 'complete' && existing.url && !existing.url.startsWith('about:blank')) {
-      return existing;
+  async waitForTabComplete(
+    tabId: number,
+    timeoutMs: number,
+    options?: { previousUrl?: string | null; requireNavigationCommit?: boolean }
+  ): Promise<TabInfo> {
+    const requireCommit = options?.requireNavigationCommit ?? false;
+    const previousUrl = options?.previousUrl ?? null;
+
+    if (!requireCommit) {
+      const existing = await this.getTab(tabId);
+      if (
+        existing?.status === 'complete' &&
+        existing.url &&
+        !existing.url.startsWith('about:blank')
+      ) {
+        return existing;
+      }
     }
 
     return new Promise<TabInfo>((resolve, reject) => {
       let settled = false;
+      let sawLoadingOrUrlChange = !requireCommit;
 
       const cleanup = () => {
         if (settled) return;
@@ -211,9 +282,22 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
         tab: chrome.tabs.Tab
       ) => {
         if (updatedTabId !== tabId) return;
-        if (changeInfo.status === 'complete' || tab.status === 'complete') {
-          const currentUrl = tab.url ?? changeInfo.url ?? '';
-          if (currentUrl === 'about:blank') return;
+
+        if (changeInfo.status === 'loading' || (changeInfo.url && changeInfo.url !== previousUrl)) {
+          sawLoadingOrUrlChange = true;
+        }
+
+        const currentUrl = tab.url ?? changeInfo.url ?? '';
+        if (currentUrl && previousUrl && currentUrl !== previousUrl) {
+          sawLoadingOrUrlChange = true;
+        }
+
+        if (
+          sawLoadingOrUrlChange &&
+          (changeInfo.status === 'complete' || tab.status === 'complete') &&
+          currentUrl &&
+          !currentUrl.startsWith('about:blank')
+        ) {
           cleanup();
           resolve({
             id: tabId,
@@ -226,13 +310,20 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
 
       const onRemoved = (removedTabId: number) => {
         if (removedTabId !== tabId) return;
+        const wasIntentional = this.intentionallyClosingTabs.has(tabId);
         cleanup();
-        reject(new Error(`Scan tab ${tabId} was closed before completing load`));
+        reject(new TabClosedError(tabId, wasIntentional));
       };
 
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
+        // One final check in case same-URL reload finished without firing url diff
+        const latest = await this.getTab(tabId);
         cleanup();
-        reject(new Error(`Timed out waiting ${timeoutMs}ms for tab ${tabId} to load`));
+        if (latest?.status === 'complete' && latest.url && !latest.url.startsWith('about:blank') && sawLoadingOrUrlChange) {
+          resolve(latest);
+          return;
+        }
+        reject(new Error(`Timed out waiting ${timeoutMs}ms for tab ${tabId} navigation to complete`));
       }, timeoutMs);
 
       this.api.tabs.onUpdated.addListener(onUpdated);
@@ -264,6 +355,10 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
         })
         .catch((err: unknown) => {
           clearTimeout(timer);
+          if (this.intentionallyClosingTabs.has(tabId)) {
+            reject(new TabClosedError(tabId, true));
+            return;
+          }
           reject(err instanceof Error ? err : new Error(String(err)));
         });
     });
@@ -299,7 +394,7 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
               error: err instanceof Error ? err.message : String(err),
             })
           );
-        return true; // Required in Chrome MV3 to keep message channel open for async response
+        return true;
       }
 
       if (result !== undefined) {
@@ -352,8 +447,6 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
   }
 
   async downloadFile(options: DownloadOptions): Promise<number> {
-    // Chrome MV3 Service Workers do NOT support URL.createObjectURL!
-    // Firefox background scripts DO support URL.createObjectURL and reject huge data: URLs.
     let downloadUrl: string;
     let shouldRevoke = false;
 
@@ -365,13 +458,12 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
     }
 
     try {
-      const downloadId = await this.api.downloads.download({
+      return await this.api.downloads.download({
         url: downloadUrl,
         filename: options.filename,
         saveAs: options.saveAs ?? false,
         conflictAction: options.conflictAction ?? 'uniquify',
       });
-      return downloadId;
     } finally {
       if (shouldRevoke) {
         setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
@@ -412,7 +504,7 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
 }
 
 /**
- * In-memory MockBrowserAdapter for deterministic unit/integration testing & benchmarks.
+ * Deterministic MockBrowserAdapter for unit/integration/chaos testing.
  */
 export class MockBrowserAdapter implements BrowserAdapter {
   public readonly kind: BrowserKind = 'mock';
@@ -426,6 +518,7 @@ export class MockBrowserAdapter implements BrowserAdapter {
   public downloads: Array<{ id: number; filename: string; size: number; mime: string }> = [];
 
   private tabMessageHandler?: (tabId: number, url: string, message: unknown) => Promise<unknown>;
+  private simulateExternalCloseOnNextNav = false;
   private runtimeHandlers = new Set<
     (message: unknown, sender: { tabId?: number; url?: string }) => Promise<unknown> | unknown
   >();
@@ -435,6 +528,10 @@ export class MockBrowserAdapter implements BrowserAdapter {
     responder: (tabId: number, url: string, message: unknown) => Promise<unknown>
   ): void {
     this.tabMessageHandler = responder;
+  }
+
+  simulateExternalTabCloseOnce(): void {
+    this.simulateExternalCloseOnNextNav = true;
   }
 
   async triggerAlarm(name: string): Promise<void> {
@@ -457,17 +554,33 @@ export class MockBrowserAdapter implements BrowserAdapter {
     return tab;
   }
 
+  async navigateTabAndWait(
+    tabId: number | null,
+    targetUrl: string,
+    options: { active: boolean; timeoutMs: number }
+  ): Promise<TabInfo> {
+    if (this.simulateExternalCloseOnNextNav) {
+      this.simulateExternalCloseOnNextNav = false;
+      if (tabId !== null) this.tabs.delete(tabId);
+      throw new TabClosedError(tabId ?? 999, false);
+    }
+    if (tabId !== null && this.tabs.has(tabId)) {
+      return this.updateTab(tabId, targetUrl);
+    }
+    return this.createTab(targetUrl, options.active);
+  }
+
   async getTab(tabId: number): Promise<TabInfo | null> {
     return this.tabs.get(tabId) ?? null;
   }
 
-  async closeTab(tabId: number): Promise<void> {
+  async closeTab(tabId: number, _intentional = true): Promise<void> {
     this.tabs.delete(tabId);
   }
 
   async waitForTabComplete(tabId: number, _timeoutMs: number): Promise<TabInfo> {
     const tab = this.tabs.get(tabId);
-    if (!tab) throw new Error(`Tab ${tabId} does not exist`);
+    if (!tab) throw new TabClosedError(tabId, false);
     return { ...tab, status: 'complete' };
   }
 
@@ -477,7 +590,7 @@ export class MockBrowserAdapter implements BrowserAdapter {
 
   async sendTabMessage<TReq, TRes>(tabId: number, message: TReq): Promise<TRes> {
     const tab = this.tabs.get(tabId);
-    if (!tab) throw new Error(`Tab ${tabId} not found`);
+    if (!tab) throw new TabClosedError(tabId, false);
     if (!this.tabMessageHandler) {
       throw new Error('No mock tab responder configured');
     }
@@ -505,7 +618,8 @@ export class MockBrowserAdapter implements BrowserAdapter {
 
   async createAlarm(name: string, options: CreateAlarmOptions): Promise<void> {
     const scheduledTime =
-      options.when ?? Date.now() + (options.delayInMinutes ?? options.periodInMinutes ?? 1) * 60_000;
+      options.when ??
+      Date.now() + (options.delayInMinutes ?? options.periodInMinutes ?? 1) * 60_000;
     this.alarms.set(name, {
       name,
       scheduledTime,

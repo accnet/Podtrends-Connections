@@ -4,10 +4,14 @@ import {
   EXTRACTOR_VERSION,
   SCHEMA_VERSION,
   type AdObservation,
+  type ExtractionOutcome,
+  type PageDiagnostics,
   type SortMode,
   type SourceType,
+  type SyncStatus,
 } from '../types/schemas';
 import { getReportDateAndHour, nowUtcIso } from '../utils/time';
+import { analyzePagination } from './pagination';
 import { detectPageSafetySignal, type SafetyCheckResult } from './safety-detector';
 import {
   evaluateListingCard,
@@ -16,12 +20,15 @@ import {
 } from './strategies';
 
 export interface ExtractionContext {
-  pageUrl: string;
+  pageUrl: string; // Expected target URL
+  actualUrl?: string; // Actual loaded tab URL (detects redirects)
   categoryId: string;
   categoryName: string;
   sourceType?: SourceType;
   sortMode?: SortMode;
   pageNumber?: number;
+  previousPageSignature?: string | null;
+  defaultSyncStatus?: SyncStatus;
   market: string;
   runId: string;
   taskId: string;
@@ -32,7 +39,9 @@ export interface ExtractionContext {
 
 export interface PageExtractionResult {
   extractor_version: string;
+  outcome: ExtractionOutcome;
   safety: SafetyCheckResult;
+  diagnostics: PageDiagnostics;
   total_cards: number;
   ads_count: number;
   organic_count: number;
@@ -44,50 +53,241 @@ export interface PageExtractionResult {
   duration_ms: number;
 }
 
-function detectNextPage(doc: Document, currentPage: number): boolean {
-  const paginationNav = doc.querySelector(
-    'nav[aria-label*="Pagination" i], [data-clg-id="WtPagination"], .wt-action-group'
-  );
-  if (!paginationNav) {
-    // Fallback: look for any anchor explicitly pointing to page = currentPage + 1
-    return Boolean(doc.querySelector(`a[href*="page=${currentPage + 1}"]`));
-  }
-
-  const nextPageLink = paginationNav.querySelector(`a[href*="page=${currentPage + 1}"]`);
-  if (nextPageLink && !nextPageLink.classList.contains('wt-is-disabled')) {
-    return true;
-  }
-
-  const nextButtons = Array.from(paginationNav.querySelectorAll('a[href]'));
-  for (const btn of nextButtons) {
-    const text = (btn.textContent ?? '').trim().toLowerCase();
-    const aria = (btn.getAttribute('aria-label') ?? '').toLowerCase();
-    if (
-      (text.includes('next') || aria.includes('next')) &&
-      !btn.classList.contains('wt-is-disabled') &&
-      btn.getAttribute('aria-disabled') !== 'true'
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
 /**
- * Extracts verified advertised listings from an Etsy search/category/market Document.
+ * Extracts verified advertised listings from an Etsy Search, Category, Subcategory, or Market Document
+ * with full Page Identity verification and explicit ExtractionOutcome classification.
  */
 export function extractAdsFromDocument(
   doc: Document,
   ctx: ExtractionContext
 ): PageExtractionResult {
   const t0 = performance.now();
-  const safety = detectPageSafetySignal(doc);
+  const expectedUrl = ctx.pageUrl;
+  const actualUrl = ctx.actualUrl ?? ctx.pageUrl;
+  const parsedExpected = parseEtsyUrl(expectedUrl);
+  const expectedPage = ctx.pageNumber ?? parsedExpected.pageNumber;
 
-  if (safety.blocked) {
+  try {
+    const safety = detectPageSafetySignal(doc);
+
+    if (safety.blocked) {
+      const outcome: ExtractionOutcome = safety.isCaptcha
+        ? 'CAPTCHA_DETECTED'
+        : 'ACCESS_RESTRICTED';
+
+      const diagnostics: PageDiagnostics = {
+        expected_url: expectedUrl,
+        actual_url: actualUrl,
+        expected_page: expectedPage,
+        detected_page: null,
+        page_identity_verified: false,
+        redirected_to_page_one: false,
+        repeated_content_detected: false,
+        page_signature: '',
+        total_cards: 0,
+        confirmed_ads: 0,
+        organic_cards: 0,
+        unknown_cards: 0,
+        has_next_page: false,
+        max_detected_page: null,
+        extractor_version: EXTRACTOR_VERSION,
+        outcome,
+        error_reason: safety.message,
+      };
+
+      return {
+        extractor_version: EXTRACTOR_VERSION,
+        outcome,
+        safety,
+        diagnostics,
+        total_cards: 0,
+        ads_count: 0,
+        organic_count: 0,
+        unknown_count: 0,
+        has_next_page: false,
+        is_empty_results: false,
+        observations: [],
+        cards: [],
+        duration_ms: Math.max(0, performance.now() - t0),
+      };
+    }
+
+    const sourceType = ctx.sourceType ?? parsedExpected.sourceType;
+    const sortMode = ctx.sortMode ?? parsedExpected.sortMode;
+    const observedAt = ctx.observedAt ?? nowUtcIso();
+    const syncStatus: SyncStatus = ctx.defaultSyncStatus ?? 'local_only';
+    const { reportDate, reportHour } = getReportDateAndHour(
+      observedAt,
+      ctx.reportingTimezone
+    );
+
+    const cardElements = findListingCardElements(doc);
+    const cards: ExtractedCardResult[] = [];
+    const candidateObservations: AdObservation[] = [];
+
+    let adPosition = 0;
+    let organicCount = 0;
+    let unknownCount = 0;
+
+    const seenSlotSignature = new Set<string>();
+
+    cardElements.forEach((el, index) => {
+      const position = index + 1;
+      const evaluated = evaluateListingCard(el, position);
+      cards.push(evaluated);
+
+      if (evaluated.classification === 'ad' && evaluated.listing_id && evaluated.evidence) {
+        const slotKey = `${evaluated.listing_id}:${evaluated.evidence}:${position}`;
+        if (seenSlotSignature.has(slotKey)) return;
+        seenSlotSignature.add(slotKey);
+
+        adPosition += 1;
+        const idempotencyKey = `${ctx.runId}:${ctx.taskId}:${evaluated.listing_id}:${position}`;
+
+        const obs = AdObservationSchema.parse({
+          schema_version: SCHEMA_VERSION,
+          idempotency_key: idempotencyKey,
+          listing_id: evaluated.listing_id,
+          listing_url: evaluated.listing_url!,
+          source_type: sourceType,
+          category_id: ctx.categoryId,
+          category_name: ctx.categoryName,
+          source_url: actualUrl,
+          sort_mode: sortMode,
+          page_number: expectedPage,
+          position,
+          ad_position: adPosition,
+          is_ad: true,
+          ad_detection_evidence: evaluated.evidence,
+          observed_at: observedAt,
+          report_date: reportDate,
+          report_hour: reportHour,
+          market: ctx.market,
+          run_id: ctx.runId,
+          task_id: ctx.taskId,
+          collector_id: ctx.collectorId,
+          extractor_version: EXTRACTOR_VERSION,
+          title: evaluated.title,
+          shop_id: evaluated.shop_id,
+          shop_name: evaluated.shop_name,
+          price_text: evaluated.price_text,
+          image_url: evaluated.image_url,
+          sync_status: syncStatus,
+        });
+
+        candidateObservations.push(obs);
+      } else if (evaluated.classification === 'organic') {
+        organicCount += 1;
+      } else {
+        unknownCount += 1;
+      }
+    });
+
+    const bodyText = (doc.body?.textContent ?? '').toLowerCase();
+    const isEmptyResults =
+      cardElements.length === 0 &&
+      (bodyText.includes("we couldn't find any results") ||
+        bodyText.includes('no results found') ||
+        bodyText.includes('0 results') ||
+        Boolean(doc.querySelector('[data-empty-results], [data-search-empty-results]')));
+
+    const cardListingIds = cards
+      .map((c) => c.listing_id)
+      .filter((id): id is string => Boolean(id));
+
+    const pagination = analyzePagination({
+      doc,
+      expectedPage,
+      actualUrl,
+      cardListingIds,
+      previousPageSignature: ctx.previousPageSignature,
+    });
+
+    // Determine explicit ExtractionOutcome
+    let outcome: ExtractionOutcome;
+    let errorReason: string | null = null;
+    let committedObservations: AdObservation[] = [];
+
+    if (!pagination.pageIdentityVerified) {
+      // CRITICAL P0 RULE: Never commit observations if page identity failed (e.g. redirected to page 1 or stale repeated DOM!)
+      outcome = 'INVALID_PAGE';
+      errorReason = pagination.mismatchReason ?? 'Page identity verification failed';
+      committedObservations = [];
+    } else if (cardElements.length === 0 && !isEmptyResults) {
+      // DOM had 0 listing cards AND no explicit empty-results banner -> incomplete render / skeleton
+      outcome = 'INCOMPLETE_RENDER';
+      errorReason = 'No listing cards or empty-results marker found in rendered DOM';
+      committedObservations = [];
+    } else if (candidateObservations.length > 0) {
+      outcome = 'SUCCESS_WITH_ADS';
+      committedObservations = candidateObservations;
+    } else {
+      outcome = 'SUCCESS_ZERO_ADS';
+      committedObservations = [];
+    }
+
+    const diagnostics: PageDiagnostics = {
+      expected_url: expectedUrl,
+      actual_url: actualUrl,
+      expected_page: expectedPage,
+      detected_page: pagination.detectedPage,
+      page_identity_verified: pagination.pageIdentityVerified,
+      redirected_to_page_one: pagination.redirectedToPageOne,
+      repeated_content_detected: pagination.repeatedContentDetected,
+      page_signature: pagination.pageSignature,
+      total_cards: cardElements.length,
+      confirmed_ads: committedObservations.length,
+      organic_cards: organicCount,
+      unknown_cards: unknownCount,
+      has_next_page: pagination.hasNextPage,
+      max_detected_page: pagination.maxDetectedPage,
+      extractor_version: EXTRACTOR_VERSION,
+      outcome,
+      error_reason: errorReason,
+    };
+
     return {
       extractor_version: EXTRACTOR_VERSION,
+      outcome,
       safety,
+      diagnostics,
+      total_cards: cardElements.length,
+      ads_count: committedObservations.length,
+      organic_count: organicCount,
+      unknown_count: unknownCount,
+      has_next_page: pagination.hasNextPage,
+      is_empty_results: isEmptyResults,
+      observations: committedObservations,
+      cards,
+      duration_ms: Math.max(0, performance.now() - t0),
+    };
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const diagnostics: PageDiagnostics = {
+      expected_url: expectedUrl,
+      actual_url: actualUrl,
+      expected_page: expectedPage,
+      detected_page: null,
+      page_identity_verified: false,
+      redirected_to_page_one: false,
+      repeated_content_detected: false,
+      page_signature: '',
+      total_cards: 0,
+      confirmed_ads: 0,
+      organic_cards: 0,
+      unknown_cards: 0,
+      has_next_page: false,
+      max_detected_page: null,
+      extractor_version: EXTRACTOR_VERSION,
+      outcome: 'EXTRACTOR_ERROR',
+      error_reason: errMsg,
+    };
+
+    return {
+      extractor_version: EXTRACTOR_VERSION,
+      outcome: 'EXTRACTOR_ERROR',
+      safety: { blocked: false, isCaptcha: false, code: null, message: null },
+      diagnostics,
       total_cards: 0,
       ads_count: 0,
       organic_count: 0,
@@ -99,99 +299,4 @@ export function extractAdsFromDocument(
       duration_ms: Math.max(0, performance.now() - t0),
     };
   }
-
-  const parsedUrl = parseEtsyUrl(ctx.pageUrl);
-  const sourceType = ctx.sourceType ?? parsedUrl.sourceType;
-  const sortMode = ctx.sortMode ?? parsedUrl.sortMode;
-  const pageNumber = ctx.pageNumber ?? parsedUrl.pageNumber;
-  const observedAt = ctx.observedAt ?? nowUtcIso();
-  const { reportDate, reportHour } = getReportDateAndHour(
-    observedAt,
-    ctx.reportingTimezone
-  );
-
-  const cardElements = findListingCardElements(doc);
-  const cards: ExtractedCardResult[] = [];
-  const observations: AdObservation[] = [];
-
-  let adPosition = 0;
-  let organicCount = 0;
-  let unknownCount = 0;
-
-  // Deduplicate identical card slots rendered twice in responsive mobile/desktop wrappers on same DOM
-  const seenSlotSignature = new Set<string>();
-
-  cardElements.forEach((el, index) => {
-    const position = index + 1;
-    const evaluated = evaluateListingCard(el, position);
-    cards.push(evaluated);
-
-    if (evaluated.classification === 'ad' && evaluated.listing_id && evaluated.evidence) {
-      const slotKey = `${evaluated.listing_id}:${evaluated.evidence}:${position}`;
-      if (seenSlotSignature.has(slotKey)) return;
-      seenSlotSignature.add(slotKey);
-
-      adPosition += 1;
-      const idempotencyKey = `${ctx.runId}:${ctx.taskId}:${evaluated.listing_id}:${position}`;
-
-      const obs = AdObservationSchema.parse({
-        schema_version: SCHEMA_VERSION,
-        idempotency_key: idempotencyKey,
-        listing_id: evaluated.listing_id,
-        listing_url: evaluated.listing_url!,
-        source_type: sourceType,
-        category_id: ctx.categoryId,
-        category_name: ctx.categoryName,
-        source_url: ctx.pageUrl,
-        sort_mode: sortMode,
-        page_number: pageNumber,
-        position,
-        ad_position: adPosition,
-        is_ad: true,
-        ad_detection_evidence: evaluated.evidence,
-        observed_at: observedAt,
-        report_date: reportDate,
-        report_hour: reportHour,
-        market: ctx.market,
-        run_id: ctx.runId,
-        task_id: ctx.taskId,
-        collector_id: ctx.collectorId,
-        extractor_version: EXTRACTOR_VERSION,
-        title: evaluated.title,
-        shop_id: evaluated.shop_id,
-        shop_name: evaluated.shop_name,
-        price_text: evaluated.price_text,
-        sync_status: 'pending',
-      });
-
-      observations.push(obs);
-    } else if (evaluated.classification === 'organic') {
-      organicCount += 1;
-    } else {
-      unknownCount += 1;
-    }
-  });
-
-  const bodyText = (doc.body?.textContent ?? '').toLowerCase();
-  const isEmptyResults =
-    cardElements.length === 0 &&
-    (bodyText.includes("we couldn't find any results") ||
-      bodyText.includes('no results found') ||
-      Boolean(doc.querySelector('[data-empty-results]')));
-
-  const hasNextPage = cardElements.length > 0 && detectNextPage(doc, pageNumber);
-
-  return {
-    extractor_version: EXTRACTOR_VERSION,
-    safety,
-    total_cards: cardElements.length,
-    ads_count: observations.length,
-    organic_count: organicCount,
-    unknown_count: unknownCount,
-    has_next_page: hasNextPage,
-    is_empty_results: isEmptyResults,
-    observations,
-    cards,
-    duration_ms: Math.max(0, performance.now() - t0),
-  };
 }

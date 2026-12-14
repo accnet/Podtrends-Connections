@@ -7,17 +7,17 @@ export type SafetyBlockCode =
 
 export interface SafetyCheckResult {
   blocked: boolean;
+  isCaptcha: boolean;
   code: SafetyBlockCode | null;
   message: string | null;
 }
 
 /**
  * Passively inspects a rendered document for CAPTCHA challenges, anti-bot gates,
- * HTTP 429/403 blocks, or access restrictions (Section 20 Compliance & Safety).
+ * HTTP 429/403 blocks, or access restrictions.
  * Never attempts to solve, click, or bypass any gate.
  */
 export function detectPageSafetySignal(doc: Document): SafetyCheckResult {
-  // 1. Check known CAPTCHA / challenge iframes & containers
   const captchaSelectors = [
     'iframe[src*="captcha.com"]',
     'iframe[src*="captcha-delivery.com"]',
@@ -34,30 +34,34 @@ export function detectPageSafetySignal(doc: Document): SafetyCheckResult {
     if (doc.querySelector(sel)) {
       return {
         blocked: true,
+        isCaptcha: true,
         code: 'CAPTCHA_DETECTED',
-        message: `Detected anti-bot/CAPTCHA challenge element (${sel}). Collection paused immediately.`,
+        message: `Detected anti-bot/CAPTCHA challenge element (${sel}). Collection halted immediately.`,
       };
     }
   }
 
   const titleText = (doc.title ?? '').trim().toLowerCase();
-  const bodyText = (doc.body?.textContent ?? '').slice(0, 4000).toLowerCase();
+  const bodyText = (doc.body?.textContent ?? '').slice(0, 5000).toLowerCase();
   const hasListingCards = Boolean(
-    doc.querySelector('[data-listing-id], .v2-listing-card, a[href*="/listing/"]')
+    doc.querySelector(
+      '[data-listing-id], .v2-listing-card, [data-behat-listing-card], a[href*="/listing/"]'
+    )
   );
 
-  // Only flag text-based block pages when normal listing cards are absent
   if (!hasListingCards) {
     if (
       titleText.includes('verify you are a human') ||
       titleText.includes('pardon our interruption') ||
       bodyText.includes('please verify you are a human') ||
-      bodyText.includes('complete the security check')
+      bodyText.includes('complete the security check') ||
+      bodyText.includes('enable javascript and cookies to continue')
     ) {
       return {
         blocked: true,
+        isCaptcha: true,
         code: 'CAPTCHA_DETECTED',
-        message: 'Security verification / human check page detected. Collection paused.',
+        message: 'Security verification / human check page detected. Collection halted.',
       };
     }
 
@@ -70,8 +74,9 @@ export function detectPageSafetySignal(doc: Document): SafetyCheckResult {
     ) {
       return {
         blocked: true,
+        isCaptcha: false,
         code: 'HTTP_429_RATE_LIMIT',
-        message: 'HTTP 429 Too Many Requests detected. Pausing collector to respect rate limits.',
+        message: 'HTTP 429 Too Many Requests detected. Collection halted to respect rate limits.',
       };
     }
 
@@ -79,18 +84,33 @@ export function detectPageSafetySignal(doc: Document): SafetyCheckResult {
       titleText.includes('403 forbidden') ||
       titleText.includes('access denied') ||
       bodyText.includes('access is temporarily restricted') ||
-      bodyText.includes('ip address has been blocked')
+      bodyText.includes('ip address has been blocked') ||
+      bodyText.includes('you have been blocked')
     ) {
       return {
         blocked: true,
+        isCaptcha: false,
         code: 'HTTP_403_FORBIDDEN',
-        message: 'HTTP 403 / Access Denied page detected. Pausing collector.',
+        message: 'HTTP 403 / Access Denied page detected. Collection halted.',
+      };
+    }
+
+    if (
+      (titleText.includes('sign in') || bodyText.includes('sign in to continue')) &&
+      !bodyText.includes('search')
+    ) {
+      return {
+        blocked: true,
+        isCaptcha: false,
+        code: 'AUTH_WALL',
+        message: 'Mandatory authentication wall detected. Collection halted.',
       };
     }
   }
 
   return {
     blocked: false,
+    isCaptcha: false,
     code: null,
     message: null,
   };

@@ -1,0 +1,60 @@
+{
+  "generated_at": "2026-12-14T16:17:02.722Z",
+  "environment": {
+    "node": "v22.23.3",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "extractor_benchmark": {
+    "pages_tested": 200,
+    "cards_per_page": 64,
+    "ads_per_page": 16,
+    "avg_processing_ms": 40.75,
+    "p50_latency_ms": 39.05,
+    "p95_latency_ms": 48.73,
+    "expected_ads": 3200,
+    "detected_ads": 3200,
+    "false_positives": 0,
+    "accuracy_pct": 100
+  },
+  "sort_mode_analysis": {
+    "relevancy_unique_per_5_pages": 72,
+    "most_recent_unique_per_5_pages": 70,
+    "most_recent_overlap_with_relevancy_pct": 40,
+    "top_reviews_overlap_with_relevancy_pct": 94.4,
+    "lowest_price_overlap_with_relevancy_pct": 85.9,
+    "marginal_new_ads_from_reviews_after_rel_and_recent": 0,
+    "recommendation": "Keep Relevancy (70%) + Most Recent (30%) enabled; keep Top Reviews, Lowest Price, and Highest Price disabled by default because >85% of their ad auction slots duplicate Relevancy + Most Recent."
+  },
+  "soak_simulation": {
+    "pages_ingested": 1250,
+    "raw_observations": 20000,
+    "unique_ads_collected": 13264,
+    "duplicate_ads": 6736,
+    "duplicate_rate_pct": 33.68,
+    "ingestion_total_ms": 1443,
+    "ingestion_obs_per_sec": 13862,
+    "memory_heap_start_mb": 108.31,
+    "memory_heap_mid_mb": 76.28,
+    "memory_heap_end_mb": 113.72,
+    "indexeddb_counts": {
+      "scan_targets": 0,
+      "scan_tasks": 0,
+      "scan_runs": 0,
+      "ad_observations": 20000,
+      "master_listings": 13264,
+      "daily_unique_listings": 13264,
+      "sync_queue": 0,
+      "error_logs": 0,
+      "pending_sync_observations": 20000
+    }
+  },
+  "throughput_feasibility_analysis": {
+    "assumed_polite_page_cycle_sec": 6.8,
+    "max_pages_per_day_single_browser": 12705,
+    "observed_unique_yield_ratio": 0.663,
+    "projected_raw_ads_24h_continuous": 203280,
+    "recommended_safe_daily_unique_range_single_node": "5,000 - 18,000 unique ads/day",
+    "target_40k_unique_assessment": "40,000 raw ads (~2,500 pages, ~4.7h active scan time at 6.8s/page) is technically achievable on a single node, but 40,000 UNIQUE ads/day requires ~4,200-5,500 pages due to 35-55% cross-page/round ad auction overlap, which increases HTTP 429 / CAPTCHA risk on a single browser session. Recommended V1 target per single node: 5,000-15,000 unique ads/day."
+  }
+}

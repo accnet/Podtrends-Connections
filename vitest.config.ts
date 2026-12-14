@@ -11,7 +11,15 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./tests/setup.ts'],
-    include: ['tests/**/*.test.ts'],
+    include: ['tests/**/*.test.{ts,tsx}'],
     testTimeout: 20000,
+    deps: {
+      optimizer: {
+        web: {
+          enabled: true,
+          include: ['lucide-react'],
+        },
+      },
+    },
   },
 });

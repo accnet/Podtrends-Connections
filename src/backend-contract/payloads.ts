@@ -1,7 +1,13 @@
 import { z } from 'zod';
 import { AdObservationSchema, ScanRunSchema } from '../types/schemas';
 
-export const API_CONTRACT_VERSION = '2026-12-01' as const;
+export const API_CONTRACT_VERSION = '2026-12-15' as const;
+
+export const RejectedBatchItemSchema = z.object({
+  idempotency_key: z.string(),
+  reason: z.string(),
+});
+export type RejectedBatchItem = z.infer<typeof RejectedBatchItemSchema>;
 
 /**
  * POST /api/collectors/etsy/ads/observations/batch
@@ -24,6 +30,7 @@ export const ObservationBatchUploadResponseSchema = z.object({
   idempotency_key: z.string(),
   accepted_count: z.number().int().nonnegative(),
   deduped_count: z.number().int().nonnegative(),
+  rejected_items: z.array(RejectedBatchItemSchema).default([]),
   unique_listing_ids: z.number().int().nonnegative(),
   queued_for_bulk_refresh: z.number().int().nonnegative(),
   skipped_fresh_snapshots: z.number().int().nonnegative(),

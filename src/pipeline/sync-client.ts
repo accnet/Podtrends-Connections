@@ -14,6 +14,7 @@ import {
   getRuntimeState,
   getScanRun,
   getSettings,
+  promoteLocalOnlyToReadyForSync,
   saveRuntimeState,
   saveScanRun,
 } from '../storage/repositories';
@@ -23,12 +24,12 @@ import { generateId, getTodayReportDate, nowUtcIso } from '../utils/time';
 export type FetchLike = typeof fetch;
 
 /**
- * Section 16: Offline-Resilient Batch Sync Client
+ * Section 15: V1.1 Offline-Resilient Batch Sync Client
  *
- * - Chunks unsynced observations respecting BOTH `sync_batch_size` and `sync_max_payload_kb`.
- * - Persists `SyncBatch` checkpoints in IndexedDB before network transmission.
- * - Uses deterministic `Idempotency-Key` headers so retries after network drops never duplicate backend data.
- * - Marks observations as `synced` ONLY after validated 2xx acknowledgement from backend.
+ * - Distinguishes `local_only`, `ready_to_sync`, `queued`, `uploading`, `synced`, `retry_scheduled`, and `failed`.
+ * - Never marks `local_only` observations as failed sync backlog when Backend Sync is disabled.
+ * - Supports Partial Batch Success (`ack.rejected_items`) without re-uploading already accepted items.
+ * - Enforces bounded retry count (`settings.sync_max_retries`) with exponential backoff.
  */
 export class BackendSyncClient {
   private isSyncing = false;
@@ -52,27 +53,43 @@ export class BackendSyncClient {
 
   async syncPendingObservations(): Promise<{
     syncedObservations: number;
+    rejectedObservations: number;
     batchesProcessed: number;
     failedBatches: number;
   }> {
     if (this.isSyncing) {
-      return { syncedObservations: 0, batchesProcessed: 0, failedBatches: 0 };
+      return {
+        syncedObservations: 0,
+        rejectedObservations: 0,
+        batchesProcessed: 0,
+        failedBatches: 0,
+      };
     }
 
     const settings = await getSettings();
     if (!settings.backend_enabled || !settings.backend_base_url.trim()) {
-      return { syncedObservations: 0, batchesProcessed: 0, failedBatches: 0 };
+      return {
+        syncedObservations: 0,
+        rejectedObservations: 0,
+        batchesProcessed: 0,
+        failedBatches: 0,
+      };
     }
 
     this.isSyncing = true;
     let syncedObservations = 0;
+    let rejectedObservations = 0;
     let batchesProcessed = 0;
     let failedBatches = 0;
 
     try {
+      // Promote any local_only / legacy pending observations now that backend is enabled
+      await promoteLocalOnlyToReadyForSync();
+
       await this.enqueueUnbatchedObservations(
         settings.sync_batch_size,
-        settings.sync_max_payload_kb * 1024
+        settings.sync_max_payload_kb * 1024,
+        settings.sync_max_retries
       );
 
       const db = await getDb();
@@ -81,7 +98,12 @@ export class BackendSyncClient {
       const readyBatches = allBatches
         .filter(
           (b) =>
-            (b.status === 'pending' || b.status === 'failed') && b.next_retry_at <= now
+            (b.status === 'pending' ||
+              b.status === 'queued' ||
+              b.status === 'retry_scheduled' ||
+              b.status === 'failed') &&
+            b.attempt_count < (b.max_attempts ?? settings.sync_max_retries) &&
+            b.next_retry_at <= now
         )
         .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
@@ -101,11 +123,21 @@ export class BackendSyncClient {
           continue;
         }
 
-        await db.put('sync_queue', {
+        // Transition batch & items to `uploading`
+        const nextAttempt = batch.attempt_count + 1;
+        const preTx = db.transaction(['ad_observations', 'sync_queue'], 'readwrite');
+        for (const obs of observations) {
+          await preTx.objectStore('ad_observations').put({
+            ...obs,
+            sync_status: 'uploading',
+          });
+        }
+        await preTx.objectStore('sync_queue').put({
           ...batch,
-          status: 'in_flight',
-          attempt_count: batch.attempt_count + 1,
+          status: 'uploading',
+          attempt_count: nextAttempt,
         });
+        await preTx.done;
 
         const payload: ObservationBatchUploadRequest = {
           api_version: API_CONTRACT_VERSION,
@@ -140,56 +172,98 @@ export class BackendSyncClient {
             throw new Error('Backend returned ok=false');
           }
 
-          // Atomically mark observations, master listings, and sync batch as synced
+          const rejectedMap = new Map(
+            ack.rejected_items.map((r) => [r.idempotency_key, r.reason])
+          );
+
+          const acceptedKeys: string[] = [];
+          const rejectedKeys: string[] = [];
+
           const tx = db.transaction(
             ['ad_observations', 'master_listings', 'sync_queue'],
             'readwrite'
           );
           for (const obs of observations) {
-            await tx.objectStore('ad_observations').put({
-              ...obs,
-              sync_status: 'synced',
-            });
-            const master = await tx.objectStore('master_listings').get(obs.listing_id);
-            if (master) {
-              await tx.objectStore('master_listings').put({
-                ...master,
+            const rejectReason = rejectedMap.get(obs.idempotency_key);
+            if (rejectReason) {
+              rejectedKeys.push(obs.idempotency_key);
+              await tx.objectStore('ad_observations').put({
+                ...obs,
+                sync_status: 'failed',
+              });
+            } else {
+              acceptedKeys.push(obs.idempotency_key);
+              await tx.objectStore('ad_observations').put({
+                ...obs,
                 sync_status: 'synced',
               });
+              const master = await tx.objectStore('master_listings').get(obs.listing_id);
+              if (master) {
+                await tx.objectStore('master_listings').put({
+                  ...master,
+                  sync_status: 'synced',
+                });
+              }
             }
           }
+
+          const batchFinalStatus =
+            rejectedKeys.length === 0
+              ? 'synced'
+              : acceptedKeys.length > 0
+                ? 'partial'
+                : 'failed';
+
           await tx.objectStore('sync_queue').put({
             ...batch,
-            status: 'synced',
-            attempt_count: batch.attempt_count + 1,
-            last_error: null,
+            status: batchFinalStatus,
+            attempt_count: nextAttempt,
+            accepted_keys: [...(batch.accepted_keys ?? []), ...acceptedKeys],
+            rejected_keys: rejectedKeys,
+            last_error:
+              rejectedKeys.length > 0
+                ? `${rejectedKeys.length} item(s) rejected by backend validation`
+                : null,
           });
           await tx.done;
 
-          syncedObservations += observations.length;
+          syncedObservations += acceptedKeys.length;
+          rejectedObservations += rejectedKeys.length;
           batchesProcessed += 1;
           await saveRuntimeState({ last_sync_at: nowUtcIso() });
         } catch (err: unknown) {
           failedBatches += 1;
           const errMsg = err instanceof Error ? err.message : String(err);
-          const backoffSeconds = Math.min(1800, Math.pow(2, batch.attempt_count + 1) * 15);
-          const nextRetry = new Date(Date.now() + backoffSeconds * 1000).toISOString();
+          const maxAttempts = batch.max_attempts ?? settings.sync_max_retries;
+          const exhausted = nextAttempt >= maxAttempts;
 
-          await db.put('sync_queue', {
+          const backoffSeconds = Math.min(1800, Math.pow(2, nextAttempt) * 15);
+          const nextRetry = new Date(Date.now() + backoffSeconds * 1000).toISOString();
+          const nextObsStatus = exhausted ? 'failed' : 'retry_scheduled';
+          const nextBatchStatus = exhausted ? 'failed' : 'retry_scheduled';
+
+          const errTx = db.transaction(['ad_observations', 'sync_queue'], 'readwrite');
+          for (const obs of observations) {
+            await errTx.objectStore('ad_observations').put({
+              ...obs,
+              sync_status: nextObsStatus,
+            });
+          }
+          await errTx.objectStore('sync_queue').put({
             ...batch,
-            status: 'failed',
-            attempt_count: batch.attempt_count + 1,
+            status: nextBatchStatus,
+            attempt_count: nextAttempt,
             next_retry_at: nextRetry,
             last_error: errMsg,
           });
+          await errTx.done;
 
           await appendLog(
-            'warn',
+            exhausted ? 'error' : 'warn',
             'sync',
-            'BATCH_SYNC_RETRY',
-            `Batch ${batch.batch_id} sync failed (${errMsg}); retry scheduled at ${nextRetry}`
+            exhausted ? 'BATCH_SYNC_FAILED' : 'BATCH_SYNC_RETRY',
+            `Batch ${batch.batch_id} sync ${exhausted ? 'exhausted retries' : 'scheduled retry'} (${errMsg})`
           );
-          // Break early on network/backend outage so remaining batches stay queued cleanly
           break;
         }
       }
@@ -197,7 +271,12 @@ export class BackendSyncClient {
       this.isSyncing = false;
     }
 
-    return { syncedObservations, batchesProcessed, failedBatches };
+    return {
+      syncedObservations,
+      rejectedObservations,
+      batchesProcessed,
+      failedBatches,
+    };
   }
 
   async syncCompletedRun(runId: string): Promise<boolean> {
@@ -258,7 +337,7 @@ export class BackendSyncClient {
       active_run_id: state.active_run_id,
       pending_sync_count: pendingSync,
       daily_unique_ads: dailyStats.daily_unique_ads,
-      pages_scanned_today: dailyStats.pages_scanned,
+      pages_scanned_today: dailyStats.valid_pages,
       sent_at: nowUtcIso(),
     };
 
@@ -279,7 +358,8 @@ export class BackendSyncClient {
 
   private async enqueueUnbatchedObservations(
     maxBatchItems: number,
-    maxPayloadBytes: number
+    maxPayloadBytes: number,
+    maxRetries: number
   ): Promise<void> {
     const db = await getDb();
     const existingBatches = await db.getAll('sync_queue');
@@ -293,50 +373,60 @@ export class BackendSyncClient {
       }
     }
 
-    const pendingObs = await db.getAllFromIndex(
+    const readyObs = await db.getAllFromIndex(
       'ad_observations',
       'by_sync_status',
-      'pending'
+      'ready_to_sync'
     );
-    const unbatched = pendingObs.filter((o) => !alreadyQueuedKeys.has(o.idempotency_key));
+    const unbatched = readyObs.filter((o) => !alreadyQueuedKeys.has(o.idempotency_key));
     if (unbatched.length === 0) return;
 
-    const tx = db.transaction('sync_queue', 'readwrite');
-    let currentKeys: string[] = [];
+    const tx = db.transaction(['sync_queue', 'ad_observations'], 'readwrite');
+    let currentObs: AdObservation[] = [];
     let currentBytes = 256;
 
     const flushBatch = async () => {
-      if (currentKeys.length === 0) return;
-      const firstKey = currentKeys[0]!;
-      const lastKey = currentKeys[currentKeys.length - 1]!;
-      const deterministicIdem = `idem_${currentKeys.length}_${firstKey}_${lastKey}`;
+      if (currentObs.length === 0) return;
+      const keys = currentObs.map((o) => o.idempotency_key);
+      const firstKey = keys[0]!;
+      const lastKey = keys[keys.length - 1]!;
+      const deterministicIdem = `idem_${keys.length}_${firstKey}_${lastKey}`;
       const now = nowUtcIso();
       const batch: SyncBatch = {
         batch_id: generateId('bat'),
         idempotency_key: deterministicIdem,
         payload_type: 'observations',
-        observation_keys: currentKeys,
+        observation_keys: keys,
+        accepted_keys: [],
+        rejected_keys: [],
         run_id: null,
-        status: 'pending',
+        status: 'queued',
         attempt_count: 0,
+        max_attempts: maxRetries,
         created_at: now,
         next_retry_at: now,
         last_error: null,
       };
-      await tx.store.put(batch);
-      currentKeys = [];
+      await tx.objectStore('sync_queue').put(batch);
+      for (const o of currentObs) {
+        await tx.objectStore('ad_observations').put({
+          ...o,
+          sync_status: 'queued',
+        });
+      }
+      currentObs = [];
       currentBytes = 256;
     };
 
     for (const obs of unbatched) {
       const approxSize = JSON.stringify(obs).length + 2;
       if (
-        currentKeys.length >= maxBatchItems ||
-        (currentKeys.length > 0 && currentBytes + approxSize > maxPayloadBytes)
+        currentObs.length >= maxBatchItems ||
+        (currentObs.length > 0 && currentBytes + approxSize > maxPayloadBytes)
       ) {
         await flushBatch();
       }
-      currentKeys.push(obs.idempotency_key);
+      currentObs.push(obs);
       currentBytes += approxSize;
     }
 

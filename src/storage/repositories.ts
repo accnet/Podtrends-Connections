@@ -7,15 +7,18 @@ import {
   type EngineRuntimeState,
   type LogLevel,
   type MasterListing,
+  type ScanJob,
   type ScanRun,
   type ScanTarget,
+  type ScanTargetInput,
   type ScanTask,
+  type SkipReason,
   type SyncBatch,
   type TaskStatus,
 } from '../types/schemas';
 import { buildDefaultScanTargets } from '../categories/default-targets';
 import { generateId, nowUtcIso } from '../utils/time';
-import { getDb } from './db';
+import { createEmptyDailyRollup, getDb } from './db';
 
 const SETTINGS_KV_KEY = 'collector_settings';
 const RUNTIME_STATE_KV_KEY = 'engine_runtime_state';
@@ -30,16 +33,22 @@ export function createDefaultRuntimeState(): EngineRuntimeState {
   return {
     status: 'idle',
     active_run_id: null,
+    active_runner_token: null,
     current_round: 0,
+    current_job_id: null,
     current_task_id: null,
     current_category_name: null,
     scanner_tab_id: null,
     consecutive_errors: 0,
+    safety_lock_active: false,
+    safety_lock_code: null,
     safety_block_reason: null,
+    safety_locked_at: null,
     last_heartbeat_at: null,
     last_sync_at: null,
     last_export_at: null,
     last_error: null,
+    last_warning: null,
     updated_at: nowUtcIso(),
   };
 }
@@ -72,6 +81,7 @@ export async function saveSettings(
     ? CollectorSettingsSchema.safeParse(existingRec.value).data ?? createDefaultSettings()
     : createDefaultSettings();
 
+  const wasBackendEnabled = current.backend_enabled;
   const merged = CollectorSettingsSchema.parse({
     ...current,
     ...partial,
@@ -82,7 +92,55 @@ export async function saveSettings(
     value: merged,
     updated_at: nowUtcIso(),
   });
+
+  // If operator just turned ON Backend Sync, promote `local_only` / legacy `pending` records to `ready_to_sync`
+  if (!wasBackendEnabled && merged.backend_enabled) {
+    await promoteLocalOnlyToReadyForSync();
+  }
+
   return merged;
+}
+
+export async function promoteLocalOnlyToReadyForSync(): Promise<number> {
+  const db = await getDb();
+  const tx = db.transaction(['ad_observations', 'master_listings'], 'readwrite');
+  const obsStore = tx.objectStore('ad_observations');
+  const obsIdx = obsStore.index('by_sync_status');
+
+  let promoted = 0;
+  for (const st of ['local_only', 'pending'] as const) {
+    const matchingObs = await obsIdx.getAll(st);
+    for (const obs of matchingObs) {
+      await obsStore.put({ ...obs, sync_status: 'ready_to_sync' });
+      promoted++;
+    }
+  }
+
+  const mStore = tx.objectStore('master_listings');
+  const mIdx = mStore.index('by_sync_status');
+  for (const st of ['local_only', 'pending'] as const) {
+    const matchingMasters = await mIdx.getAll(st);
+    for (const m of matchingMasters) {
+      await mStore.put({ ...m, sync_status: 'ready_to_sync' });
+    }
+  }
+
+  await tx.done;
+  return promoted;
+}
+
+function normalizeRawRuntimeState(raw?: Partial<EngineRuntimeState> | null): EngineRuntimeState {
+  const defaults = createDefaultRuntimeState();
+  if (!raw || typeof raw !== 'object') {
+    return defaults;
+  }
+  const isLegacySafety = raw.status === 'paused_safety' || raw.status === 'safety_paused';
+  return {
+    ...defaults,
+    ...raw,
+    status: raw.status === 'paused_safety' ? 'safety_paused' : (raw.status ?? 'idle'),
+    safety_lock_active: raw.safety_lock_active ?? isLegacySafety,
+  };
 }
 
 export async function getRuntimeState(): Promise<EngineRuntimeState> {
@@ -90,27 +148,26 @@ export async function getRuntimeState(): Promise<EngineRuntimeState> {
   const rec = await db.get('kv_state', RUNTIME_STATE_KV_KEY);
   if (!rec || typeof rec.value !== 'object' || rec.value === null) {
     const initial = createDefaultRuntimeState();
-    await saveRuntimeState(initial);
+    await db.put('kv_state', {
+      key: RUNTIME_STATE_KV_KEY,
+      value: initial,
+      updated_at: initial.updated_at,
+    });
     return initial;
   }
-  return {
-    ...createDefaultRuntimeState(),
-    ...(rec.value as Partial<EngineRuntimeState>),
-  };
+  return normalizeRawRuntimeState(rec.value as Partial<EngineRuntimeState>);
 }
 
 export async function saveRuntimeState(
   partial: Partial<EngineRuntimeState>
 ): Promise<EngineRuntimeState> {
   const db = await getDb();
-  const existing = await db.get('kv_state', RUNTIME_STATE_KV_KEY);
-  const base =
-    existing && typeof existing.value === 'object' && existing.value !== null
-      ? { ...createDefaultRuntimeState(), ...(existing.value as Partial<EngineRuntimeState>) }
-      : createDefaultRuntimeState();
-
+  const rec = await db.get('kv_state', RUNTIME_STATE_KV_KEY);
+  const existing = normalizeRawRuntimeState(
+    rec && typeof rec.value === 'object' ? (rec.value as Partial<EngineRuntimeState>) : null
+  );
   const updated: EngineRuntimeState = {
-    ...base,
+    ...existing,
     ...partial,
     updated_at: nowUtcIso(),
   };
@@ -144,14 +201,61 @@ export async function ensureSeedScanTargets(): Promise<ScanTarget[]> {
 export async function getAllScanTargets(): Promise<ScanTarget[]> {
   const db = await getDb();
   const list = await db.getAll('scan_targets');
-  return list.sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name));
+  return list
+    .map((t) => ScanTargetSchema.parse(t))
+    .sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name));
 }
 
-export async function upsertScanTarget(target: ScanTarget): Promise<ScanTarget> {
-  const validated = ScanTargetSchema.parse(target);
+export async function upsertScanTarget(target: ScanTargetInput): Promise<ScanTarget> {
   const db = await getDb();
+  const existing = await db.get('scan_targets', target.id);
+  let resolvedPages: number;
+  if (
+    target.configured_max_pages !== undefined &&
+    existing &&
+    target.configured_max_pages === (existing.configured_max_pages ?? existing.max_pages) &&
+    target.max_pages !== undefined &&
+    target.max_pages !== existing.max_pages
+  ) {
+    resolvedPages = target.max_pages;
+  } else {
+    resolvedPages = target.configured_max_pages ?? target.max_pages ?? 5;
+  }
+  const normalizedInput: ScanTargetInput = {
+    ...target,
+    configured_max_pages: resolvedPages,
+    max_pages: resolvedPages,
+  };
+  const validated = ScanTargetSchema.parse(normalizedInput);
   await db.put('scan_targets', validated);
   return validated;
+}
+
+export async function bulkUpdateScanTargets(
+  ids: string[],
+  patch: Partial<Pick<ScanTarget, 'enabled' | 'configured_max_pages' | 'priority' | 'scan_mode'>>
+): Promise<number> {
+  if (ids.length === 0) return 0;
+  const db = await getDb();
+  const tx = db.transaction('scan_targets', 'readwrite');
+  let updated = 0;
+
+  for (const id of ids) {
+    const existing = await tx.store.get(id);
+    if (!existing) continue;
+    const nextPages = patch.configured_max_pages ?? existing.configured_max_pages ?? existing.max_pages;
+    const next = ScanTargetSchema.parse({
+      ...existing,
+      ...patch,
+      max_pages: nextPages,
+      configured_max_pages: nextPages,
+    });
+    await tx.store.put(next);
+    updated++;
+  }
+
+  await tx.done;
+  return updated;
 }
 
 export async function deleteScanTarget(id: string): Promise<void> {
@@ -189,8 +293,33 @@ export async function importScanTargets(
 }
 
 // ==========================================
-// Persistent Task Queue Repository
+// Parent Scan Jobs & Lazy Task Queue Repository
 // ==========================================
+
+export async function saveScanJobs(jobs: ScanJob[]): Promise<void> {
+  if (jobs.length === 0) return;
+  const db = await getDb();
+  const tx = db.transaction('scan_jobs', 'readwrite');
+  for (const job of jobs) {
+    await tx.store.put(job);
+  }
+  await tx.done;
+}
+
+export async function updateScanJob(job: ScanJob): Promise<void> {
+  const db = await getDb();
+  await db.put('scan_jobs', { ...job, updated_at: nowUtcIso() });
+}
+
+export async function getScanJob(jobId: string): Promise<ScanJob | undefined> {
+  const db = await getDb();
+  return db.get('scan_jobs', jobId);
+}
+
+export async function getJobsForRun(runId: string): Promise<ScanJob[]> {
+  const db = await getDb();
+  return db.getAllFromIndex('scan_jobs', 'by_run_id', runId);
+}
 
 export async function enqueueScanTasks(tasks: ScanTask[]): Promise<number> {
   if (tasks.length === 0) return 0;
@@ -202,7 +331,9 @@ export async function enqueueScanTasks(tasks: ScanTask[]): Promise<number> {
   for (const task of tasks) {
     const existing = await sigIndex.getAll(task.dedupe_signature);
     const hasActiveDuplicate = existing.some(
-      (e) => e.run_id === task.run_id && (e.status === 'pending' || e.status === 'running')
+      (e) =>
+        e.run_id === task.run_id &&
+        (e.status === 'pending' || e.status === 'running' || e.status === 'completed')
     );
     if (!hasActiveDuplicate) {
       await tx.store.put(task);
@@ -214,11 +345,7 @@ export async function enqueueScanTasks(tasks: ScanTask[]): Promise<number> {
   return added;
 }
 
-/**
- * Fetches only the highest-priority pending task using IndexedDB cursor/index
- * without holding the entire queue in memory.
- */
-export async function claimNextPendingTask(): Promise<ScanTask | null> {
+export async function claimNextPendingTask(runId?: string | null): Promise<ScanTask | null> {
   const db = await getDb();
   const tx = db.transaction('scan_tasks', 'readwrite');
   const statusIdx = tx.store.index('by_status');
@@ -227,12 +354,15 @@ export async function claimNextPendingTask(): Promise<ScanTask | null> {
   let bestTask: ScanTask | null = null;
   while (cursor) {
     const candidate = cursor.value;
-    if (
-      !bestTask ||
-      candidate.priority > bestTask.priority ||
-      (candidate.priority === bestTask.priority && candidate.page_number < bestTask.page_number)
-    ) {
-      bestTask = candidate;
+    if (!runId || candidate.run_id === runId) {
+      if (
+        !bestTask ||
+        candidate.priority > bestTask.priority ||
+        (candidate.priority === bestTask.priority &&
+          candidate.page_number < bestTask.page_number)
+      ) {
+        bestTask = candidate;
+      }
     }
     cursor = await cursor.continue();
   }
@@ -258,9 +388,15 @@ export async function updateScanTask(task: ScanTask): Promise<void> {
   await db.put('scan_tasks', task);
 }
 
+/**
+ * Queries scan tasks with smart default filtering (hides bulk skipped/completed clutter when `activeFocusOnly` is true)
+ * and cursor pagination.
+ */
 export async function getScanTasks(options?: {
   status?: TaskStatus;
   runId?: string;
+  activeFocusOnly?: boolean;
+  offset?: number;
   limit?: number;
 }): Promise<ScanTask[]> {
   const db = await getDb();
@@ -270,20 +406,43 @@ export async function getScanTasks(options?: {
     results = await db.getAllFromIndex('scan_tasks', 'by_status', options.status);
   } else if (options?.runId) {
     results = await db.getAllFromIndex('scan_tasks', 'by_run_id', options.runId);
+  } else if (options?.activeFocusOnly) {
+    const [running, pending, failed, safetyPaused, paused] = await Promise.all([
+      db.getAllFromIndex('scan_tasks', 'by_status', 'running'),
+      db.getAllFromIndex('scan_tasks', 'by_status', 'pending'),
+      db.getAllFromIndex('scan_tasks', 'by_status', 'failed'),
+      db.getAllFromIndex('scan_tasks', 'by_status', 'safety_paused'),
+      db.getAllFromIndex('scan_tasks', 'by_status', 'paused'),
+    ]);
+    results = [...running, ...pending, ...failed, ...safetyPaused, ...paused];
   } else {
     results = await db.getAll('scan_tasks');
   }
 
+  const statusOrder: Record<string, number> = {
+    running: 0,
+    safety_paused: 1,
+    failed: 2,
+    pending: 3,
+    paused: 4,
+    completed: 5,
+    skipped: 6,
+  };
+
   results.sort((a, b) => {
-    if (a.status === 'running' && b.status !== 'running') return -1;
-    if (b.status === 'running' && a.status !== 'running') return 1;
-    return b.priority - a.priority || a.page_number - b.page_number;
+    const oa = statusOrder[a.status] ?? 9;
+    const ob = statusOrder[b.status] ?? 9;
+    if (oa !== ob) return oa - ob;
+    return (
+      b.round_number - a.round_number ||
+      b.priority - a.priority ||
+      a.page_number - b.page_number
+    );
   });
 
-  if (options?.limit && results.length > options.limit) {
-    return results.slice(0, options.limit);
-  }
-  return results;
+  const offset = options?.offset ?? 0;
+  const limit = options?.limit ?? 200;
+  return results.slice(offset, offset + limit);
 }
 
 export async function getTaskQueueCounts(): Promise<Record<TaskStatus, number>> {
@@ -296,6 +455,7 @@ export async function getTaskQueueCounts(): Promise<Record<TaskStatus, number>> 
     'completed',
     'failed',
     'paused',
+    'safety_paused',
     'skipped',
   ];
   const counts = {} as Record<TaskStatus, number>;
@@ -306,10 +466,6 @@ export async function getTaskQueueCounts(): Promise<Record<TaskStatus, number>> 
   return counts;
 }
 
-/**
- * Crash & Restart Recovery: moves any orphaned `running` tasks back to `pending` (if retries remain)
- * or `failed` (if max attempts exceeded).
- */
 export async function recoverOrphanedRunningTasks(
   staleThresholdMs = 0
 ): Promise<{ requeued: number; failed: number }> {
@@ -322,10 +478,24 @@ export async function recoverOrphanedRunningTasks(
   let failed = 0;
 
   for (const task of runningTasks) {
+    // Never auto-retry a task that already detected CAPTCHA or Access Restriction!
+    if (
+      task.outcome === 'CAPTCHA_DETECTED' ||
+      task.outcome === 'ACCESS_RESTRICTED'
+    ) {
+      await tx.store.put({
+        ...task,
+        status: 'safety_paused',
+        completed_at: nowUtcIso(),
+      });
+      continue;
+    }
+
     const startedMs = task.started_at ? new Date(task.started_at).getTime() : 0;
     if (staleThresholdMs > 0 && now - startedMs < staleThresholdMs) {
       continue;
     }
+
     if (task.attempt_count < task.max_attempts) {
       await tx.store.put({
         ...task,
@@ -350,24 +520,61 @@ export async function recoverOrphanedRunningTasks(
   return { requeued, failed };
 }
 
-export async function cancelPendingTasksForStop(runId?: string | null): Promise<number> {
+/**
+ * Cancels unexecuted pending tasks & jobs with an explicit `SkipReason` (never generic SKIPPED).
+ */
+export async function cancelPendingWorkWithReason(
+  runId: string | null | undefined,
+  skipReason: SkipReason
+): Promise<{ skippedTasks: number; skippedJobs: number }> {
   const db = await getDb();
-  const tx = db.transaction('scan_tasks', 'readwrite');
-  const pending = await tx.store.index('by_status').getAll('pending');
-  let skipped = 0;
-  for (const task of pending) {
+  const now = nowUtcIso();
+  const tx = db.transaction(['scan_tasks', 'scan_jobs'], 'readwrite');
+
+  const pendingTasks = await tx.objectStore('scan_tasks').index('by_status').getAll('pending');
+  let skippedTasks = 0;
+  for (const task of pendingTasks) {
     if (!runId || task.run_id === runId) {
-      await tx.store.put({
+      await tx.objectStore('scan_tasks').put({
         ...task,
         status: 'skipped',
-        completed_at: nowUtcIso(),
-        error_code: 'STOPPED_BY_OPERATOR',
+        skip_reason: skipReason,
+        completed_at: now,
+        error_code: skipReason,
       });
-      skipped++;
+      skippedTasks++;
     }
   }
+
+  let skippedJobs = 0;
+  if (runId) {
+    const jobs = await tx.objectStore('scan_jobs').index('by_run_id').getAll(runId);
+    for (const job of jobs) {
+      if (job.status === 'pending' || job.status === 'running') {
+        const remaining = Math.max(0, job.effective_max_pages - job.attempted_pages);
+        await tx.objectStore('scan_jobs').put({
+          ...job,
+          status: skipReason === 'ACCESS_RESTRICTED' ? 'safety_paused' : 'skipped',
+          skip_reason: skipReason,
+          skipped_remaining_pages: remaining,
+          updated_at: now,
+        });
+        skippedJobs++;
+      }
+    }
+  }
+
   await tx.done;
-  return skipped;
+  return { skippedTasks, skippedJobs };
+}
+
+// Legacy alias kept for compatibility
+export async function cancelPendingTasksForStop(
+  runId?: string | null,
+  reason: SkipReason = 'OPERATOR_STOPPED'
+): Promise<number> {
+  const res = await cancelPendingWorkWithReason(runId, reason);
+  return res.skippedTasks;
 }
 
 // ==========================================
@@ -397,112 +604,252 @@ export async function getRunsForDate(reportDate: string): Promise<ScanRun[]> {
 }
 
 // ==========================================
-// Daily Statistics & Listings Query Repository
+// O(1) Daily Statistics & High-Scale Cursor Queries
 // ==========================================
 
 export async function getDailyStatsSummary(reportDate: string): Promise<DailyStatsSummary> {
   const db = await getDb();
-  const tx = db.transaction(['ad_observations', 'daily_unique_listings', 'scan_runs'], 'readonly');
+  const rollup =
+    (await db.get('daily_rollups', reportDate)) ?? createEmptyDailyRollup(reportDate);
 
-  const observations = await tx
-    .objectStore('ad_observations')
-    .index('by_report_date')
-    .getAll(reportDate);
-  const dailyUniques = await tx
-    .objectStore('daily_unique_listings')
-    .index('by_report_date')
-    .getAll(reportDate);
-  const runsToday = await tx
-    .objectStore('scan_runs')
-    .index('by_report_date')
-    .getAll(reportDate);
+  const rawObs = rollup.raw_observations;
+  const dailyUnique = rollup.daily_unique_ads;
+  const newMaster = rollup.new_master_listings;
+  const existingMaster = rollup.existing_master_listings;
+  const duplicateObs = Math.max(0, rawObs - dailyUnique);
+  const duplicateRate = rawObs > 0 ? duplicateObs / rawObs : 0;
 
-  await tx.done;
-
-  const rawAds = observations.length;
-  const dailyUniqueAds = dailyUniques.length;
-  const newListings = dailyUniques.filter((u) => u.is_new_to_system).length;
-  const existingListings = dailyUniqueAds - newListings;
-  const duplicateAds = Math.max(0, rawAds - dailyUniqueAds);
-  const duplicateRate = rawAds > 0 ? duplicateAds / rawAds : 0;
-
-  const pagesScanned = runsToday.reduce((sum, r) => sum + r.pages_scanned, 0);
-  const adsPerPage = pagesScanned > 0 ? rawAds / pagesScanned : 0;
-
-  const hourlyObservations = new Array<number>(24).fill(0);
-  const seenPerHour = Array.from({ length: 24 }, () => new Set<string>());
-
-  for (const obs of observations) {
-    const h = obs.report_hour >= 0 && obs.report_hour < 24 ? obs.report_hour : 0;
-    hourlyObservations[h] = (hourlyObservations[h] ?? 0) + 1;
-    seenPerHour[h]?.add(obs.listing_id);
-  }
-
-  const hourlyUniqueAds = seenPerHour.map((set) => set.size);
+  const validPages = rollup.valid_pages;
+  const attemptedPages = Math.max(rollup.attempted_pages, validPages);
+  const adsPerValidPage = validPages > 0 ? rawObs / validPages : 0;
+  const uniqueYieldPerAttempt = attemptedPages > 0 ? dailyUnique / attemptedPages : 0;
 
   return {
     report_date: reportDate,
-    raw_ads: rawAds,
-    daily_unique_ads: dailyUniqueAds,
-    new_listings: newListings,
-    existing_listings: existingListings,
-    duplicate_ads: duplicateAds,
+    raw_ads: rawObs,
+    raw_observations: rawObs,
+    daily_unique_ads: dailyUnique,
+    new_listings: newMaster,
+    new_master_listings: newMaster,
+    existing_listings: existingMaster,
+    existing_master_listings: existingMaster,
+    duplicate_ads: duplicateObs,
+    duplicate_observations: duplicateObs,
     duplicate_rate: duplicateRate,
-    pages_scanned: pagesScanned,
-    ads_per_page: adsPerPage,
-    hourly_observations: hourlyObservations,
-    hourly_unique_ads: hourlyUniqueAds,
+    attempted_pages: attemptedPages,
+    valid_pages: validPages,
+    pages_scanned: validPages,
+    pages_with_ads: rollup.pages_with_ads,
+    zero_ads_pages: rollup.zero_ads_pages,
+    extraction_errors: rollup.extraction_errors,
+    restricted_pages: rollup.restricted_pages,
+    skipped_tasks: rollup.skipped_tasks,
+    ads_per_page: adsPerValidPage,
+    ads_per_valid_page: adsPerValidPage,
+    unique_yield_per_attempt: uniqueYieldPerAttempt,
+    hourly_observations: rollup.hourly_observations,
+    hourly_unique_ads: rollup.hourly_unique_ads,
   };
 }
 
+/**
+ * High-performance cursor-based Master Listings query supporting 40,000 - 100,000+ records
+ * without calling `getAll('master_listings')`.
+ */
 export async function queryMasterListings(params?: {
   search?: string;
   categoryId?: string;
   sortMode?: string;
   syncStatus?: string;
+  listingState?: 'all' | 'new_today' | 'multi_day';
+  todayReportDate?: string;
   offset?: number;
   limit?: number;
 }): Promise<{ items: MasterListing[]; total: number }> {
   const db = await getDb();
-  let all = await db.getAll('master_listings');
+  const offset = params?.offset ?? 0;
+  const limit = params?.limit ?? 50;
+  const q = params?.search?.trim().toLowerCase() ?? '';
+  const hasFilters = Boolean(
+    q ||
+      params?.categoryId ||
+      params?.sortMode ||
+      params?.syncStatus ||
+      (params?.listingState && params.listingState !== 'all')
+  );
 
-  if (params?.categoryId) {
-    all = all.filter((item) => item.categories.includes(params.categoryId!));
+  // Fast path: Direct numeric Listing ID lookup is O(1)
+  if (q && /^\d{6,15}$/.test(q) && !params?.categoryId && !params?.sortMode && !params?.syncStatus) {
+    const exact = await db.get('master_listings', q);
+    if (exact) {
+      return { items: offset === 0 ? [exact] : [], total: 1 };
+    }
   }
-  if (params?.sortMode) {
-    all = all.filter((item) => item.sort_modes.includes(params.sortMode as never));
+
+  // Unfiltered path: O(1) count + O(offset + limit) reverse index cursor!
+  if (!hasFilters) {
+    const total = await db.count('master_listings');
+    const items: MasterListing[] = [];
+    const tx = db.transaction('master_listings', 'readonly');
+    let cursor = await tx.store.index('by_last_seen_at').openCursor(null, 'prev');
+    let skipped = 0;
+
+    while (cursor && items.length < limit) {
+      if (skipped < offset) {
+        skipped++;
+      } else {
+        items.push(cursor.value);
+      }
+      cursor = await cursor.continue();
+    }
+    await tx.done;
+    return { items, total };
   }
-  if (params?.syncStatus) {
-    all = all.filter((item) => item.sync_status === params.syncStatus);
-  }
-  if (params?.search) {
-    const q = params.search.trim().toLowerCase();
-    all = all.filter(
-      (item) =>
+
+  // Filtered / Search path: Uses the most selective secondary index first, or bounded 5,000-row key-range chunks
+  // (avoids 100,000 individual cursor IPC roundtrips AND avoids allocating 100,000 rows at once!)
+  const matchesFilter = (item: MasterListing): boolean => {
+    if (params?.categoryId && !item.categories.includes(params.categoryId)) {
+      return false;
+    }
+    if (params?.sortMode && !item.sort_modes.includes(params.sortMode as never)) {
+      return false;
+    }
+    if (params?.syncStatus && item.sync_status !== params.syncStatus) {
+      return false;
+    }
+    if (params?.listingState === 'new_today' && params.todayReportDate) {
+      if (item.first_report_date !== params.todayReportDate) return false;
+    }
+    if (params?.listingState === 'multi_day') {
+      if ((item.observed_days_count ?? 1) < 2) return false;
+    }
+    if (q) {
+      return (
         item.listing_id.includes(q) ||
         (item.title?.toLowerCase().includes(q) ?? false) ||
         (item.shop_name?.toLowerCase().includes(q) ?? false)
+      );
+    }
+    return true;
+  };
+
+  let matchedItems: MasterListing[] = [];
+
+  if (params?.categoryId) {
+    const slice = await db.getAllFromIndex(
+      'master_listings',
+      'by_category',
+      params.categoryId
     );
+    matchedItems = slice.filter(matchesFilter);
+  } else if (params?.listingState === 'new_today' && params.todayReportDate) {
+    const slice = await db.getAllFromIndex(
+      'master_listings',
+      'by_first_report_date',
+      params.todayReportDate
+    );
+    matchedItems = slice.filter(matchesFilter);
+  } else if (params?.syncStatus) {
+    const slice = await db.getAllFromIndex(
+      'master_listings',
+      'by_sync_status',
+      params.syncStatus
+    );
+    matchedItems = slice.filter(matchesFilter);
+  } else {
+    // Bounded 5,000-record key-range chunks: 20 bulk reads at 100K listings instead of 100,000 cursor steps!
+    const CHUNK_SIZE = 5000;
+    let lowerKey: string | null = null;
+    while (true) {
+      const range: IDBKeyRange | undefined =
+        lowerKey !== null ? IDBKeyRange.lowerBound(lowerKey, true) : undefined;
+      const chunk: MasterListing[] = await db.getAll('master_listings', range, CHUNK_SIZE);
+      if (chunk.length === 0) break;
+      for (const item of chunk) {
+        if (matchesFilter(item)) {
+          matchedItems.push(item);
+        }
+      }
+      if (chunk.length < CHUNK_SIZE) break;
+      lowerKey = chunk[chunk.length - 1]!.listing_id;
+    }
   }
 
-  all.sort((a, b) => b.last_seen_at.localeCompare(a.last_seen_at));
-  const total = all.length;
-  const offset = params?.offset ?? 0;
-  const limit = params?.limit ?? 50;
-
-  return {
-    items: all.slice(offset, offset + limit),
-    total,
-  };
+  matchedItems.sort((a, b) => b.last_seen_at.localeCompare(a.last_seen_at));
+  const total = matchedItems.length;
+  const items = matchedItems.slice(offset, offset + limit);
+  return { items, total };
 }
 
 // ==========================================
-// Sync Queue & Operational Logs Repository
+// Sync Queue & Sanitized Operational Logs
 // ==========================================
 
-export async function getPendingSyncCount(): Promise<number> {
+export interface SyncBacklogBreakdown {
+  local_only: number;
+  ready_to_sync: number;
+  queued: number;
+  uploading: number;
+  synced: number;
+  failed: number;
+  retry_scheduled: number;
+}
+
+export async function getSyncBacklogBreakdown(): Promise<SyncBacklogBreakdown> {
   const db = await getDb();
-  return db.countFromIndex('ad_observations', 'by_sync_status', 'pending');
+  const tx = db.transaction('ad_observations', 'readonly');
+  const idx = tx.store.index('by_sync_status');
+
+  const [
+    localOnly,
+    legacyPending,
+    readyToSync,
+    queued,
+    uploading,
+    synced,
+    failed,
+    retryScheduled,
+  ] = await Promise.all([
+    idx.count('local_only'),
+    idx.count('pending'),
+    idx.count('ready_to_sync'),
+    idx.count('queued'),
+    idx.count('uploading'),
+    idx.count('synced'),
+    idx.count('failed'),
+    idx.count('retry_scheduled'),
+  ]);
+  await tx.done;
+
+  return {
+    local_only: localOnly,
+    ready_to_sync: readyToSync + legacyPending,
+    queued,
+    uploading,
+    synced,
+    failed,
+    retry_scheduled: retryScheduled,
+  };
+}
+
+/**
+ * Returns actual sync backlog ONLY when Backend Sync is enabled (or counts ready/queued/failed records).
+ * Never reports `local_only` records as pending sync errors!
+ */
+export async function getPendingSyncCount(): Promise<number> {
+  const settings = await getSettings();
+  if (!settings.backend_enabled) {
+    return 0;
+  }
+  const breakdown = await getSyncBacklogBreakdown();
+  return (
+    breakdown.ready_to_sync +
+    breakdown.queued +
+    breakdown.uploading +
+    breakdown.failed +
+    breakdown.retry_scheduled
+  );
 }
 
 export async function getSyncBatches(status?: SyncBatch['status']): Promise<SyncBatch[]> {
@@ -513,6 +860,21 @@ export async function getSyncBatches(status?: SyncBatch['status']): Promise<Sync
   return db.getAll('sync_queue');
 }
 
+function sanitizeLogDetails(
+  details?: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  if (!details) return undefined;
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(details)) {
+    if (/token|secret|password|authorization|api_key/i.test(k)) {
+      cleaned[k] = '[REDACTED]';
+    } else {
+      cleaned[k] = v;
+    }
+  }
+  return cleaned;
+}
+
 export async function appendLog(
   level: LogLevel,
   scope: string,
@@ -521,25 +883,54 @@ export async function appendLog(
   details?: Record<string, unknown>
 ): Promise<void> {
   const db = await getDb();
+  const safeMsg = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
   const entry: CollectorLogEntry = {
     timestamp: nowUtcIso(),
     level,
     scope,
     code,
-    message,
-    details,
+    message: safeMsg,
+    run_id: typeof details?.run_id === 'string' ? details.run_id : null,
+    round_number: typeof details?.round_number === 'number' ? details.round_number : null,
+    target_id: typeof details?.target_id === 'string' ? details.target_id : null,
+    details: sanitizeLogDetails(details),
   };
   await db.add('error_logs', entry);
 }
 
 export async function getRecentLogs(options?: {
   level?: LogLevel;
+  search?: string;
+  roundNumber?: number;
+  targetId?: string;
+  code?: string;
   limit?: number;
 }): Promise<CollectorLogEntry[]> {
   const db = await getDb();
-  const list = options?.level
+  let list = options?.level
     ? await db.getAllFromIndex('error_logs', 'by_level', options.level)
-    : await db.getAll('error_logs');
+    : options?.code
+      ? await db.getAllFromIndex('error_logs', 'by_code', options.code)
+      : await db.getAll('error_logs');
+
+  if (options?.roundNumber) {
+    list = list.filter((l) => l.round_number === options.roundNumber);
+  }
+  if (options?.targetId) {
+    list = list.filter((l) => l.target_id === options.targetId);
+  }
+  if (options?.code && options?.level) {
+    list = list.filter((l) => l.code === options.code);
+  }
+  if (options?.search) {
+    const q = options.search.trim().toLowerCase();
+    list = list.filter(
+      (l) =>
+        l.message.toLowerCase().includes(q) ||
+        l.code.toLowerCase().includes(q) ||
+        l.scope.toLowerCase().includes(q)
+    );
+  }
 
   list.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
   return list.slice(0, options?.limit ?? 200);
@@ -551,12 +942,13 @@ export async function clearLogs(): Promise<void> {
 }
 
 // ==========================================
-// Storage Monitoring & Safe Retention Cleanup
+// Storage Diagnostics & Retention Cleanup
 // ==========================================
 
 export interface StorageDiagnostics {
   counts: {
     scan_targets: number;
+    scan_jobs: number;
     scan_tasks: number;
     scan_runs: number;
     ad_observations: number;
@@ -565,6 +957,7 @@ export interface StorageDiagnostics {
     sync_queue: number;
     error_logs: number;
     pending_sync_observations: number;
+    local_only_observations: number;
   };
   estimatedUsageBytes: number | null;
   estimatedQuotaBytes: number | null;
@@ -574,6 +967,7 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
   const db = await getDb();
   const [
     scan_targets,
+    scan_jobs,
     scan_tasks,
     scan_runs,
     ad_observations,
@@ -581,9 +975,11 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
     daily_unique_listings,
     sync_queue,
     error_logs,
+    backlog,
     pending_sync_observations,
   ] = await Promise.all([
     db.count('scan_targets'),
+    db.count('scan_jobs'),
     db.count('scan_tasks'),
     db.count('scan_runs'),
     db.count('ad_observations'),
@@ -591,7 +987,8 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
     db.count('daily_unique_listings'),
     db.count('sync_queue'),
     db.count('error_logs'),
-    db.countFromIndex('ad_observations', 'by_sync_status', 'pending'),
+    getSyncBacklogBreakdown(),
+    getPendingSyncCount(),
   ]);
 
   let estimatedUsageBytes: number | null = null;
@@ -609,6 +1006,7 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
   return {
     counts: {
       scan_targets,
+      scan_jobs,
       scan_tasks,
       scan_runs,
       ad_observations,
@@ -617,44 +1015,65 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
       sync_queue,
       error_logs,
       pending_sync_observations,
+      local_only_observations: backlog.local_only,
     },
     estimatedUsageBytes,
     estimatedQuotaBytes,
   };
 }
 
-/**
- * Prunes historical records older than `retentionDays` while strictly preserving unsynced observations
- * whenever `protectUnsynced` is true (Section 14 requirement: "Không xóa dữ liệu chưa đồng bộ thành công").
- */
 export async function pruneRetentionData(
   retentionDays: number,
   maxLogEntries: number,
   protectUnsynced = true
 ): Promise<{ deletedObservations: number; deletedTasks: number; deletedLogs: number }> {
   const db = await getDb();
+  const settings = await getSettings();
   const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
 
   let deletedObservations = 0;
   let deletedTasks = 0;
   let deletedLogs = 0;
 
-  // 1. Prune old observations (only if synced or protection explicitly disabled)
+  // 1. Prune old observations:
+  //    Never delete records waiting for backend sync (`ready_to_sync`, `queued`, `failed`, `retry_scheduled`, `pending`),
+  //    and in local-only mode if `protectUnsynced` is true, only delete if `synced` or `protectUnsynced` is false.
+  const deletedByDate = new Map<string, number>();
   const obsTx = db.transaction('ad_observations', 'readwrite');
   let obsCursor = await obsTx.store.openCursor();
   while (obsCursor) {
     const val = obsCursor.value;
     if (val.observed_at < cutoffIso) {
-      if (!protectUnsynced || val.sync_status === 'synced') {
+      const isSafelySynced = val.sync_status === 'synced';
+      const isLocalArchived =
+        !settings.backend_enabled && !protectUnsynced && val.sync_status === 'local_only';
+      if (!protectUnsynced || isSafelySynced || isLocalArchived) {
         await obsCursor.delete();
         deletedObservations++;
+        deletedByDate.set(val.report_date, (deletedByDate.get(val.report_date) ?? 0) + 1);
       }
     }
     obsCursor = await obsCursor.continue();
   }
   await obsTx.done;
 
-  // 2. Prune terminal scan tasks older than cutoff
+  if (deletedByDate.size > 0) {
+    const rollTx = db.transaction('daily_rollups', 'readwrite');
+    for (const [reportDate, count] of deletedByDate.entries()) {
+      const rollup = await rollTx.store.get(reportDate);
+      if (rollup) {
+        rollup.raw_observations = Math.max(0, rollup.raw_observations - count);
+        rollup.duplicate_observations = Math.max(
+          0,
+          rollup.raw_observations - rollup.daily_unique_ads
+        );
+        await rollTx.store.put(rollup);
+      }
+    }
+    await rollTx.done;
+  }
+
+  // 2. Prune terminal scan tasks & jobs older than cutoff
   const taskTx = db.transaction('scan_tasks', 'readwrite');
   let taskCursor = await taskTx.store.openCursor();
   while (taskCursor) {

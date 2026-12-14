@@ -4,6 +4,7 @@ import {
   ObservationBatchUploadRequestSchema,
   RunReportUploadRequestSchema,
   type ObservationBatchUploadResponse,
+  type RejectedBatchItem,
 } from '../../src/backend-contract/payloads';
 import {
   normalizeEtsyBulkBatchResponse,
@@ -13,8 +14,9 @@ import {
 } from '../../src/backend-contract/bulk-refresh-planner';
 
 /**
- * In-memory Reference Merch Research Backend Service
- * Used for both integration testing (`handleCollectorApiRequest`) and standalone HTTP mock server.
+ * Reference Merch Research Backend Service (V1.1)
+ * Supports idempotency, Partial Batch Success (`rejected_items`), fresh snapshot reuse,
+ * and 100-ID Etsy Bulk API v3 refresh buffering.
  */
 export class MerchResearchCollectorBackend {
   public readonly processedIdempotencyKeys = new Map<
@@ -27,6 +29,7 @@ export class MerchResearchCollectorBackend {
   public readonly storedSnapshots = new Map<string, NormalizedListingSnapshot>();
   public readonly pendingBulkRefreshIds = new Set<string>();
   public readonly newListingsForImages = new Set<string>();
+  public readonly rejectedObservationKeys = new Set<string>();
   public readonly runs = new Map<string, unknown>();
   public readonly heartbeats: unknown[] = [];
   public bulkApiCallCount = 0;
@@ -39,10 +42,12 @@ export class MerchResearchCollectorBackend {
   }
 
   /**
-   * Executes queued Etsy Bulk API v3 `GET /v3/application/listings/batch` jobs
-   * in chunks of up to 100 listing IDs. When `onlyFullBatches` is true, waits until
-   * at least 100 IDs accumulate to maximize Etsy API rate-limit efficiency.
+   * Test hook to simulate partial batch failure for specific observation keys.
    */
+  rejectKeysInFutureBatches(keys: string[]): void {
+    for (const k of keys) this.rejectedObservationKeys.add(k);
+  }
+
   flushBulkRefreshQueue(onlyFullBatches = false): number {
     const queued = Array.from(this.pendingBulkRefreshIds);
     if (queued.length === 0) return 0;
@@ -129,7 +134,6 @@ export class MerchResearchCollectorBackend {
       const idemHeader =
         headers['idempotency-key'] ?? headers['Idempotency-Key'] ?? req.idempotency_key;
 
-      // Idempotent replay protection
       const cached = this.processedIdempotencyKeys.get(idemHeader);
       if (cached) {
         return { status: 200, json: cached };
@@ -137,10 +141,19 @@ export class MerchResearchCollectorBackend {
 
       let acceptedCount = 0;
       let dedupedCount = 0;
+      const rejectedItems: RejectedBatchItem[] = [];
       const incomingListingIds: string[] = [];
       const newListingsSet = new Set<string>();
 
       for (const obs of req.observations) {
+        if (this.rejectedObservationKeys.has(obs.idempotency_key)) {
+          rejectedItems.push({
+            idempotency_key: obs.idempotency_key,
+            reason: 'Simulated record rejection rule',
+          });
+          continue;
+        }
+
         incomingListingIds.push(obs.listing_id);
         if (!this.masterListingIds.has(obs.listing_id)) {
           this.masterListingIds.add(obs.listing_id);
@@ -155,7 +168,6 @@ export class MerchResearchCollectorBackend {
         }
       }
 
-      // Enqueue stale/new IDs into Bulk API v3 refresh buffer and auto-flush full 100-ID batches
       const refreshPlan = planEtsyBulkRefreshBatches(
         incomingListingIds,
         this.snapshotIndex,
@@ -178,6 +190,7 @@ export class MerchResearchCollectorBackend {
         idempotency_key: idemHeader,
         accepted_count: acceptedCount,
         deduped_count: dedupedCount,
+        rejected_items: rejectedItems,
         unique_listing_ids: refreshPlan.incomingUniqueIds.length,
         queued_for_bulk_refresh: refreshPlan.toRefreshIds.length,
         skipped_fresh_snapshots: refreshPlan.skippedFreshIds.length,

@@ -1,38 +1,59 @@
-import { getBrowserAdapter, type BrowserAdapter } from '../adapters/browser-adapter';
-import type { ContentExtractRequest, ContentExtractResponse } from '../entrypoints/etsy.content';
+import {
+  TabClosedError,
+  getBrowserAdapter,
+  type BrowserAdapter,
+} from '../adapters/browser-adapter';
+import type {
+  ContentExtractRequest,
+  ContentExtractResponse,
+} from '../entrypoints/etsy.content';
 import {
   extractAdsFromDocument,
   type ExtractionContext,
   type PageExtractionResult,
 } from '../extractor/page-extractor';
-import { ingestObservationsBatch } from '../pipeline/deduplicator';
+import {
+  ingestObservationsBatch,
+  recordPageOutcomeInDailyRollup,
+} from '../pipeline/deduplicator';
 import {
   appendLog,
-  cancelPendingTasksForStop,
+  cancelPendingWorkWithReason,
   claimNextPendingTask,
   enqueueScanTasks,
   ensureSeedScanTargets,
   getAllScanTargets,
   getDailyStatsSummary,
+  getJobsForRun,
   getRunsForDate,
   getRuntimeState,
+  getScanJob,
   getScanRun,
   getScanTasks,
   getSettings,
   recoverOrphanedRunningTasks,
   saveRuntimeState,
+  saveScanJobs,
   saveScanRun,
+  updateScanJob,
   updateScanTask,
   upsertScanTarget,
 } from '../storage/repositories';
-import type { CollectorSettings, ScanTask } from '../types/schemas';
 import {
+  EXTRACTOR_VERSION,
+  type CollectorSettings,
+  type CompletionReason,
+  type RunStatus,
+  type ScanTask,
+} from '../types/schemas';
+import {
+  generateId,
   getTodayReportDate,
   isWithinOperatingHours,
   nowUtcIso,
 } from '../utils/time';
 import { applyAdaptiveTargetUpdate } from './adaptive-discovery';
-import { buildRoundRunAndTasks } from './scheduler';
+import { buildRoundRunAndTasks, createPageTaskFromJob } from './scheduler';
 
 export const ALARM_SCHEDULER_TICK = 'etsy_ads_scheduler_tick';
 export const ALARM_SYNC_AND_MAINTENANCE = 'etsy_ads_sync_maintenance';
@@ -40,20 +61,24 @@ export const ALARM_SYNC_AND_MAINTENANCE = 'etsy_ads_sync_maintenance';
 export type SimulationPageProvider = (
   url: string,
   task: ScanTask
-) => Promise<string> | string;
+) => Promise<string | { html: string; actualUrl?: string }> | string | { html: string; actualUrl?: string };
 
 /**
- * Persistent Cross-Browser Scan Engine.
+ * Persistent Cross-Browser Scan Engine (V1.1).
  *
- * Key reliability guarantees (Section 8, 19, 20):
- * - Persists queue & checkpoints in IndexedDB before and after every task transition.
- * - Survives Chrome MV3 service worker suspension & browser restarts via `initializeAndRecover()`.
- * - Reuses or cleans up scanner tab strictly in `finally` blocks so tab count never leaks.
- * - Immediately pauses on CAPTCHA / HTTP 429 / 403 (`paused_safety`) and requires operator confirmation.
- * - Enforces daily unique target, daily page budget, and allowed operating hours.
+ * Architectural & Reliability upgrades over V1.0:
+ * 1. Lazy Two-Tier Queue (`ScanJob` -> `ScanTask`): eliminates eager 600-task explosions and generic skips.
+ * 2. Strict `safety_lock_active` state machine: CAPTCHA / HTTP 403 / 429 cancels pending navigations,
+ *    locks out scheduled alarms & manual starts even if operator clicks `Stop`, and requires explicit
+ *    operator access confirmation (`acknowledgeSafety = true`).
+ * 3. Race-free Tab Navigation & `STOPPING` state: `BrowserAdapter.navigateTabAndWait` prevents reading
+ *    stale Page-1 DOM on Page-2 navigation, and intentional tab cleanup never logs false errors.
+ * 4. Accurate Run Lifecycle & Unified Statistics: tracks `round_unique_ads` vs `daily_new_additions`
+ *    separately and distinguishes `COMPLETED`, `PARTIALLY_COMPLETED`, `STOPPED`, and `FAILED`.
  */
 export class ScanEngine {
   private activeLoopPromise: Promise<void> | null = null;
+  private localRunnerToken: string | null = null;
   private simulationProvider: SimulationPageProvider | null = null;
   private onRunCompletedHook?: (runId: string) => Promise<void>;
 
@@ -71,13 +96,27 @@ export class ScanEngine {
     await ensureSeedScanTargets();
     const settings = await getSettings();
 
-    // Register cross-browser periodic alarms (no reliance on setInterval)
     await this.adapter.createAlarm(ALARM_SCHEDULER_TICK, { periodInMinutes: 1 });
     await this.adapter.createAlarm(ALARM_SYNC_AND_MAINTENANCE, {
       periodInMinutes: Math.max(1, settings.heartbeat_interval_minutes),
     });
 
     const state = await getRuntimeState();
+
+    // CRITICAL SAFETY RULE: Never auto-recover or auto-resume if safety lock is active!
+    if (
+      state.safety_lock_active ||
+      state.status === 'safety_paused' ||
+      state.status === 'paused_safety'
+    ) {
+      await saveRuntimeState({
+        status: 'safety_paused',
+        safety_lock_active: true,
+        active_runner_token: null,
+      });
+      return;
+    }
+
     const recovered = await recoverOrphanedRunningTasks(0);
 
     if (recovered.requeued > 0 || recovered.failed > 0) {
@@ -85,8 +124,14 @@ export class ScanEngine {
         'warn',
         'engine',
         'CRASH_RECOVERY',
-        `Recovered orphaned tasks after restart (requeued=${recovered.requeued}, failed=${recovered.failed})`
+        `Recovered orphaned tasks after restart (requeued=${recovered.requeued}, failed=${recovered.failed})`,
+        { run_id: state.active_run_id, round_number: state.current_round }
       );
+    }
+
+    if (state.status === 'stopping') {
+      await this.stopScan('Completed interrupted stop sequence after restart');
+      return;
     }
 
     if (state.status === 'running') {
@@ -94,7 +139,8 @@ export class ScanEngine {
         'info',
         'engine',
         'AUTO_RESUME',
-        'Resuming active scan queue after worker wakeup/restart'
+        'Resuming active scan queue after worker wakeup/restart',
+        { run_id: state.active_run_id, round_number: state.current_round }
       );
       void this.processQueueLoop();
     }
@@ -107,15 +153,32 @@ export class ScanEngine {
     const settings = await getSettings();
     const state = await getRuntimeState();
 
-    if (state.status === 'paused_safety') {
+    // Enforce persistent safety lock across all triggers (manual, scheduled, continuous)
+    if (
+      state.safety_lock_active ||
+      state.status === 'safety_paused' ||
+      state.status === 'paused_safety'
+    ) {
       return {
         ok: false,
-        message: `Safety block active (${state.safety_block_reason ?? 'Access restricted'}). Acknowledge & clear safety block before starting.`,
+        message: `Safety lock active (${state.safety_block_reason ?? 'Access restricted'}). Confirm access permission before starting a new round.`,
       };
     }
 
-    if (state.status === 'running' && this.activeLoopPromise) {
-      return { ok: true, message: 'Scan is already running', runId: state.active_run_id ?? undefined };
+    if ((state.status === 'running' || state.status === 'stopping') && this.activeLoopPromise) {
+      return {
+        ok: true,
+        message: 'Scan is already running',
+        runId: state.active_run_id ?? undefined,
+      };
+    }
+
+    // Prevent overlapping runs if an active run is paused
+    if (state.status === 'paused' && state.active_run_id) {
+      return {
+        ok: false,
+        message: 'A round is currently paused. Resume or Stop the paused round before starting a new one.',
+      };
     }
 
     const reportDate = getTodayReportDate(settings.reporting_timezone);
@@ -133,7 +196,7 @@ export class ScanEngine {
 
     const remainingPageBudget = Math.max(
       0,
-      settings.daily_page_budget - dailyStats.pages_scanned
+      settings.daily_page_budget - dailyStats.valid_pages
     );
     if (remainingPageBudget <= 0) {
       return {
@@ -144,14 +207,26 @@ export class ScanEngine {
 
     const runsToday = await getRunsForDate(reportDate);
     const roundNumber = runsToday.length + 1;
+    const trigger = options?.trigger ?? 'manual';
+
+    const scheduledRunsCount = runsToday.filter((r) =>
+      settings.count_manual_runs_toward_schedule_limit
+        ? true
+        : r.trigger === 'scheduled'
+    ).length;
+
+    const scheduledRoundIndex =
+      trigger === 'scheduled' ? scheduledRunsCount + 1 : null;
+
     const targets = await getAllScanTargets();
 
-    const { run, tasks } = buildRoundRunAndTasks({
+    const { run, jobs, tasks } = buildRoundRunAndTasks({
       targets,
       settings,
       roundNumber,
+      scheduledRoundIndex,
       reportDate,
-      trigger: options?.trigger ?? 'manual',
+      trigger,
       modeFilter: options?.modeFilter ?? 'all',
       remainingPageBudget,
     });
@@ -164,6 +239,7 @@ export class ScanEngine {
     }
 
     await saveScanRun(run);
+    await saveScanJobs(jobs);
     await enqueueScanTasks(tasks);
 
     await saveRuntimeState({
@@ -171,7 +247,6 @@ export class ScanEngine {
       active_run_id: run.run_id,
       current_round: roundNumber,
       consecutive_errors: 0,
-      safety_block_reason: null,
       last_error: null,
     });
 
@@ -179,108 +254,278 @@ export class ScanEngine {
       'info',
       'engine',
       'RUN_STARTED',
-      `Started Round #${roundNumber} (${run.run_id}) with ${tasks.length} page tasks`
+      `Started Round #${roundNumber} (${trigger}, ${jobs.length} target jobs, ${run.planned_pages} planned pages, ${tasks.length} initial page-1 tasks)`,
+      { run_id: run.run_id, round_number: roundNumber }
     );
 
     void this.processQueueLoop();
     return { ok: true, message: `Started Round #${roundNumber}`, runId: run.run_id };
   }
 
-  async pauseScan(reason = 'Paused by operator', isSafetyBlock = false): Promise<void> {
+  async pauseScan(
+    reason = 'Paused by operator',
+    safetyInfo?: { isSafety: boolean; code?: string | null }
+  ): Promise<void> {
+    const isSafety = Boolean(safetyInfo?.isSafety);
     const state = await getRuntimeState();
-    const nextStatus = isSafetyBlock ? 'paused_safety' : 'paused';
+
+    if (isSafety) {
+      // Cancel all unexecuted pending navigations immediately with ACCESS_RESTRICTED!
+      const cancelled = await cancelPendingWorkWithReason(
+        state.active_run_id,
+        'ACCESS_RESTRICTED'
+      );
+      const reportDate = getTodayReportDate((await getSettings()).reporting_timezone);
+      if (cancelled.skippedTasks > 0) {
+        await recordPageOutcomeInDailyRollup(
+          reportDate,
+          'ACCESS_RESTRICTED',
+          cancelled.skippedTasks
+        );
+      }
+
+      await saveRuntimeState({
+        status: 'safety_paused',
+        safety_lock_active: true,
+        safety_lock_code: safetyInfo?.code ?? 'ACCESS_RESTRICTED',
+        safety_block_reason: reason,
+        safety_locked_at: nowUtcIso(),
+        active_runner_token: null,
+        current_task_id: null,
+        current_category_name: null,
+      });
+
+      if (state.active_run_id) {
+        const run = await getScanRun(state.active_run_id);
+        if (run) {
+          await saveScanRun({
+            ...run,
+            status: 'safety_paused',
+            completion_reason: 'STOPPED_ACCESS_RESTRICTED',
+            skipped_pages: run.skipped_pages + cancelled.skippedTasks,
+            stop_reason: reason,
+            duration_ms: Math.max(
+              0,
+              Date.now() - new Date(run.started_at).getTime()
+            ),
+          });
+        }
+      }
+    } else {
+      await saveRuntimeState({
+        status: 'paused',
+        active_runner_token: null,
+      });
+
+      if (state.active_run_id) {
+        const run = await getScanRun(state.active_run_id);
+        if (run && run.status === 'running') {
+          await saveScanRun({
+            ...run,
+            status: 'paused',
+            stop_reason: reason,
+          });
+        }
+      }
+    }
+
+    await this.releaseScannerTab(true);
+    await appendLog(
+      isSafety ? 'safety' : 'info',
+      'engine',
+      isSafety ? 'SAFETY_PAUSE' : 'PAUSED',
+      reason,
+      { run_id: state.active_run_id, round_number: state.current_round }
+    );
+  }
+
+  /**
+   * Explicitly clears the safety lock after operator confirms access permissions.
+   * If a run was paused, optionally resumes remaining eligible jobs; if no pending work remains,
+   * returns cleanly to `idle` ready for the next authorized round.
+   */
+  async acknowledgeSafetyLock(resumeIfPossible = false): Promise<{
+    ok: boolean;
+    message: string;
+  }> {
+    const state = await getRuntimeState();
 
     await saveRuntimeState({
-      status: nextStatus,
-      safety_block_reason: isSafetyBlock ? reason : state.safety_block_reason,
-      last_error: isSafetyBlock ? reason : state.last_error,
+      safety_lock_active: false,
+      safety_lock_code: null,
+      safety_block_reason: null,
+      safety_locked_at: null,
+      consecutive_errors: 0,
+      status: 'idle',
+      active_run_id: resumeIfPossible ? state.active_run_id : null,
     });
 
+    await appendLog(
+      'info',
+      'safety',
+      'SAFETY_LOCK_CLEARED',
+      'Operator confirmed access permissions and cleared safety lock',
+      { run_id: state.active_run_id, round_number: state.current_round }
+    );
+
+    if (resumeIfPossible) {
+      // Since safety pause cancelled remaining pending tasks in the halted run,
+      // start a fresh authorized round cleanly rather than re-running a restricted page!
+      if (state.active_run_id) {
+        const prevRun = await getScanRun(state.active_run_id);
+        if (prevRun && (prevRun.status === 'safety_paused' || prevRun.status === 'paused_safety')) {
+          await saveScanRun({
+            ...prevRun,
+            status: 'stopped',
+            completion_reason: 'STOPPED_ACCESS_RESTRICTED',
+            ended_at: prevRun.ended_at ?? nowUtcIso(),
+          });
+        }
+      }
+      await saveRuntimeState({ active_run_id: null });
+      const started = await this.startScan({ trigger: 'manual' });
+      return { ok: started.ok, message: started.message };
+    }
+
     if (state.active_run_id) {
-      const run = await getScanRun(state.active_run_id);
-      if (run && run.status === 'running') {
+      const prevRun = await getScanRun(state.active_run_id);
+      if (prevRun && !prevRun.ended_at) {
         await saveScanRun({
-          ...run,
-          status: isSafetyBlock ? 'paused_safety' : 'paused',
-          stop_reason: reason,
+          ...prevRun,
+          status: 'stopped',
+          completion_reason: 'STOPPED_ACCESS_RESTRICTED',
+          ended_at: nowUtcIso(),
         });
       }
     }
 
-    await this.releaseScannerTab();
-    await appendLog(
-      isSafetyBlock ? 'safety' : 'info',
-      'engine',
-      isSafetyBlock ? 'SAFETY_PAUSE' : 'PAUSED',
-      reason
-    );
+    return { ok: true, message: 'Safety lock cleared. Collector is idle.' };
   }
 
   async resumeScan(acknowledgeSafety = false): Promise<{ ok: boolean; message: string }> {
     const state = await getRuntimeState();
-    if (state.status === 'paused_safety' && !acknowledgeSafety) {
-      return {
-        ok: false,
-        message: 'Operator must explicitly confirm access permission before resuming after a safety pause.',
-      };
+    const isSafetyLocked =
+      state.safety_lock_active ||
+      state.status === 'safety_paused' ||
+      state.status === 'paused_safety';
+
+    if (isSafetyLocked) {
+      if (!acknowledgeSafety) {
+        return {
+          ok: false,
+          message:
+            'Safety lock is active. Operator must explicitly confirm access permission before resuming.',
+        };
+      }
+      return this.acknowledgeSafetyLock(true);
     }
 
     await recoverOrphanedRunningTasks(0);
 
     if (state.active_run_id) {
       const run = await getScanRun(state.active_run_id);
-      if (run && (run.status === 'paused' || run.status === 'paused_safety')) {
+      if (run && run.status === 'paused') {
         await saveScanRun({ ...run, status: 'running', stop_reason: null });
       }
     }
 
     await saveRuntimeState({
       status: 'running',
-      safety_block_reason: null,
       consecutive_errors: 0,
     });
 
-    await appendLog('info', 'engine', 'RESUMED', 'Resumed scan queue');
+    await appendLog('info', 'engine', 'RESUMED', 'Resumed paused scan queue', {
+      run_id: state.active_run_id,
+      round_number: state.current_round,
+    });
     void this.processQueueLoop();
     return { ok: true, message: 'Scan resumed' };
   }
 
   async stopScan(reason = 'Stopped by operator'): Promise<void> {
-    const state = await getRuntimeState();
-    await cancelPendingTasksForStop(state.active_run_id);
-    await recoverOrphanedRunningTasks(0);
+    const beforeState = await getRuntimeState();
+    const preserveSafetyLock =
+      beforeState.safety_lock_active ||
+      beforeState.status === 'safety_paused' ||
+      beforeState.status === 'paused_safety';
 
-    if (state.active_run_id) {
-      const run = await getScanRun(state.active_run_id);
+    // Transition through `stopping` FIRST so any in-flight task sees `stopping` and does not re-queue!
+    await saveRuntimeState({
+      status: 'stopping',
+      active_runner_token: null,
+    });
+
+    await this.releaseScannerTab(true);
+
+    const cancelled = await cancelPendingWorkWithReason(
+      beforeState.active_run_id,
+      preserveSafetyLock ? 'ACCESS_RESTRICTED' : 'OPERATOR_STOPPED'
+    );
+
+    const settings = await getSettings();
+    const reportDate = getTodayReportDate(settings.reporting_timezone);
+    if (cancelled.skippedTasks > 0) {
+      await recordPageOutcomeInDailyRollup(
+        reportDate,
+        'SUCCESS_ZERO_ADS',
+        cancelled.skippedTasks
+      );
+    }
+
+    if (beforeState.active_run_id) {
+      const run = await getScanRun(beforeState.active_run_id);
       if (run) {
         await saveScanRun({
           ...run,
           status: 'stopped',
+          completion_reason: preserveSafetyLock
+            ? 'STOPPED_ACCESS_RESTRICTED'
+            : 'STOPPED_BY_OPERATOR',
+          skipped_pages: run.skipped_pages + cancelled.skippedTasks,
           ended_at: nowUtcIso(),
+          duration_ms: Math.max(0, Date.now() - new Date(run.started_at).getTime()),
           stop_reason: reason,
         });
       }
     }
 
-    await this.releaseScannerTab();
+    // CRITICAL P0-05 FIX: Stopping a run MUST NOT silently clear `safety_lock_active`!
     await saveRuntimeState({
-      status: 'stopped',
+      status: preserveSafetyLock ? 'safety_paused' : 'stopped',
+      safety_lock_active: preserveSafetyLock,
       active_run_id: null,
+      active_runner_token: null,
+      current_job_id: null,
       current_task_id: null,
       current_category_name: null,
     });
 
-    await appendLog('info', 'engine', 'STOPPED', reason);
+    await appendLog('info', 'engine', 'STOPPED', reason, {
+      run_id: beforeState.active_run_id,
+      round_number: beforeState.current_round,
+    });
   }
 
   /**
    * Periodic alarm handler: checks watchdog for hung tasks and starts scheduled rounds.
+   * Strictly obeys `safety_lock_active`, `paused`, `rounds_per_day`, and `round_interval_minutes`.
    */
   async handleSchedulerTick(): Promise<void> {
     const settings = await getSettings();
     const state = await getRuntimeState();
 
-    // 1. Watchdog for hung tasks
+    // 1. NEVER bypass safety lock or manual pause on scheduled alarm!
+    if (
+      state.safety_lock_active ||
+      state.status === 'safety_paused' ||
+      state.status === 'paused_safety' ||
+      state.status === 'paused' ||
+      state.status === 'stopping'
+    ) {
+      return;
+    }
+
+    // 2. Watchdog for hung tasks while running
     if (state.status === 'running') {
       const recovered = await recoverOrphanedRunningTasks(settings.watchdog_stale_task_ms);
       if (recovered.requeued > 0 || recovered.failed > 0) {
@@ -288,7 +533,8 @@ export class ScanEngine {
           'warn',
           'watchdog',
           'STALE_TASK_RECOVERED',
-          `Watchdog recovered hung tasks (requeued=${recovered.requeued}, failed=${recovered.failed})`
+          `Watchdog recovered hung tasks (requeued=${recovered.requeued}, failed=${recovered.failed})`,
+          { run_id: state.active_run_id, round_number: state.current_round }
         );
       }
       if (!this.activeLoopPromise) {
@@ -297,12 +543,7 @@ export class ScanEngine {
       return;
     }
 
-    // Never auto-start if paused by operator or safety block
-    if (state.status === 'paused' || state.status === 'paused_safety') {
-      return;
-    }
-
-    // 2. Scheduled or Continuous round trigger
+    // 3. Scheduled or Continuous round trigger
     if (settings.schedule_mode === 'manual') {
       return;
     }
@@ -321,47 +562,68 @@ export class ScanEngine {
     const runsToday = await getRunsForDate(reportDate);
 
     if (settings.schedule_mode === 'scheduled') {
-      if (runsToday.length >= settings.rounds_per_day) return;
-      const latestRun = runsToday.sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
-      if (latestRun?.ended_at) {
-        const elapsedMin = (Date.now() - new Date(latestRun.ended_at).getTime()) / 60_000;
+      const countedRuns = runsToday.filter((r) =>
+        settings.count_manual_runs_toward_schedule_limit
+          ? true
+          : r.trigger === 'scheduled'
+      );
+      if (countedRuns.length >= settings.rounds_per_day) {
+        return;
+      }
+
+      const latestRun = [...runsToday].sort((a, b) =>
+        b.started_at.localeCompare(a.started_at)
+      )[0];
+
+      if (latestRun) {
+        // Use `ended_at ?? started_at` so an unfinished timestamp NEVER skips the interval check!
+        const refIso = latestRun.ended_at ?? latestRun.started_at;
+        const elapsedMin = (Date.now() - new Date(refIso).getTime()) / 60_000;
         if (elapsedMin < settings.round_interval_minutes) {
           return;
         }
       }
+
       await this.startScan({ trigger: 'scheduled' });
     } else if (settings.schedule_mode === 'continuous') {
       await this.startScan({ trigger: 'continuous' });
     }
   }
 
-  /**
-   * Drains the persistent IndexedDB queue sequentially (or bounded by concurrency),
-   * persisting checkpoints after each page and stopping cleanly if paused/stopped/target met.
-   */
   async processQueueLoop(): Promise<void> {
     if (this.activeLoopPromise) {
       return this.activeLoopPromise;
     }
 
-    this.activeLoopPromise = this.runQueueLoopInternal().finally(() => {
+    const token = generateId('runner');
+    this.localRunnerToken = token;
+
+    this.activeLoopPromise = this.runQueueLoopInternal(token).finally(() => {
+      if (this.localRunnerToken === token) {
+        this.localRunnerToken = null;
+      }
       this.activeLoopPromise = null;
     });
 
     return this.activeLoopPromise;
   }
 
-  private async runQueueLoopInternal(): Promise<void> {
+  private async runQueueLoopInternal(runnerToken: string): Promise<void> {
+    await saveRuntimeState({ active_runner_token: runnerToken });
+
     try {
       while (true) {
         const state = await getRuntimeState();
-        if (state.status !== 'running') {
+        if (
+          state.status !== 'running' ||
+          state.safety_lock_active ||
+          (state.active_runner_token && state.active_runner_token !== runnerToken)
+        ) {
           break;
         }
 
         const settings = await getSettings();
 
-        // Check operating window
         if (
           !isWithinOperatingHours(
             settings.allowed_start_hour,
@@ -369,11 +631,10 @@ export class ScanEngine {
             settings.reporting_timezone
           )
         ) {
-          await this.pauseScan('Outside allowed operating hours', false);
+          await this.pauseScan('Outside allowed operating hours');
           break;
         }
 
-        // Check daily target & page budget before claiming next task
         const reportDate = getTodayReportDate(settings.reporting_timezone);
         const dailyStats = await getDailyStatsSummary(reportDate);
 
@@ -381,39 +642,75 @@ export class ScanEngine {
           settings.stop_on_target_reached &&
           dailyStats.daily_unique_ads >= settings.daily_unique_ads_target
         ) {
+          const cancelled = await cancelPendingWorkWithReason(
+            state.active_run_id,
+            'DAILY_TARGET_REACHED'
+          );
+          if (cancelled.skippedTasks > 0) {
+            await recordPageOutcomeInDailyRollup(
+              reportDate,
+              'SUCCESS_ZERO_ADS',
+              cancelled.skippedTasks
+            );
+          }
           await this.completeActiveRun(
             state.active_run_id,
-            `DAILY_TARGET_REACHED (${dailyStats.daily_unique_ads}/${settings.daily_unique_ads_target})`
+            'COMPLETED_DAILY_TARGET_REACHED',
+            `Daily unique ads target reached (${dailyStats.daily_unique_ads}/${settings.daily_unique_ads_target})`
           );
           break;
         }
 
-        if (dailyStats.pages_scanned >= settings.daily_page_budget) {
+        if (dailyStats.valid_pages >= settings.daily_page_budget) {
+          const cancelled = await cancelPendingWorkWithReason(
+            state.active_run_id,
+            'DAILY_PAGE_BUDGET_REACHED'
+          );
+          if (cancelled.skippedTasks > 0) {
+            await recordPageOutcomeInDailyRollup(
+              reportDate,
+              'SUCCESS_ZERO_ADS',
+              cancelled.skippedTasks
+            );
+          }
           await this.completeActiveRun(
             state.active_run_id,
-            `DAILY_PAGE_BUDGET_REACHED (${dailyStats.pages_scanned}/${settings.daily_page_budget})`
+            'COMPLETED_PAGE_BUDGET_REACHED',
+            `Daily page budget reached (${dailyStats.valid_pages}/${settings.daily_page_budget})`
           );
           break;
         }
 
-        const task = await claimNextPendingTask();
+        const task = await claimNextPendingTask(state.active_run_id);
         if (!task) {
-          await this.completeActiveRun(state.active_run_id, 'QUEUE_COMPLETED');
+          await this.completeActiveRun(
+            state.active_run_id,
+            null,
+            null
+          );
           break;
         }
 
         await saveRuntimeState({
+          current_job_id: task.job_id ?? null,
           current_task_id: task.task_id,
           current_category_name: `${task.category_name} (p.${task.page_number}, ${task.sort_mode})`,
         });
 
-        await this.executeSingleTask(task, settings);
+        await this.executeSingleTask(task, settings, reportDate);
 
-        // Polite jittered delay between pages (skipped in deterministic simulation mode)
         const afterState = await getRuntimeState();
-        if (afterState.status === 'running' && !this.simulationProvider) {
-          const minD = settings.min_delay_between_pages_ms;
-          const maxD = Math.max(minD, settings.max_delay_between_pages_ms);
+        if (
+          afterState.status === 'running' &&
+          !afterState.safety_lock_active &&
+          !this.simulationProvider
+        ) {
+          const minD = settings.simulation_fixture_mode
+            ? 150
+            : settings.min_delay_between_pages_ms;
+          const maxD = settings.simulation_fixture_mode
+            ? 250
+            : Math.max(minD, settings.max_delay_between_pages_ms);
           const jitter = minD + Math.floor(Math.random() * (maxD - minD + 1));
           await new Promise((r) => setTimeout(r, jitter));
         }
@@ -421,44 +718,245 @@ export class ScanEngine {
     } finally {
       const finalState = await getRuntimeState();
       if (finalState.status !== 'running') {
-        await this.releaseScannerTab();
+        await this.releaseScannerTab(true);
       }
     }
   }
 
-  private async executeSingleTask(task: ScanTask, settings: CollectorSettings): Promise<void> {
+  private async executeSingleTask(
+    task: ScanTask,
+    settings: CollectorSettings,
+    reportDate: string
+  ): Promise<void> {
     const t0 = Date.now();
-    try {
-      const extraction = await this.fetchAndExtractTaskPage(task, settings);
+    const job = task.job_id ? await getScanJob(task.job_id) : undefined;
 
-      // 1. Immediate Compliance & Safety Halt (CAPTCHA, 429, 403)
-      if (extraction.safety.blocked) {
+    // Check if target was disabled mid-run
+    const allTargets = await getAllScanTargets();
+    const target = allTargets.find((t) => t.id === task.category_id);
+    if (target && !target.enabled) {
+      await updateScanTask({
+        ...task,
+        status: 'skipped',
+        skip_reason: 'TARGET_DISABLED',
+        completed_at: nowUtcIso(),
+        error_code: 'TARGET_DISABLED',
+      });
+      if (job) {
+        await updateScanJob({
+          ...job,
+          status: 'skipped',
+          skip_reason: 'TARGET_DISABLED',
+        });
+      }
+      await recordPageOutcomeInDailyRollup(reportDate, 'SUCCESS_ZERO_ADS', 1);
+      return;
+    }
+
+    try {
+      const extraction = await this.fetchAndExtractTaskPage(
+        task,
+        settings,
+        job?.last_page_signature ?? null
+      );
+      const durationMs = Date.now() - t0;
+
+      // Re-check runtime state in case operator clicked Stop/Pause while tab was loading!
+      const postFetchState = await getRuntimeState();
+      if (postFetchState.status === 'stopping' || postFetchState.status === 'stopped') {
         await updateScanTask({
           ...task,
-          status: 'paused',
+          status: 'skipped',
+          skip_reason: 'OPERATOR_STOPPED',
           completed_at: nowUtcIso(),
-          duration_ms: Date.now() - t0,
-          error_code: extraction.safety.code,
-          error_message: extraction.safety.message,
+          duration_ms: durationMs,
+          error_code: 'OPERATOR_STOPPED',
+        });
+        return;
+      }
+
+      // 1. CAPTCHA or Access Restriction -> Immediate Global Safety Lock!
+      if (
+        extraction.outcome === 'CAPTCHA_DETECTED' ||
+        extraction.outcome === 'ACCESS_RESTRICTED' ||
+        extraction.safety.blocked
+      ) {
+        const outcome =
+          extraction.outcome === 'CAPTCHA_DETECTED'
+            ? 'CAPTCHA_DETECTED'
+            : 'ACCESS_RESTRICTED';
+
+        await updateScanTask({
+          ...task,
+          status: 'safety_paused',
+          outcome,
+          actual_url: extraction.diagnostics.actual_url,
+          detected_page: extraction.diagnostics.detected_page,
+          diagnostics: extraction.diagnostics,
+          completed_at: nowUtcIso(),
+          duration_ms: durationMs,
+          error_code: extraction.safety.code ?? outcome,
+          error_message: extraction.safety.message ?? extraction.diagnostics.error_reason,
         });
 
-        if (settings.pause_on_captcha_or_rate_limit) {
-          await this.pauseScan(
-            `${extraction.safety.code}: ${extraction.safety.message}`,
-            true
+        await recordPageOutcomeInDailyRollup(reportDate, outcome);
+
+        const run = await getScanRun(task.run_id);
+        if (run) {
+          await saveScanRun({
+            ...run,
+            attempted_pages: run.attempted_pages + 1,
+            restricted_pages: run.restricted_pages + 1,
+          });
+        }
+
+        if (target) {
+          await upsertScanTarget(
+            applyAdaptiveTargetUpdate(
+              target,
+              {
+                outcome,
+                rawAds: 0,
+                newlyAddedToDailyUnique: 0,
+                newListingsToSystem: 0,
+                uniqueShopsOnPage: 0,
+                detectedMaxPages: null,
+                durationMs,
+                errorReason: extraction.safety.message,
+              },
+              settings
+            )
           );
+        }
+
+        await this.pauseScan(
+          `${extraction.safety.code ?? outcome}: ${extraction.safety.message ?? 'Access restricted'}`,
+          { isSafety: true, code: extraction.safety.code ?? outcome }
+        );
+        return;
+      }
+
+      // 2. Invalid Page (Redirected to Page 1 / Repeated Content / Non-collection URL) or Incomplete Render
+      if (
+        extraction.outcome === 'INVALID_PAGE' ||
+        extraction.outcome === 'INCOMPLETE_RENDER' ||
+        extraction.outcome === 'EXTRACTOR_ERROR'
+      ) {
+        // Redirect to Page 1 or repeated content on Page > 1 means pagination actually ended on Etsy!
+        const isPaginationBounce =
+          task.page_number > 1 &&
+          (extraction.diagnostics.redirected_to_page_one ||
+            extraction.diagnostics.repeated_content_detected);
+
+        if (isPaginationBounce) {
+          await updateScanTask({
+            ...task,
+            status: 'skipped',
+            outcome: 'INVALID_PAGE',
+            skip_reason: 'PAGINATION_END',
+            actual_url: extraction.diagnostics.actual_url,
+            detected_page: extraction.diagnostics.detected_page,
+            diagnostics: extraction.diagnostics,
+            completed_at: nowUtcIso(),
+            duration_ms: durationMs,
+            error_code: 'PAGINATION_BOUNCE_TO_PAGE_1',
+            error_message: extraction.diagnostics.error_reason,
+          });
+          if (job) {
+            await updateScanJob({
+              ...job,
+              status: 'completed',
+              stop_reason: 'PAGINATION_END',
+            });
+          }
+          await this.skipLegacyPreQueuedHigherPages(task, 'PAGINATION_END', reportDate);
+          await recordPageOutcomeInDailyRollup(reportDate, 'SUCCESS_ZERO_ADS', 1);
+
+          const run = await getScanRun(task.run_id);
+          if (run) {
+            await saveScanRun({
+              ...run,
+              skipped_pages: run.skipped_pages + 1,
+              completed_targets: run.completed_targets + 1,
+            });
+          }
+          return;
+        }
+
+        // Otherwise treat as technical page failure (retryable up to max_attempts, NEVER committed as 0-ads valid page!)
+        const canRetry =
+          extraction.outcome === 'INCOMPLETE_RENDER' &&
+          task.attempt_count < task.max_attempts;
+
+        await updateScanTask({
+          ...task,
+          status: canRetry ? 'pending' : 'failed',
+          outcome: extraction.outcome,
+          actual_url: extraction.diagnostics.actual_url,
+          detected_page: extraction.diagnostics.detected_page,
+          diagnostics: extraction.diagnostics,
+          completed_at: canRetry ? null : nowUtcIso(),
+          duration_ms: durationMs,
+          error_code: extraction.outcome,
+          error_message: extraction.diagnostics.error_reason,
+        });
+
+        if (!canRetry) {
+          await recordPageOutcomeInDailyRollup(reportDate, extraction.outcome);
+          if (job) {
+            await updateScanJob({
+              ...job,
+              attempted_pages: job.attempted_pages + 1,
+              status: 'failed',
+              stop_reason: extraction.diagnostics.error_reason,
+            });
+          }
+          const run = await getScanRun(task.run_id);
+          if (run) {
+            await saveScanRun({
+              ...run,
+              attempted_pages: run.attempted_pages + 1,
+              error_pages: run.error_pages + 1,
+              tasks_failed: run.tasks_failed + 1,
+            });
+          }
+          if (target) {
+            await upsertScanTarget(
+              applyAdaptiveTargetUpdate(
+                target,
+                {
+                  outcome: extraction.outcome,
+                  rawAds: 0,
+                  newlyAddedToDailyUnique: 0,
+                  newListingsToSystem: 0,
+                  uniqueShopsOnPage: 0,
+                  detectedMaxPages: null,
+                  durationMs,
+                  errorReason: extraction.diagnostics.error_reason,
+                },
+                settings
+              )
+            );
+          }
         }
         return;
       }
 
-      // 2. Persist observations & deduplicate across 3 levels
-      const ingested = await ingestObservationsBatch(extraction.observations);
-      const durationMs = Date.now() - t0;
+      // 3. Valid Page (`SUCCESS_WITH_ADS` or `SUCCESS_ZERO_ADS`) -> Commit Observations & Rollups!
+      const defaultSync = settings.backend_enabled ? 'ready_to_sync' : 'local_only';
+      const ingested = await ingestObservationsBatch(extraction.observations, {
+        defaultSyncStatus: defaultSync,
+      });
 
-      // 3. Mark task completed
+      await recordPageOutcomeInDailyRollup(reportDate, extraction.outcome);
+
       await updateScanTask({
         ...task,
         status: 'completed',
+        outcome: extraction.outcome,
+        actual_url: extraction.diagnostics.actual_url,
+        detected_page: extraction.diagnostics.detected_page,
+        diagnostics: extraction.diagnostics,
         completed_at: nowUtcIso(),
         duration_ms: durationMs,
         ads_found: ingested.insertedObservations,
@@ -469,38 +967,105 @@ export class ScanEngine {
         error_message: null,
       });
 
-      // 4. If page had no next page or was empty, skip remaining higher page tasks for same category+sort in this run!
-      if (!extraction.has_next_page || extraction.is_empty_results) {
-        await this.skipRemainingPagesForTarget(task);
+      // 4. Lazy Next-Page Generation on Parent ScanJob
+      let jobCompletedThisTurn = false;
+      let spawnedNextTask = false;
+
+      if (job) {
+        const nextPage = task.page_number + 1;
+        const canContinueJob =
+          extraction.has_next_page &&
+          !extraction.is_empty_results &&
+          nextPage <= job.effective_max_pages;
+
+        if (canContinueJob) {
+          const updatedJob = {
+            ...job,
+            status: 'running' as const,
+            attempted_pages: job.attempted_pages + 1,
+            valid_pages: job.valid_pages + 1,
+            ads_found: job.ads_found + ingested.insertedObservations,
+            next_page_to_scan: nextPage + 1,
+            last_page_signature: extraction.diagnostics.page_signature,
+          };
+          await updateScanJob(updatedJob);
+
+          const nextTask = createPageTaskFromJob(
+            updatedJob,
+            nextPage,
+            settings.max_task_retries
+          );
+          const added = await enqueueScanTasks([nextTask]);
+          spawnedNextTask = added > 0;
+        } else {
+          jobCompletedThisTurn = true;
+          const endReason = !extraction.has_next_page || extraction.is_empty_results
+            ? 'PAGINATION_END'
+            : 'COMPLETED_EFFECTIVE_PAGES';
+
+          await updateScanJob({
+            ...job,
+            status: 'completed',
+            attempted_pages: job.attempted_pages + 1,
+            valid_pages: job.valid_pages + 1,
+            ads_found: job.ads_found + ingested.insertedObservations,
+            last_page_signature: extraction.diagnostics.page_signature,
+            stop_reason: endReason,
+          });
+        }
+      } else if (!extraction.has_next_page || extraction.is_empty_results) {
+        // Legacy V1 pre-queued tasks compatibility
+        await this.skipLegacyPreQueuedHigherPages(task, 'PAGINATION_END', reportDate);
       }
 
-      // 5. Update Run statistics
+      // 5. Update Run Summary (`round_unique_ads` vs `daily_new_additions` tracked distinctly!)
       const run = await getScanRun(task.run_id);
       if (run) {
+        const nextRoundUnique = run.round_unique_ads + ingested.newlyAddedToRoundUnique;
+        const nextDailyAdditions =
+          run.daily_new_additions + ingested.newlyAddedToDailyUnique;
+
         await saveScanRun({
           ...run,
+          attempted_pages: run.attempted_pages + 1,
+          valid_pages: run.valid_pages + 1,
           pages_scanned: run.pages_scanned + 1,
+          pages_with_ads:
+            run.pages_with_ads +
+            (extraction.outcome === 'SUCCESS_WITH_ADS' ? 1 : 0),
+          zero_ads_pages:
+            run.zero_ads_pages +
+            (extraction.outcome === 'SUCCESS_ZERO_ADS' ? 1 : 0),
+          tasks_total: run.tasks_total + (spawnedNextTask ? 1 : 0),
           tasks_completed: run.tasks_completed + 1,
+          completed_targets:
+            run.completed_targets + (jobCompletedThisTurn ? 1 : 0),
           raw_ads_found: run.raw_ads_found + ingested.insertedObservations,
-          unique_ads_found: run.unique_ads_found + ingested.newlyAddedToDailyUnique,
+          round_unique_ads: nextRoundUnique,
+          daily_new_additions: nextDailyAdditions,
+          unique_ads_found: nextRoundUnique,
           new_listings_found: run.new_listings_found + ingested.newListingsToSystem,
-          existing_listings_found: run.existing_listings_found + ingested.existingListings,
-          duplicate_ads_found: run.duplicate_ads_found + ingested.duplicateObservationsToday,
+          existing_listings_found:
+            run.existing_listings_found + ingested.existingListings,
+          duplicate_ads_found:
+            run.duplicate_ads_found + ingested.duplicateObservationsToday,
+          duration_ms: Math.max(0, Date.now() - new Date(run.started_at).getTime()),
         });
       }
 
-      // 6. Update Category / Adaptive Discovery statistics
-      const targets = await getAllScanTargets();
-      const target = targets.find((t) => t.id === task.category_id);
+      // 6. Update Target Health & Discovery Score
       if (target) {
         const updatedTarget = applyAdaptiveTargetUpdate(
           target,
           {
+            outcome: extraction.outcome,
             rawAds: ingested.insertedObservations,
             newlyAddedToDailyUnique: ingested.newlyAddedToDailyUnique,
             newListingsToSystem: ingested.newListingsToSystem,
+            uniqueShopsOnPage: ingested.uniqueShopsInBatch,
+            detectedMaxPages: extraction.diagnostics.max_detected_page,
             durationMs,
-            hadError: false,
+            errorReason: null,
           },
           settings
         );
@@ -509,36 +1074,90 @@ export class ScanEngine {
 
       await saveRuntimeState({ consecutive_errors: 0 });
     } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
       const durationMs = Date.now() - t0;
+
+      // Distinguish intentional Stop/Pause tab cleanup from genuine failures!
+      if (err instanceof TabClosedError && err.intentional) {
+        await updateScanTask({
+          ...task,
+          status: 'skipped',
+          skip_reason: 'OPERATOR_STOPPED',
+          completed_at: nowUtcIso(),
+          duration_ms: durationMs,
+          error_code: 'TAB_CLEANUP_ON_STOP',
+        });
+        return;
+      }
+
+      const currentState = await getRuntimeState();
+      if (currentState.status === 'stopping' || currentState.status === 'stopped') {
+        await updateScanTask({
+          ...task,
+          status: 'skipped',
+          skip_reason: 'OPERATOR_STOPPED',
+          completed_at: nowUtcIso(),
+          duration_ms: durationMs,
+        });
+        return;
+      }
+
+      const isExternalTabClose = err instanceof TabClosedError && !err.intentional;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errCode = isExternalTabClose ? 'SCAN_TAB_CLOSED_EXTERNALLY' : 'NETWORK_OR_TAB_ERROR';
+
+      // Clear stale scanner_tab_id if tab was closed externally so next retry creates a fresh tab
+      if (isExternalTabClose) {
+        await saveRuntimeState({ scanner_tab_id: null });
+      }
+
       const canRetry = task.attempt_count < task.max_attempts;
 
       await updateScanTask({
         ...task,
         status: canRetry ? 'pending' : 'failed',
+        outcome: 'NETWORK_ERROR',
         completed_at: canRetry ? null : nowUtcIso(),
         duration_ms: durationMs,
-        error_code: canRetry ? 'RETRY_SCHEDULED' : 'TASK_FAILED',
+        error_code: canRetry ? 'RETRY_SCHEDULED' : errCode,
         error_message: errMsg,
       });
 
       if (!canRetry) {
+        await recordPageOutcomeInDailyRollup(reportDate, 'NETWORK_ERROR');
+        if (job) {
+          await updateScanJob({
+            ...job,
+            attempted_pages: job.attempted_pages + 1,
+            status: 'failed',
+            stop_reason: errMsg,
+          });
+        }
         const run = await getScanRun(task.run_id);
         if (run) {
           await saveScanRun({
             ...run,
+            attempted_pages: run.attempted_pages + 1,
+            error_pages: run.error_pages + 1,
             tasks_failed: run.tasks_failed + 1,
           });
         }
       }
 
-      await appendLog('error', 'engine', 'TASK_ERROR', `Task ${task.task_id} failed: ${errMsg}`, {
-        url: task.target_url,
-        attempt: task.attempt_count,
-      });
+      await appendLog(
+        isExternalTabClose && canRetry ? 'warn' : 'error',
+        'engine',
+        errCode,
+        `Task ${task.task_id} (${task.category_name} p.${task.page_number}): ${errMsg}`,
+        {
+          url: task.target_url,
+          attempt: task.attempt_count,
+          run_id: task.run_id,
+          round_number: task.round_number,
+          target_id: task.category_id,
+        }
+      );
 
-      const state = await getRuntimeState();
-      const consecutive = state.consecutive_errors + 1;
+      const consecutive = currentState.consecutive_errors + 1;
       await saveRuntimeState({
         consecutive_errors: consecutive,
         last_error: errMsg,
@@ -546,8 +1165,7 @@ export class ScanEngine {
 
       if (consecutive >= settings.max_consecutive_errors) {
         await this.pauseScan(
-          `Paused after ${consecutive} consecutive page errors (last: ${errMsg})`,
-          false
+          `Paused after ${consecutive} consecutive page errors (last: ${errMsg})`
         );
       }
     }
@@ -555,15 +1173,19 @@ export class ScanEngine {
 
   private async fetchAndExtractTaskPage(
     task: ScanTask,
-    settings: CollectorSettings
+    settings: CollectorSettings,
+    previousPageSignature: string | null
   ): Promise<PageExtractionResult> {
-    const context: ExtractionContext = {
+    const defaultSync = settings.backend_enabled ? 'ready_to_sync' : 'local_only';
+    const baseContext: ExtractionContext = {
       pageUrl: task.target_url,
       categoryId: task.category_id,
       categoryName: task.category_name,
       sourceType: task.source_type,
       sortMode: task.sort_mode,
       pageNumber: task.page_number,
+      previousPageSignature,
+      defaultSyncStatus: defaultSync,
       market: settings.market,
       runId: task.run_id,
       taskId: task.task_id,
@@ -571,87 +1193,105 @@ export class ScanEngine {
       reportingTimezone: settings.reporting_timezone,
     };
 
-    // Fixture / Simulation mode for safe offline testing & soak benchmarks
     if (this.simulationProvider || settings.simulation_fixture_mode) {
-      const html = this.simulationProvider
+      const provided = this.simulationProvider
         ? await this.simulationProvider(task.target_url, task)
         : this.buildBuiltInFixtureHtml(task);
+      const html = typeof provided === 'string' ? provided : provided.html;
+      const actualUrl =
+        typeof provided === 'string'
+          ? task.target_url
+          : (provided.actualUrl ?? task.target_url);
       const doc = new DOMParser().parseFromString(html, 'text/html');
-      return extractAdsFromDocument(doc, context);
+      return extractAdsFromDocument(doc, { ...baseContext, actualUrl });
     }
 
-    // Real Browser Tab Extraction via Content Script
-    let tabId: number | null = null;
     const state = await getRuntimeState();
+    const candidateTabId = settings.reuse_scanner_tab ? state.scanner_tab_id : null;
 
-    if (settings.reuse_scanner_tab && state.scanner_tab_id !== null) {
-      const existingTab = await this.adapter.getTab(state.scanner_tab_id);
-      if (existingTab) {
-        tabId = existingTab.id;
-        await this.adapter.updateTab(tabId, task.target_url);
+    const loadedTab = await this.adapter.navigateTabAndWait(
+      candidateTabId,
+      task.target_url,
+      {
+        active: settings.scanner_tab_active,
+        timeoutMs: settings.page_load_timeout_ms,
       }
-    }
+    );
 
-    if (tabId === null) {
-      const created = await this.adapter.createTab(task.target_url, settings.scanner_tab_active);
-      tabId = created.id;
-      await saveRuntimeState({ scanner_tab_id: tabId });
-    }
+    await saveRuntimeState({ scanner_tab_id: loadedTab.id });
 
     try {
-      await this.adapter.waitForTabComplete(tabId, settings.page_load_timeout_ms);
       const req: ContentExtractRequest = {
         type: 'ETSY_ADS_EXTRACT_PAGE',
-        context,
+        context: {
+          ...baseContext,
+          actualUrl: loadedTab.url ?? task.target_url,
+        },
         settleDelayMs: settings.render_settle_delay_ms,
         scrollForLazyCards: true,
       };
       const response = await this.adapter.sendTabMessage<
         ContentExtractRequest,
         ContentExtractResponse
-      >(tabId, req, settings.page_load_timeout_ms);
+      >(loadedTab.id, req, settings.page_load_timeout_ms);
 
       if (!response || !response.ok) {
-        throw new Error(response?.error ?? 'Empty response from content script');
+        throw new Error(response?.error ?? `Empty response from content script (${EXTRACTOR_VERSION})`);
       }
       return response.result;
     } finally {
-      if (!settings.reuse_scanner_tab && tabId !== null) {
-        await this.adapter.closeTab(tabId);
+      if (!settings.reuse_scanner_tab) {
+        await this.adapter.closeTab(loadedTab.id, true);
         await saveRuntimeState({ scanner_tab_id: null });
       }
     }
   }
 
   private buildBuiltInFixtureHtml(task: ScanTask): string {
-    // Deterministic built-in fixture generator when operator runs safe UI dry-run mode
     const cards: string[] = [];
     let hash = 0;
     for (let i = 0; i < task.category_id.length; i++) {
       hash = (hash * 31 + task.category_id.charCodeAt(i)) % 900000;
     }
     const sortOffset = task.sort_mode === 'most_recent' ? 500 : 0;
+    const isSearch = task.source_type === 'search';
+
     for (let adIdx = 1; adIdx <= 16; adIdx++) {
-      // Simulate realistic overlap (~35% overlap across pages/rounds)
-      const idNum = 1500000000 + hash * 100 + sortOffset + ((task.page_number - 1) * 10 + adIdx);
+      const idNum =
+        1500000000 + hash * 100 + sortOffset + ((task.page_number - 1) * 10 + adIdx);
+      const badgeHtml = isSearch
+        ? `<p class="wt-text-caption"><span class="wt-screen-reader-only">Ad from shop PodStudio${(adIdx % 12) + 1}</span><span aria-hidden="true">Ad by Etsy seller</span></p>`
+        : `<span>Ad by Etsy seller</span>`;
       cards.push(`
         <div class="v2-listing-card" data-listing-id="${idNum}" data-shop-id="${8000 + (adIdx % 12)}">
           <a class="listing-link" href="https://www.etsy.com/listing/${idNum}/${task.category_id}-item-${adIdx}">
             <h3 class="v2-listing-card__title">${task.category_name} Sponsored Design #${adIdx}</h3>
-            <span>Ad by Etsy seller</span>
+            ${badgeHtml}
             <p class="shop-name" data-shop-name="PodStudio${(adIdx % 12) + 1}">PodStudio${(adIdx % 12) + 1}</p>
             <p><span class="currency-symbol">$</span><span class="currency-value">${(18.99 + (adIdx % 9)).toFixed(2)}</span></p>
           </a>
         </div>`);
     }
-    return `<!doctype html><html><body>${cards.join('')}<nav data-clg-id="WtPagination"><a href="?page=${task.page_number + 1}">Next</a></nav></body></html>`;
+    return `<!doctype html><html><body>
+      <div class="wt-action-group"><button>Filter</button></div>
+      ${cards.join('')}
+      <nav data-clg-id="WtPagination" aria-label="Pagination">
+        <a aria-current="page" data-page="${task.page_number}" href="${task.target_url}">${task.page_number}</a>
+        <a data-page="${task.page_number + 1}" href="?page=${task.page_number + 1}">Next</a>
+      </nav>
+    </body></html>`;
   }
 
-  private async skipRemainingPagesForTarget(completedTask: ScanTask): Promise<void> {
-    const pendingInRun = await getScanTasks({ status: 'pending' });
+  private async skipLegacyPreQueuedHigherPages(
+    completedTask: ScanTask,
+    reason: 'PAGINATION_END',
+    reportDate: string
+  ): Promise<void> {
+    const pendingInRun = await getScanTasks({ runId: completedTask.run_id });
+    let skipped = 0;
     for (const candidate of pendingInRun) {
       if (
-        candidate.run_id === completedTask.run_id &&
+        candidate.status === 'pending' &&
         candidate.category_id === completedTask.category_id &&
         candidate.sort_mode === completedTask.sort_mode &&
         candidate.page_number > completedTask.page_number
@@ -659,48 +1299,112 @@ export class ScanEngine {
         await updateScanTask({
           ...candidate,
           status: 'skipped',
+          skip_reason: reason,
           completed_at: nowUtcIso(),
-          error_code: 'NO_MORE_PAGES',
+          error_code: reason,
         });
+        skipped++;
       }
+    }
+    if (skipped > 0) {
+      await recordPageOutcomeInDailyRollup(reportDate, 'SUCCESS_ZERO_ADS', skipped);
     }
   }
 
-  private async completeActiveRun(runId: string | null, reason: string): Promise<void> {
-    await cancelPendingTasksForStop(runId);
-
+  /**
+   * Section 7: Evaluates accurate terminal RunStatus & CompletionReason (never false COMPLETED!).
+   */
+  private async completeActiveRun(
+    runId: string | null,
+    explicitReason: CompletionReason | null,
+    explicitMessage: string | null
+  ): Promise<void> {
     if (runId) {
       const run = await getScanRun(runId);
+      const jobs = await getJobsForRun(runId);
+
       if (run) {
+        let finalStatus: RunStatus = 'completed';
+        let finalReason: CompletionReason = explicitReason ?? 'COMPLETED_AS_PLANNED';
+        let stopMessage = explicitMessage;
+
+        const hasFailedJobsOrTasks =
+          run.error_pages > 0 ||
+          run.tasks_failed > 0 ||
+          jobs.some((j) => j.status === 'failed');
+        const allEndedByPagination =
+          jobs.length > 0 &&
+          jobs.every((j) => j.stop_reason === 'PAGINATION_END');
+
+        if (run.attempted_pages > 0 && run.valid_pages === 0) {
+          finalStatus = 'failed';
+          finalReason = 'FAILED';
+          stopMessage =
+            stopMessage ??
+            `All ${run.attempted_pages} attempted page(s) failed validation or extraction.`;
+        } else if (hasFailedJobsOrTasks && !explicitReason) {
+          finalStatus = 'partially_completed';
+          finalReason = 'PARTIALLY_COMPLETED';
+          stopMessage =
+            stopMessage ??
+            `Partially completed: ${run.valid_pages} valid pages, ${run.error_pages} error pages.`;
+        } else if (!explicitReason && allEndedByPagination) {
+          finalStatus = 'completed';
+          finalReason = 'COMPLETED_PAGINATION_END';
+          stopMessage = 'Completed all available pages across targets (pagination end).';
+        } else if (!explicitReason) {
+          finalStatus = 'completed';
+          finalReason = 'COMPLETED_AS_PLANNED';
+          stopMessage = `Completed planned scan (${run.valid_pages} valid pages).`;
+        }
+
+        const completedTargetsCount = new Set(
+          jobs.filter((j) => j.status === 'completed').map((j) => j.category_id)
+        ).size;
+
         await saveScanRun({
           ...run,
-          status: 'completed',
+          status: finalStatus,
+          completion_reason: finalReason,
+          completed_targets: Math.max(run.completed_targets, completedTargetsCount),
           ended_at: nowUtcIso(),
-          stop_reason: reason,
+          duration_ms: Math.max(0, Date.now() - new Date(run.started_at).getTime()),
+          stop_reason: stopMessage ?? finalReason,
         });
       }
     }
 
-    await this.releaseScannerTab();
+    await this.releaseScannerTab(true);
+    const currentState = await getRuntimeState();
+
     await saveRuntimeState({
-      status: 'idle',
+      status: currentState.safety_lock_active ? 'safety_paused' : 'idle',
       active_run_id: null,
+      active_runner_token: null,
+      current_job_id: null,
       current_task_id: null,
       current_category_name: null,
     });
 
-    await appendLog('info', 'engine', 'RUN_COMPLETED', `Scan run completed: ${reason}`);
+    await appendLog(
+      'info',
+      'engine',
+      'RUN_FINALIZED',
+      `Run finalized (${explicitReason ?? 'QUEUE_DRAINED'}): ${explicitMessage ?? 'Done'}`,
+      { run_id: runId }
+    );
 
     if (runId && this.onRunCompletedHook) {
       await this.onRunCompletedHook(runId);
     }
   }
 
-  private async releaseScannerTab(): Promise<void> {
+  private async releaseScannerTab(intentional = true): Promise<void> {
     const state = await getRuntimeState();
     if (state.scanner_tab_id !== null) {
-      await this.adapter.closeTab(state.scanner_tab_id);
+      const id = state.scanner_tab_id;
       await saveRuntimeState({ scanner_tab_id: null });
+      await this.adapter.closeTab(id, intentional);
     }
   }
 }

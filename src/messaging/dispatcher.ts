@@ -1,19 +1,25 @@
+import { computeEffectiveMaxPages } from '../engine/adaptive-discovery';
+import { evaluateCollectionFeasibility } from '../engine/feasibility';
 import type { ScanEngine } from '../engine/scan-engine';
 import { triggerExportDownload } from '../pipeline/exporter';
 import type { BackendSyncClient } from '../pipeline/sync-client';
 import {
+  bulkUpdateScanTargets,
   clearLogs,
   deleteScanTarget,
   ensureSeedScanTargets,
   getAllScanTargets,
   getDailyStatsSummary,
+  getJobsForRun,
   getPendingSyncCount,
   getRecentLogs,
   getRecentScanRuns,
   getRuntimeState,
+  getScanRun,
   getScanTasks,
   getSettings,
   getStorageDiagnostics,
+  getSyncBacklogBreakdown,
   getSyncBatches,
   getTaskQueueCounts,
   importScanTargets,
@@ -25,9 +31,11 @@ import {
 import { getTodayReportDate } from '../utils/time';
 import type {
   OverviewSnapshot,
+  RunDetailsSnapshot,
   RuntimeCommand,
   RuntimeResponse,
   SyncStateSnapshot,
+  TargetDiagnosticsSnapshot,
 } from './protocol';
 
 export async function buildOverviewSnapshot(): Promise<OverviewSnapshot> {
@@ -40,27 +48,43 @@ export async function buildOverviewSnapshot(): Promise<OverviewSnapshot> {
     dailyStats,
     queueCounts,
     pendingSyncCount,
+    syncBacklog,
     targets,
     recentRuns,
+    recentLogs,
     storage,
   ] = await Promise.all([
     getRuntimeState(),
     getDailyStatsSummary(reportDate),
     getTaskQueueCounts(),
     getPendingSyncCount(),
+    getSyncBacklogBreakdown(),
     getAllScanTargets(),
     getRecentScanRuns(20),
+    getRecentLogs({ limit: 40 }),
     getStorageDiagnostics(),
   ]);
+
+  const activeRunId = runtime.active_run_id ?? recentRuns[0]?.run_id ?? null;
+  const activeJobs = activeRunId ? await getJobsForRun(activeRunId) : [];
+
+  const feasibility = evaluateCollectionFeasibility(settings, dailyStats, targets);
+  const recentIssues = recentLogs
+    .filter((l) => l.level === 'safety' || l.level === 'error' || l.level === 'warn')
+    .slice(0, 8);
 
   return {
     runtime,
     settings,
     dailyStats,
+    feasibility,
     queueCounts,
     pendingSyncCount,
+    syncBacklog,
     targets,
     recentRuns,
+    activeJobs,
+    recentIssues,
     storage,
   };
 }
@@ -90,11 +114,17 @@ export function createCommandDispatcher(
         }
 
         case 'PAUSE_SCAN':
-          await engine.pauseScan('Paused manually by operator', false);
+          await engine.pauseScan('Paused manually by operator');
           return { ok: true, data: { paused: true } };
 
         case 'RESUME_SCAN': {
           const res = await engine.resumeScan(Boolean(cmd.acknowledgeSafety));
+          if (!res.ok) return { ok: false, error: res.message };
+          return { ok: true, data: res };
+        }
+
+        case 'ACKNOWLEDGE_SAFETY_LOCK': {
+          const res = await engine.acknowledgeSafetyLock(Boolean(cmd.resumeNow));
           if (!res.ok) return { ok: false, error: res.message };
           return { ok: true, data: res };
         }
@@ -109,6 +139,11 @@ export function createCommandDispatcher(
         case 'UPSERT_TARGET':
           return { ok: true, data: await upsertScanTarget(cmd.target) };
 
+        case 'BULK_UPDATE_TARGETS': {
+          const count = await bulkUpdateScanTargets(cmd.ids, cmd.patch);
+          return { ok: true, data: { updated: count } };
+        }
+
         case 'DELETE_TARGET':
           await deleteScanTarget(cmd.id);
           return { ok: true, data: { deleted: cmd.id } };
@@ -119,13 +154,43 @@ export function createCommandDispatcher(
             data: await importScanTargets(cmd.targets, cmd.replaceExisting),
           };
 
+        case 'GET_TARGET_DIAGNOSTICS': {
+          const [targets, settings, allTasks, logs] = await Promise.all([
+            getAllScanTargets(),
+            getSettings(),
+            getScanTasks({ limit: 400 }),
+            getRecentLogs({ targetId: cmd.targetId, limit: 30 }),
+          ]);
+          const target = targets.find((t) => t.id === cmd.targetId) ?? null;
+          const recentTasks = allTasks
+            .filter((t) => t.category_id === cmd.targetId)
+            .slice(0, 25);
+          const snap: TargetDiagnosticsSnapshot = {
+            target,
+            effectiveMaxPages: target
+              ? computeEffectiveMaxPages(target, settings)
+              : 0,
+            recentTasks,
+            recentLogs: logs,
+          };
+          return { ok: true, data: snap };
+        }
+
         case 'GET_TASKS':
           return {
             ok: true,
-            data: await getScanTasks({ status: cmd.status, limit: cmd.limit ?? 300 }),
+            data: await getScanTasks({
+              status: cmd.status,
+              runId: cmd.runId,
+              activeFocusOnly: cmd.activeFocusOnly,
+              offset: cmd.offset,
+              limit: cmd.limit ?? 200,
+            }),
           };
 
-        case 'QUERY_LISTINGS':
+        case 'QUERY_LISTINGS': {
+          const settings = await getSettings();
+          const today = getTodayReportDate(settings.reporting_timezone);
           return {
             ok: true,
             data: await queryMasterListings({
@@ -133,24 +198,49 @@ export function createCommandDispatcher(
               categoryId: cmd.categoryId,
               sortMode: cmd.sortMode,
               syncStatus: cmd.syncStatus,
+              listingState: cmd.listingState,
+              todayReportDate: today,
               offset: cmd.offset,
               limit: cmd.limit,
             }),
           };
+        }
 
         case 'GET_RUNS':
           return { ok: true, data: await getRecentScanRuns(cmd.limit ?? 100) };
 
-        case 'GET_SYNC_STATE': {
-          const [pendingObservations, batches, runtime, settings] = await Promise.all([
-            getPendingSyncCount(),
-            getSyncBatches(),
-            getRuntimeState(),
-            getSettings(),
+        case 'GET_RUN_DETAILS': {
+          const [run, jobs, tasks, logs] = await Promise.all([
+            getScanRun(cmd.runId),
+            getJobsForRun(cmd.runId),
+            getScanTasks({ runId: cmd.runId, limit: 500 }),
+            getRecentLogs({ limit: 200 }),
           ]);
+          const runLogs = logs.filter((l) => l.run_id === cmd.runId);
+          const detail: RunDetailsSnapshot = {
+            run: run ?? null,
+            jobs,
+            tasks,
+            logs: runLogs,
+          };
+          return { ok: true, data: detail };
+        }
+
+        case 'GET_SYNC_STATE': {
+          const [pendingObservations, backlog, batches, runtime, settings] =
+            await Promise.all([
+              getPendingSyncCount(),
+              getSyncBacklogBreakdown(),
+              getSyncBatches(),
+              getRuntimeState(),
+              getSettings(),
+            ]);
           const snapshot: SyncStateSnapshot = {
             pendingObservations,
-            batches: batches.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 100),
+            backlog,
+            batches: batches
+              .sort((a, b) => b.created_at.localeCompare(a.created_at))
+              .slice(0, 100),
             runtime,
             settings,
           };
@@ -166,6 +256,8 @@ export function createCommandDispatcher(
         case 'TRIGGER_EXPORT': {
           const res = await triggerExportDownload({
             reportDate: cmd.reportDate,
+            startDate: cmd.startDate,
+            endDate: cmd.endDate,
             format: cmd.format,
             singleFile: cmd.singleFile,
           });
@@ -175,7 +267,14 @@ export function createCommandDispatcher(
         case 'GET_LOGS':
           return {
             ok: true,
-            data: await getRecentLogs({ level: cmd.level, limit: cmd.limit ?? 300 }),
+            data: await getRecentLogs({
+              level: cmd.level,
+              search: cmd.search,
+              roundNumber: cmd.roundNumber,
+              targetId: cmd.targetId,
+              code: cmd.code,
+              limit: cmd.limit ?? 300,
+            }),
           };
 
         case 'CLEAR_LOGS':

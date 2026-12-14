@@ -102,7 +102,7 @@ export function findListingCardElements(doc: Document): Element[] {
   topLevel.sort((a, b) => {
     if (a === b) return 0;
     const pos = a.compareDocumentPosition(b);
-    return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    return pos & 4 ? -1 : 1; // 4 === Node.DOCUMENT_POSITION_FOLLOWING
   });
 
   return topLevel;

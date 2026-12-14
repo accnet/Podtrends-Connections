@@ -82,16 +82,16 @@ export interface BrowserAdapter {
   onInstalled(handler: (reason: string) => void | Promise<void>): void;
 }
 
-// Helper to detect raw WebExtension namespace safely
+// Helper to detect raw WebExtension namespace safely (requires active extension runtime.id)
 function getRawApi(): typeof chrome | undefined {
   const g = globalThis as unknown as {
     browser?: typeof chrome;
     chrome?: typeof chrome;
   };
-  if (g.browser && g.browser.runtime) {
+  if (g.browser?.runtime?.id) {
     return g.browser;
   }
-  if (g.chrome && g.chrome.runtime) {
+  if (g.chrome?.runtime?.id) {
     return g.chrome;
   }
   return undefined;

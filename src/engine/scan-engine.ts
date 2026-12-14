@@ -17,6 +17,7 @@ import {
   getRunsForDate,
   getRuntimeState,
   getScanRun,
+  getScanTasks,
   getSettings,
   recoverOrphanedRunningTasks,
   saveRuntimeState,
@@ -52,7 +53,7 @@ export type SimulationPageProvider = (
  * - Enforces daily unique target, daily page budget, and allowed operating hours.
  */
 export class ScanEngine {
-  private isProcessingLoop = false;
+  private activeLoopPromise: Promise<void> | null = null;
   private simulationProvider: SimulationPageProvider | null = null;
   private onRunCompletedHook?: (runId: string) => Promise<void>;
 
@@ -113,7 +114,7 @@ export class ScanEngine {
       };
     }
 
-    if (state.status === 'running' && this.isProcessingLoop) {
+    if (state.status === 'running' && this.activeLoopPromise) {
       return { ok: true, message: 'Scan is already running', runId: state.active_run_id ?? undefined };
     }
 
@@ -290,7 +291,7 @@ export class ScanEngine {
           `Watchdog recovered hung tasks (requeued=${recovered.requeued}, failed=${recovered.failed})`
         );
       }
-      if (!this.isProcessingLoop) {
+      if (!this.activeLoopPromise) {
         void this.processQueueLoop();
       }
       return;
@@ -339,9 +340,18 @@ export class ScanEngine {
    * persisting checkpoints after each page and stopping cleanly if paused/stopped/target met.
    */
   async processQueueLoop(): Promise<void> {
-    if (this.isProcessingLoop) return;
-    this.isProcessingLoop = true;
+    if (this.activeLoopPromise) {
+      return this.activeLoopPromise;
+    }
 
+    this.activeLoopPromise = this.runQueueLoopInternal().finally(() => {
+      this.activeLoopPromise = null;
+    });
+
+    return this.activeLoopPromise;
+  }
+
+  private async runQueueLoopInternal(): Promise<void> {
     try {
       while (true) {
         const state = await getRuntimeState();
@@ -399,7 +409,7 @@ export class ScanEngine {
 
         await this.executeSingleTask(task, settings);
 
-        // Polite jittered delay between pages (skipped in deterministic simulation mode when min_delay=0 in tests)
+        // Polite jittered delay between pages (skipped in deterministic simulation mode)
         const afterState = await getRuntimeState();
         if (afterState.status === 'running' && !this.simulationProvider) {
           const minD = settings.min_delay_between_pages_ms;
@@ -409,7 +419,6 @@ export class ScanEngine {
         }
       }
     } finally {
-      this.isProcessingLoop = false;
       const finalState = await getRuntimeState();
       if (finalState.status !== 'running') {
         await this.releaseScannerTab();
@@ -639,7 +648,6 @@ export class ScanEngine {
   }
 
   private async skipRemainingPagesForTarget(completedTask: ScanTask): Promise<void> {
-    const { getScanTasks } = await import('../storage/repositories');
     const pendingInRun = await getScanTasks({ status: 'pending' });
     for (const candidate of pendingInRun) {
       if (

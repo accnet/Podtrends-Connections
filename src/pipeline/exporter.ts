@@ -272,12 +272,17 @@ export async function buildExportArtifacts(
   };
 }
 
-export async function buildZipExportBlob(artifacts: ExportArtifacts): Promise<Blob> {
+export async function buildZipExportBytes(artifacts: ExportArtifacts): Promise<Uint8Array> {
   const zip = new JSZip();
   for (const [filename, content] of Object.entries(artifacts.files)) {
     zip.file(filename, content);
   }
-  return zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+export async function buildZipExportBlob(artifacts: ExportArtifacts): Promise<Blob> {
+  const bytes = await buildZipExportBytes(artifacts);
+  return new Blob([bytes as unknown as BlobPart], { type: 'application/zip' });
 }
 
 export async function triggerExportDownload(

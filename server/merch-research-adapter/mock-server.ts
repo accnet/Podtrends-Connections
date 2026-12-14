@@ -25,6 +25,8 @@ export class MerchResearchCollectorBackend {
   public readonly masterListingIds = new Set<string>();
   public readonly snapshotIndex = new Map<string, ExistingListingSnapshotMeta>();
   public readonly storedSnapshots = new Map<string, NormalizedListingSnapshot>();
+  public readonly pendingBulkRefreshIds = new Set<string>();
+  public readonly newListingsForImages = new Set<string>();
   public readonly runs = new Map<string, unknown>();
   public readonly heartbeats: unknown[] = [];
   public bulkApiCallCount = 0;
@@ -34,6 +36,65 @@ export class MerchResearchCollectorBackend {
   seedExistingSnapshot(meta: ExistingListingSnapshotMeta): void {
     this.snapshotIndex.set(meta.listing_id, meta);
     this.masterListingIds.add(meta.listing_id);
+  }
+
+  /**
+   * Executes queued Etsy Bulk API v3 `GET /v3/application/listings/batch` jobs
+   * in chunks of up to 100 listing IDs. When `onlyFullBatches` is true, waits until
+   * at least 100 IDs accumulate to maximize Etsy API rate-limit efficiency.
+   */
+  flushBulkRefreshQueue(onlyFullBatches = false): number {
+    const queued = Array.from(this.pendingBulkRefreshIds);
+    if (queued.length === 0) return 0;
+    if (onlyFullBatches && queued.length < 100) return 0;
+
+    let callsMade = 0;
+    const nowIso = new Date().toISOString();
+
+    for (let offset = 0; offset < queued.length; offset += 100) {
+      const chunk = queued.slice(offset, offset + 100);
+      if (onlyFullBatches && chunk.length < 100) break;
+
+      for (const id of chunk) {
+        this.pendingBulkRefreshIds.delete(id);
+      }
+
+      this.bulkApiCallCount += 1;
+      callsMade += 1;
+
+      const mockApiResponse = {
+        count: chunk.length,
+        results: chunk.map((id, idx) => ({
+          listing_id: Number(id),
+          state: 'active',
+          shop_id: 50000 + (idx % 20),
+          title: `Enriched Etsy Listing #${id}`,
+          price: { amount: 2499, divisor: 100, currency_code: 'USD' },
+          views: idx % 7 === 0 ? null : 350 + idx * 12,
+          num_favorers: 18 + idx * 3,
+          taxonomy_id: 482,
+          creation_timestamp: 1730000000,
+          tags: ['pod', 'graphic tee', 'gift'],
+          images: [{ url_570xN: `https://i.etsystatic.com/mock/${id}_570xN.jpg` }],
+        })),
+      };
+
+      const normalized = normalizeEtsyBulkBatchResponse(chunk, mockApiResponse, {
+        isNewListingMap: this.newListingsForImages,
+        fetchedAtIso: nowIso,
+      });
+
+      for (const snap of normalized.snapshots) {
+        this.storedSnapshots.set(snap.listing_id, snap);
+        this.snapshotIndex.set(snap.listing_id, {
+          listing_id: snap.listing_id,
+          last_snapshot_at: nowIso,
+          source: 'ads_collector',
+        });
+      }
+    }
+
+    return callsMade;
   }
 
   private checkAuth(authHeader?: string): boolean {
@@ -94,49 +155,22 @@ export class MerchResearchCollectorBackend {
         }
       }
 
-      // Plan Etsy Bulk API v3 refresh jobs (<= 100 IDs/batch, reusing fresh snapshots)
+      // Enqueue stale/new IDs into Bulk API v3 refresh buffer and auto-flush full 100-ID batches
       const refreshPlan = planEtsyBulkRefreshBatches(
         incomingListingIds,
         this.snapshotIndex,
         { freshnessWindowHours: 12 }
       );
 
-      const nowIso = new Date().toISOString();
-
-      // Simulate Bulk API v3 worker execution per 100-ID batch
-      for (const batchIds of refreshPlan.batches) {
-        this.bulkApiCallCount += 1;
-        const mockApiResponse = {
-          count: batchIds.length,
-          results: batchIds.map((id, idx) => ({
-            listing_id: Number(id),
-            state: 'active',
-            shop_id: 50000 + (idx % 20),
-            title: `Enriched Etsy Listing #${id}`,
-            price: { amount: 2499, divisor: 100, currency_code: 'USD' },
-            views: idx % 7 === 0 ? null : 350 + idx * 12, // Exercises nullable views rule!
-            num_favorers: 18 + idx * 3,
-            taxonomy_id: 482,
-            creation_timestamp: 1730000000,
-            tags: ['pod', 'graphic tee', 'gift'],
-            images: [{ url_570xN: `https://i.etsystatic.com/mock/${id}_570xN.jpg` }],
-          })),
-        };
-
-        const normalized = normalizeEtsyBulkBatchResponse(batchIds, mockApiResponse, {
-          isNewListingMap: newListingsSet,
-          fetchedAtIso: nowIso,
-        });
-
-        for (const snap of normalized.snapshots) {
-          this.storedSnapshots.set(snap.listing_id, snap);
-          this.snapshotIndex.set(snap.listing_id, {
-            listing_id: snap.listing_id,
-            last_snapshot_at: nowIso,
-            source: 'ads_collector',
-          });
-        }
+      for (const id of newListingsSet) {
+        this.newListingsForImages.add(id);
       }
+      for (const id of refreshPlan.toRefreshIds) {
+        this.pendingBulkRefreshIds.add(id);
+      }
+
+      this.flushBulkRefreshQueue(true);
+      const nowIso = new Date().toISOString();
 
       const response: ObservationBatchUploadResponse = {
         ok: true,

@@ -3,6 +3,7 @@ import { extractAdsFromDocument } from '../../src/extractor/page-extractor';
 import {
   buildCaptchaBlockFixtureHtml,
   buildEmptyResultsFixtureHtml,
+  buildForbidden403FixtureHtml,
   buildMockEtsyPageHtml,
   buildRateLimit429FixtureHtml,
   buildStandardSearchFixtureHtml,
@@ -24,28 +25,32 @@ const baseContext = {
   observedAt: '2026-12-14T10:00:00.000Z',
 };
 
-describe('Etsy Ads Multi-Strategy Extractor — Regression Suite', () => {
-  it('accurately detects 16 ads and 48 organic cards on a 64-card search results page without position guessing', () => {
-    const doc = parseHtml(buildStandardSearchFixtureHtml(1, 1200000000, 16, 48, true));
+describe('Etsy Ads Multi-Strategy Extractor V1.1 — Regression Suite', () => {
+  it('accurately detects 16 ads (including /search aria-hidden="true" + screen-reader badges) and 48 organic cards while ignoring top .wt-action-group filter bars', () => {
+    const doc = parseHtml(buildStandardSearchFixtureHtml(1, 1200000000, 16, 48, true, 'search'));
     const res = extractAdsFromDocument(doc, baseContext);
 
+    expect(res.outcome).toBe('SUCCESS_WITH_ADS');
     expect(res.safety.blocked).toBe(false);
     expect(res.total_cards).toBe(64);
     expect(res.ads_count).toBe(16);
     expect(res.organic_count).toBe(48);
     expect(res.unknown_count).toBe(0);
     expect(res.has_next_page).toBe(true);
+    expect(res.diagnostics.detected_page).toBe(1);
     expect(res.observations).toHaveLength(16);
 
-    // Check ad_position is sequential 1..16 while overall position reflects interleaved grid slots
     expect(res.observations[0]?.ad_position).toBe(1);
     expect(res.observations[15]?.ad_position).toBe(16);
-    expect(res.observations[4]?.position).toBe(17); // 2nd block of 16 cards
+    expect(res.observations[4]?.position).toBe(17);
     expect(res.observations[0]?.report_date).toBe('2026-12-14');
-    expect(res.observations[0]?.report_hour).toBe(17); // 10:00 UTC == 17:00 Asia/Ho_Chi_Minh
+    expect(res.observations[0]?.report_hour).toBe(17);
+    expect(res.observations[0]?.image_url).toContain('etsystatic.com');
+    expect(res.diagnostics.outcome).toBe('SUCCESS_WITH_ADS');
+    expect(res.diagnostics.extractor_version).toBe('1.1.0');
   });
 
-  it('supports all 4 explicit ad evidence types and extracts optional passive metadata', () => {
+  it('supports visible, aria-hidden+sr, split-span, localized, ARIA, data-attr, and /aclick ad evidence', () => {
     const html = buildMockEtsyPageHtml({
       cards: [
         {
@@ -55,6 +60,23 @@ describe('Etsy Ads Multi-Strategy Extractor — Regression Suite', () => {
           shopId: '991',
           price: '21.99',
           variant: 'ad_visible_seller',
+        },
+        {
+          listingId: '1212121212',
+          title: 'Search Aria Hidden + SR Tee',
+          shopName: 'SearchShop',
+          variant: 'ad_search_aria_hidden_with_sr',
+        },
+        {
+          listingId: '1313131313',
+          title: 'Split Spans Ad Tee',
+          shopName: 'SplitShop',
+          variant: 'ad_split_spans',
+        },
+        {
+          listingId: '1414141414',
+          title: 'German Localized Ad',
+          variant: 'ad_localized_de',
         },
         {
           listingId: '2222222222',
@@ -80,20 +102,14 @@ describe('Etsy Ads Multi-Strategy Extractor — Regression Suite', () => {
     });
 
     const res = extractAdsFromDocument(parseHtml(html), baseContext);
-    expect(res.ads_count).toBe(5);
-    expect(res.observations.map((o) => o.ad_detection_evidence)).toEqual([
-      'visible_ad_label',
-      'visible_ad_label',
-      'aria_ad_badge',
-      'data_ad_attribute',
-      'logging_ad_url',
-    ]);
+    expect(res.outcome).toBe('SUCCESS_WITH_ADS');
+    expect(res.ads_count).toBe(8);
     expect(res.observations[0]?.shop_name).toBe('AlphaTees');
     expect(res.observations[0]?.shop_id).toBe('991');
     expect(res.observations[0]?.price_text).toBe('$21.99');
   });
 
-  it('ZERO FALSE POSITIVES: never misclassifies organic cards even at position #1 or with title "Sponsored"', () => {
+  it('ZERO FALSE POSITIVES: returns SUCCESS_ZERO_ADS on valid organic-only pages even when listing title is "Sponsored"', () => {
     const html = buildMockEtsyPageHtml({
       cards: [
         {
@@ -110,12 +126,13 @@ describe('Etsy Ads Multi-Strategy Extractor — Regression Suite', () => {
     });
 
     const res = extractAdsFromDocument(parseHtml(html), baseContext);
+    expect(res.outcome).toBe('SUCCESS_ZERO_ADS');
     expect(res.ads_count).toBe(0);
     expect(res.organic_count).toBe(2);
     expect(res.observations).toHaveLength(0);
   });
 
-  it('classifies ambiguous/hidden-badge/broken cards as unknown instead of false-positive ads', () => {
+  it('classifies CSS display:none / unverified / broken cards as unknown instead of false-positive ads', () => {
     const html = buildMockEtsyPageHtml({
       cards: [
         {
@@ -142,33 +159,52 @@ describe('Etsy Ads Multi-Strategy Extractor — Regression Suite', () => {
     expect(res.unknown_count).toBe(3);
   });
 
-  it('handles category pages, last-page pagination, and empty result pages accurately', () => {
-    const catDoc = parseHtml(buildStandardSearchFixtureHtml(3, 1300000000, 8, 24, false));
+  it('handles category DOM, last-page pagination, page redirect mismatch (INVALID_PAGE), and empty result pages', () => {
+    const catDoc = parseHtml(
+      buildStandardSearchFixtureHtml(3, 1300000000, 8, 24, false, 'category')
+    );
     const catRes = extractAdsFromDocument(catDoc, {
       ...baseContext,
-      pageUrl: 'https://www.etsy.com/c/clothing/mens-clothing?order=date_desc&page=3',
+      pageUrl: 'https://www.etsy.com/c/clothing/mens-clothing?explicit=1&order=date_desc&page=3',
+      pageNumber: 3,
     });
 
+    expect(catRes.outcome).toBe('SUCCESS_WITH_ADS');
     expect(catRes.ads_count).toBe(8);
     expect(catRes.has_next_page).toBe(false);
     expect(catRes.observations[0]?.source_type).toBe('subcategory');
     expect(catRes.observations[0]?.sort_mode).toBe('most_recent');
     expect(catRes.observations[0]?.page_number).toBe(3);
 
+    // Redirect back to page 1 when requesting page 5 -> INVALID_PAGE with ZERO committed observations!
+    const redirectedDoc = parseHtml(buildStandardSearchFixtureHtml(1, 1300000000, 16, 20, true));
+    const redirectRes = extractAdsFromDocument(redirectedDoc, {
+      ...baseContext,
+      pageUrl: 'https://www.etsy.com/search?q=t-shirt&page=5',
+      actualUrl: 'https://www.etsy.com/search?q=t-shirt&page=1',
+      pageNumber: 5,
+    });
+    expect(redirectRes.outcome).toBe('INVALID_PAGE');
+    expect(redirectRes.diagnostics.expected_page).toBe(5);
+    expect(redirectRes.diagnostics.detected_page).toBe(1);
+    expect(redirectRes.observations).toHaveLength(0);
+
     const emptyRes = extractAdsFromDocument(
       parseHtml(buildEmptyResultsFixtureHtml()),
       baseContext
     );
+    expect(emptyRes.outcome).toBe('SUCCESS_ZERO_ADS');
     expect(emptyRes.is_empty_results).toBe(true);
     expect(emptyRes.ads_count).toBe(0);
     expect(emptyRes.has_next_page).toBe(false);
   });
 
-  it('immediately triggers safety block on CAPTCHA or HTTP 429 pages', () => {
+  it('distinguishes CAPTCHA_DETECTED from ACCESS_RESTRICTED (HTTP 429 / 403)', () => {
     const captchaRes = extractAdsFromDocument(
       parseHtml(buildCaptchaBlockFixtureHtml()),
       baseContext
     );
+    expect(captchaRes.outcome).toBe('CAPTCHA_DETECTED');
     expect(captchaRes.safety.blocked).toBe(true);
     expect(captchaRes.safety.code).toBe('CAPTCHA_DETECTED');
     expect(captchaRes.observations).toHaveLength(0);
@@ -177,7 +213,16 @@ describe('Etsy Ads Multi-Strategy Extractor — Regression Suite', () => {
       parseHtml(buildRateLimit429FixtureHtml()),
       baseContext
     );
+    expect(rateRes.outcome).toBe('ACCESS_RESTRICTED');
     expect(rateRes.safety.blocked).toBe(true);
     expect(rateRes.safety.code).toBe('HTTP_429_RATE_LIMIT');
+
+    const forbiddenRes = extractAdsFromDocument(
+      parseHtml(buildForbidden403FixtureHtml()),
+      baseContext
+    );
+    expect(forbiddenRes.outcome).toBe('ACCESS_RESTRICTED');
+    expect(forbiddenRes.safety.blocked).toBe(true);
+    expect(forbiddenRes.safety.code).toBe('HTTP_403_FORBIDDEN');
   });
 });

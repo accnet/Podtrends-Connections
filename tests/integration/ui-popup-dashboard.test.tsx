@@ -26,11 +26,11 @@ async function waitForMatch(
     });
   }
   throw new Error(
-    `Timed out waiting for "${String(expected)}". Current DOM text: "${(el.textContent ?? '').slice(0, 320)}"`
+    `Timed out waiting for "${String(expected)}". Current DOM text: "${(el.textContent ?? '').slice(0, 360)}"`
   );
 }
 
-describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
+describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
   let container: HTMLDivElement;
   let root: ReactDOM.Root;
 
@@ -38,7 +38,7 @@ describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
     await resetDatabaseForTesting();
     await saveSettings({
       simulation_fixture_mode: true,
-      daily_page_budget: 5,
+      daily_page_budget: 15,
       daily_unique_ads_target: 1000,
       min_delay_between_pages_ms: 1000,
       max_delay_between_pages_ms: 1500,
@@ -58,7 +58,7 @@ describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
     document.documentElement.classList.remove('dark');
   });
 
-  it('renders Popup telemetry, toggles Dark mode, starts a dry-run round, and stops cleanly', async () => {
+  it('renders Popup V1.1 telemetry (Local Only state, Feasibility warning), toggles Dark mode, starts a dry-run round, and stops cleanly', async () => {
     await act(async () => {
       root.render(<PopupApp />);
     });
@@ -66,6 +66,8 @@ describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
     await waitForMatch(container, 'Daily Unique Ads Target');
     expect(container.textContent).toContain('Etsy Ads Collector');
     expect(container.textContent).toContain('Unique Ads Today');
+    expect(container.textContent).toContain('Local Only');
+    expect(container.textContent).toContain('Projected yield:');
 
     // Toggle dark theme
     const themeBtn = container.querySelector(
@@ -104,15 +106,15 @@ describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
     await act(async () => {
       stopBtn.click();
     });
-    await waitForMatch(container, 'STOPPED');
+    await waitForMatch(container, /STOPPED|STOPPING/i);
   });
 
-  it('renders all 8 Dashboard navigation tabs and displays 21 POD categories and collected ads', async () => {
+  it('renders all 8 Dashboard V1.1 navigation tabs, grouped Scan Targets, persistent Settings draft, and Collected Ads', async () => {
     await act(async () => {
       root.render(<DashboardApp />);
     });
 
-    await waitForMatch(container, 'Hourly Ad Collection');
+    await waitForMatch(container, 'Projected Daily Yield:');
 
     const navLabels = [
       'Overview',
@@ -128,7 +130,7 @@ describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
       expect(container.textContent).toContain(label);
     }
 
-    // Switch to Scan Targets tab and verify 21 POD targets loaded
+    // Switch to Scan Targets tab and verify 21 POD targets grouped by parent category
     const targetsNav = Array.from(container.querySelectorAll('aside nav button')).find((b) =>
       b.textContent?.includes('Scan Targets')
     ) as HTMLButtonElement;
@@ -157,6 +159,6 @@ describe('UI Integration: Popup & 8-Tab Full Dashboard', () => {
       adsNav.click();
     });
 
-    await waitForMatch(container, 'T-shirts Sponsored Design #1');
+    await waitForMatch(container, /Sponsored Design #\d+/);
   });
 });

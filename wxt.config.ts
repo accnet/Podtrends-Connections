@@ -9,7 +9,7 @@ export default defineConfig({
     short_name: 'EtsyAds',
     description:
       'Collect advertised Etsy listing IDs and ad context for Merch Research across POD categories.',
-    version: '1.0.0',
+    version: '1.1.0',
     permissions: ['storage', 'alarms', 'tabs', 'downloads'],
     host_permissions: [
       'https://www.etsy.com/*',

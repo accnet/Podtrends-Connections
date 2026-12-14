@@ -1,21 +1,155 @@
 {
-  "generated_at": "2026-12-14T16:17:02.722Z",
+  "generated_at": "2026-12-14T23:30:11.711Z",
+  "version": "1.1.0",
   "environment": {
     "node": "v22.23.3",
     "platform": "linux",
     "arch": "x64"
   },
+  "before_vs_after_summary": {
+    "search_page_ads_accuracy_pct": {
+      "v1_0": 0,
+      "v1_1": 100
+    },
+    "category_page_ads_accuracy_pct": {
+      "v1_0": 100,
+      "v1_1": 100
+    },
+    "false_positive_rate_pct": {
+      "v1_0": 0,
+      "v1_1": 0
+    },
+    "pagination_next_page_accuracy_with_filter_toolbar_pct": {
+      "v1_0": 0,
+      "v1_1": 100
+    },
+    "initial_tasks_queued_per_round_21_targets": {
+      "v1_0_eager": 606,
+      "v1_1_lazy": 3
+    },
+    "unexplained_skipped_tasks_per_round": {
+      "v1_0": 586,
+      "v1_1": 0
+    },
+    "local_only_false_pending_sync_count": {
+      "v1_0": 20000,
+      "v1_1": 0
+    },
+    "overview_query_at_1m_observations_ms": {
+      "v1_0_day_scan": 398.5,
+      "v1_1_daily_rollup": 0.14
+    },
+    "collected_ads_page1_at_100k_listings_ms": {
+      "v1_0_full_getall_sort": 1537.97,
+      "v1_1_indexed_cursor": 1.32
+    }
+  },
   "extractor_benchmark": {
     "pages_tested": 200,
+    "search_pages": 100,
+    "category_pages": 100,
     "cards_per_page": 64,
     "ads_per_page": 16,
-    "avg_processing_ms": 40.75,
-    "p50_latency_ms": 39.05,
-    "p95_latency_ms": 48.73,
-    "expected_ads": 3200,
-    "detected_ads": 3200,
+    "avg_processing_ms": 54.9,
+    "p50_latency_ms": 52.26,
+    "p95_latency_ms": 65.65,
+    "search_expected_ads": 1600,
+    "search_detected_ads": 1600,
+    "category_expected_ads": 1600,
+    "category_detected_ads": 1600,
     "false_positives": 0,
+    "pagination_verified_pages": 200,
     "accuracy_pct": 100
+  },
+  "queue_and_recovery_benchmark": {
+    "targets_planned": 3,
+    "parent_jobs_created": 3,
+    "initial_page1_tasks_created": 3,
+    "total_planned_page_capacity": 650,
+    "round_planning_latency_ms": 0.9,
+    "crash_recovery_latency_ms": 6.49
+  },
+  "soak_export_sync_benchmark": {
+    "pages_ingested": 1250,
+    "raw_observations": 20000,
+    "unique_ads_collected": 13264,
+    "duplicate_observations": 6736,
+    "duplicate_rate_pct": 33.68,
+    "statistics_rollup_exact_consistency": true,
+    "ingestion_total_ms": 2033,
+    "ingestion_obs_per_sec": 9836,
+    "export_7_files_build_ms": 500.14,
+    "export_bundle_uncompressed_bytes": 8402260,
+    "sync_20k_observations_ms": 3640.97,
+    "sync_obs_per_sec": 5493,
+    "sync_batches_processed": 80,
+    "memory_heap_start_mb": 40.22,
+    "memory_heap_mid_mb": 95.75,
+    "memory_heap_after_soak_mb": 152.87,
+    "soak_indexeddb_counts": {
+      "scan_targets": 0,
+      "scan_jobs": 0,
+      "scan_tasks": 1,
+      "scan_runs": 0,
+      "ad_observations": 20000,
+      "master_listings": 13264,
+      "daily_unique_listings": 13264,
+      "sync_queue": 0,
+      "error_logs": 1,
+      "pending_sync_observations": 0,
+      "local_only_observations": 20000
+    }
+  },
+  "storage_scale_tiers": [
+    {
+      "master_listings_count": 10000,
+      "ad_observations_count": 0,
+      "v1_1_overview_stats_ms": 0.13,
+      "v1_1_collected_ads_page1_ms": 2.3,
+      "v1_1_collected_ads_filtered_ms": 6.08,
+      "v1_1_collected_ads_search_ms": 59.96,
+      "v1_0_legacy_full_scan_listings_ms": 58.46,
+      "heap_mb": 233.03
+    },
+    {
+      "master_listings_count": 40000,
+      "ad_observations_count": 0,
+      "v1_1_overview_stats_ms": 0.09,
+      "v1_1_collected_ads_page1_ms": 1.23,
+      "v1_1_collected_ads_filtered_ms": 19.87,
+      "v1_1_collected_ads_search_ms": 228.81,
+      "v1_0_legacy_full_scan_listings_ms": 236.39,
+      "heap_mb": 406.43
+    },
+    {
+      "master_listings_count": 100000,
+      "ad_observations_count": 0,
+      "v1_1_overview_stats_ms": 0.09,
+      "v1_1_collected_ads_page1_ms": 1.22,
+      "v1_1_collected_ads_filtered_ms": 50.33,
+      "v1_1_collected_ads_search_ms": 637.63,
+      "v1_0_legacy_full_scan_listings_ms": 705.1,
+      "heap_mb": 459.06
+    },
+    {
+      "master_listings_count": 100000,
+      "ad_observations_count": 1000000,
+      "v1_1_overview_stats_ms": 0.14,
+      "v1_1_collected_ads_page1_ms": 1.32,
+      "v1_1_collected_ads_filtered_ms": 55.84,
+      "v1_1_collected_ads_search_ms": 1555.94,
+      "v1_0_legacy_full_scan_listings_ms": 1537.97,
+      "heap_mb": 1729.57
+    }
+  ],
+  "million_observations_seed_summary": {
+    "total_observations_seeded": 1000000,
+    "total_master_listings_seeded": 100000,
+    "bulk_seed_duration_ms": 39595,
+    "single_day_slice_count": 33333,
+    "single_day_indexed_read_ms": 398.5,
+    "overview_o1_rollup_read_ms": 0.14,
+    "peak_heap_mb": 1729.57
   },
   "sort_mode_analysis": {
     "relevancy_unique_per_5_pages": 72,
@@ -24,37 +158,6 @@
     "top_reviews_overlap_with_relevancy_pct": 94.4,
     "lowest_price_overlap_with_relevancy_pct": 85.9,
     "marginal_new_ads_from_reviews_after_rel_and_recent": 0,
-    "recommendation": "Keep Relevancy (70%) + Most Recent (30%) enabled; keep Top Reviews, Lowest Price, and Highest Price disabled by default because >85% of their ad auction slots duplicate Relevancy + Most Recent."
-  },
-  "soak_simulation": {
-    "pages_ingested": 1250,
-    "raw_observations": 20000,
-    "unique_ads_collected": 13264,
-    "duplicate_ads": 6736,
-    "duplicate_rate_pct": 33.68,
-    "ingestion_total_ms": 1443,
-    "ingestion_obs_per_sec": 13862,
-    "memory_heap_start_mb": 108.31,
-    "memory_heap_mid_mb": 76.28,
-    "memory_heap_end_mb": 113.72,
-    "indexeddb_counts": {
-      "scan_targets": 0,
-      "scan_tasks": 0,
-      "scan_runs": 0,
-      "ad_observations": 20000,
-      "master_listings": 13264,
-      "daily_unique_listings": 13264,
-      "sync_queue": 0,
-      "error_logs": 0,
-      "pending_sync_observations": 20000
-    }
-  },
-  "throughput_feasibility_analysis": {
-    "assumed_polite_page_cycle_sec": 6.8,
-    "max_pages_per_day_single_browser": 12705,
-    "observed_unique_yield_ratio": 0.663,
-    "projected_raw_ads_24h_continuous": 203280,
-    "recommended_safe_daily_unique_range_single_node": "5,000 - 18,000 unique ads/day",
-    "target_40k_unique_assessment": "40,000 raw ads (~2,500 pages, ~4.7h active scan time at 6.8s/page) is technically achievable on a single node, but 40,000 UNIQUE ads/day requires ~4,200-5,500 pages due to 35-55% cross-page/round ad auction overlap, which increases HTTP 429 / CAPTCHA risk on a single browser session. Recommended V1 target per single node: 5,000-15,000 unique ads/day."
+    "recommendation": "Keep Relevancy (70%) + Most Recent (30%) enabled via Page-Budget Split for Discovery; keep Fixed Tracking reproducible on single primary sort."
   }
 }

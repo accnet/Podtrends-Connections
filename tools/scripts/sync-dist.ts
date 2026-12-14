@@ -5,6 +5,11 @@ const rootDir = process.cwd();
 const distDir = path.join(rootDir, 'dist');
 const packagesDir = path.join(distDir, 'packages');
 
+const pkgJsonPath = path.join(rootDir, 'package.json');
+const pkgVersion = fs.existsSync(pkgJsonPath)
+  ? (JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { version?: string }).version ?? '1.1.0'
+  : '1.1.0';
+
 function copyRecursive(src: string, dest: string): void {
   if (!fs.existsSync(src)) return;
   fs.rmSync(dest, { recursive: true, force: true });
@@ -17,7 +22,10 @@ function moveMatchingZips(targetBrowser: 'chrome' | 'firefox'): void {
   for (const entry of entries) {
     if (entry.endsWith('.zip') && entry.toLowerCase().includes(targetBrowser)) {
       const srcZip = path.join(distDir, entry);
-      const destZip = path.join(packagesDir, `etsy-ads-collector-${targetBrowser}-v1.0.0.zip`);
+      const destZip = path.join(
+        packagesDir,
+        `etsy-ads-collector-${targetBrowser}-v${pkgVersion}.zip`
+      );
       fs.copyFileSync(srcZip, destZip);
       fs.rmSync(srcZip, { force: true });
       console.log(`[sync-dist] Packaged ${destZip}`);

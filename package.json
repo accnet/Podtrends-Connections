@@ -1,0 +1,58 @@
+{
+  "name": "etsy-ads-collector",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cross-browser Etsy Ads Collector extension for Merch Research",
+  "type": "module",
+  "scripts": {
+    "postinstall": "wxt prepare",
+    "dev:chrome": "wxt -b chrome",
+    "dev:firefox": "wxt -b firefox",
+    "build:chrome": "wxt build -b chrome && tsx tools/scripts/sync-dist.ts chrome",
+    "build:firefox": "wxt build -b firefox && tsx tools/scripts/sync-dist.ts firefox",
+    "build": "pnpm build:chrome && pnpm build:firefox",
+    "zip:chrome": "wxt zip -b chrome && tsx tools/scripts/sync-dist.ts zip-chrome",
+    "zip:firefox": "wxt zip -b firefox && tsx tools/scripts/sync-dist.ts zip-firefox",
+    "zip": "pnpm zip:chrome && pnpm zip:firefox",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "benchmark": "tsx benchmarks/run-benchmark.ts",
+    "lint": "eslint \"src/**/*.{ts,tsx}\" \"tests/**/*.ts\" \"server/**/*.ts\" \"benchmarks/**/*.ts\"",
+    "typecheck": "wxt prepare && tsc --noEmit"
+  },
+  "dependencies": {
+    "idb": "^8.0.2",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.475.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "webextension-polyfill": "^0.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.20.0",
+    "@types/chrome": "^0.0.304",
+    "@types/node": "^22.13.4",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@types/webextension-polyfill": "^0.12.3",
+    "@vitejs/plugin-react": "4.3.4",
+    "@wxt-dev/module-react": "^1.1.3",
+    "autoprefixer": "^10.4.20",
+    "eslint": "^9.20.1",
+    "fake-indexeddb": "^6.0.0",
+    "jsdom": "^26.0.0",
+    "postcss": "^8.5.2",
+    "tailwindcss": "^3.4.17",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.24.1",
+    "vitest": "^3.0.6",
+    "wxt": "^0.19.28"
+  },
+  "pnpm": {
+    "overrides": {
+      "@vitejs/plugin-react": "4.3.4"
+    }
+  }
+}

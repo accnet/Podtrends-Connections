@@ -1,23 +1,47 @@
-import React, { useState } from 'react';
-import { Download, Edit2, Plus, Trash2, Upload } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Edit2,
+  Eye,
+  Plus,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { createDefaultSortStrategies } from '../../categories/default-targets';
 import { parseEtsyUrl } from '../../categories/url-builder';
-import type { ScanMode, ScanTarget } from '../../types/schemas';
+import { computeEffectiveMaxPages } from '../../engine/adaptive-discovery';
+import type { TargetDiagnosticsSnapshot } from '../../messaging/protocol';
+import type {
+  CollectorSettings,
+  ScanMode,
+  ScanTarget,
+  ScanTargetInput,
+} from '../../types/schemas';
 import { StatusBadge, formatShortTime } from '../../ui/components';
 import { sendCollectorCommand } from '../../ui/rpc-client';
 
 export function TargetsPanel({
   targets,
+  settings,
   onChanged,
 }: {
   targets: ScanTarget[];
+  settings: CollectorSettings;
   onChanged: () => Promise<void>;
 }) {
-  const [parentFilter, setParentFilter] = useState<string>('ALL');
   const [modeFilter, setModeFilter] = useState<'ALL' | ScanMode>('ALL');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkPages, setBulkPages] = useState<string>('');
+  const [bulkPriority, setBulkPriority] = useState<string>('');
+
   const [editing, setEditing] = useState<ScanTarget | null>(null);
   const [showModal, setShowModal] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [detailSnap, setDetailSnap] = useState<TargetDiagnosticsSnapshot | null>(null);
 
   // Modal fields
   const [name, setName] = useState('');
@@ -25,10 +49,87 @@ export function TargetsPanel({
   const [url, setUrl] = useState('');
   const [scanMode, setScanMode] = useState<ScanMode>('discovery');
   const [priority, setPriority] = useState(75);
-  const [maxPages, setMaxPages] = useState(5);
+  const [configuredMaxPages, setConfiguredMaxPages] = useState(5);
   const [freqMin, setFreqMin] = useState(180);
   const [relevancyWeight, setRelevancyWeight] = useState(70);
   const [recentWeight, setRecentWeight] = useState(30);
+
+  const filtered = useMemo(
+    () =>
+      targets.filter((t) => (modeFilter === 'ALL' ? true : t.scan_mode === modeFilter)),
+    [targets, modeFilter]
+  );
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, ScanTarget[]>();
+    for (const t of filtered) {
+      const list = map.get(t.parent_category) ?? [];
+      list.push(t);
+      map.set(t.parent_category, list);
+    }
+    return Array.from(map.entries());
+  }, [filtered]);
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleGroupSelection = (items: ScanTarget[]) => {
+    const allSelected = items.every((i) => selectedIds.has(i.id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const i of items) {
+        if (allSelected) next.delete(i.id);
+        else next.add(i.id);
+      }
+      return next;
+    });
+  };
+
+  const handleBulkEnable = async (enabled: boolean) => {
+    if (selectedIds.size === 0) return;
+    await sendCollectorCommand({
+      type: 'BULK_UPDATE_TARGETS',
+      ids: Array.from(selectedIds),
+      patch: { enabled },
+    });
+    await onChanged();
+  };
+
+  const handleBulkApplySettings = async () => {
+    if (selectedIds.size === 0) return;
+    const patch: { configured_max_pages?: number; priority?: number } = {};
+    if (bulkPages.trim()) {
+      const p = Number(bulkPages);
+      if (p >= 1 && p <= 250) patch.configured_max_pages = p;
+    }
+    if (bulkPriority.trim()) {
+      const pr = Number(bulkPriority);
+      if (pr >= 1 && pr <= 100) patch.priority = pr;
+    }
+    if (Object.keys(patch).length === 0) return;
+    await sendCollectorCommand({
+      type: 'BULK_UPDATE_TARGETS',
+      ids: Array.from(selectedIds),
+      patch,
+    });
+    setBulkPages('');
+    setBulkPriority('');
+    await onChanged();
+  };
+
+  const openDiagnostics = async (targetId: string) => {
+    const snap = await sendCollectorCommand<TargetDiagnosticsSnapshot>({
+      type: 'GET_TARGET_DIAGNOSTICS',
+      targetId,
+    });
+    setDetailSnap(snap);
+  };
 
   const openAddModal = () => {
     setEditing(null);
@@ -37,7 +138,7 @@ export function TargetsPanel({
     setUrl('https://www.etsy.com/search?q=custom+shirt&explicit=1');
     setScanMode('discovery');
     setPriority(75);
-    setMaxPages(5);
+    setConfiguredMaxPages(5);
     setFreqMin(180);
     setRelevancyWeight(70);
     setRecentWeight(30);
@@ -52,7 +153,7 @@ export function TargetsPanel({
     setUrl(t.category_url);
     setScanMode(t.scan_mode);
     setPriority(t.priority);
-    setMaxPages(t.max_pages);
+    setConfiguredMaxPages(t.configured_max_pages);
     setFreqMin(t.scan_frequency_minutes);
     setRelevancyWeight(t.sort_strategies.find((s) => s.mode === 'relevancy')?.weight ?? 70);
     setRecentWeight(t.sort_strategies.find((s) => s.mode === 'most_recent')?.weight ?? 30);
@@ -63,11 +164,10 @@ export function TargetsPanel({
   const handleSaveTarget = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-
     try {
       const parsed = parseEtsyUrl(url.trim());
       if (!parsed.isEtsyDomain) {
-        setFormError('Target URL must belong to etsy.com (or localhost mock fixture host).');
+        setFormError('Target URL must belong to etsy.com (or localhost mock host).');
         return;
       }
 
@@ -77,35 +177,16 @@ export function TargetsPanel({
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36).slice(-4)}`;
 
-      const targetPayload: ScanTarget = {
-        ...(editing ?? {
-          id,
-          url_verified: false,
-          taxonomy_id: null,
-          enabled: true,
-          last_scanned_at: null,
-          next_scheduled_at: null,
-          raw_ads_collected: 0,
-          unique_ads_collected: 0,
-          new_listings_collected: 0,
-          pages_scanned: 0,
-          duplicate_rate: 0,
-          discovery_rate: 0,
-          unique_ads_per_page: 0,
-          new_listings_per_page: 0,
-          avg_scan_duration_ms: 0,
-          error_rate: 0,
-          adaptive_score: priority,
-          consecutive_low_yield: 0,
-          cooldown_until: null,
-        }),
+      const targetPayload: ScanTargetInput = {
+        ...(editing ?? { id, url_verified: false, enabled: true }),
         name: name.trim(),
         parent_category: parentCat.trim(),
         source_type: parsed.sourceType,
         category_url: url.trim(),
         scan_mode: scanMode,
         priority: Number(priority),
-        max_pages: Number(maxPages),
+        max_pages: Number(configuredMaxPages),
+        configured_max_pages: Number(configuredMaxPages),
         scan_frequency_minutes: Number(freqMin),
         sort_strategies: createDefaultSortStrategies(
           Number(relevancyWeight),
@@ -119,19 +200,6 @@ export function TargetsPanel({
     } catch (err: unknown) {
       setFormError(err instanceof Error ? err.message : String(err));
     }
-  };
-
-  const handleToggleEnabled = async (t: ScanTarget) => {
-    await sendCollectorCommand({
-      type: 'UPSERT_TARGET',
-      target: { ...t, enabled: !t.enabled },
-    });
-    await onChanged();
-  };
-
-  const handleDelete = async (id: string) => {
-    await sendCollectorCommand({ type: 'DELETE_TARGET', id });
-    await onChanged();
   };
 
   const handleExportTargetsJson = () => {
@@ -167,56 +235,38 @@ export function TargetsPanel({
     reader.readAsText(file);
   };
 
-  const parentCategories = ['ALL', ...Array.from(new Set(targets.map((t) => t.parent_category)))];
-  const filtered = targets.filter((t) => {
-    if (parentFilter !== 'ALL' && t.parent_category !== parentFilter) return false;
-    if (modeFilter !== 'ALL' && t.scan_mode !== modeFilter) return false;
-    return true;
-  });
-
   return (
-    <div className="space-y-4">
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3.5 border border-slate-200 dark:border-slate-800 rounded-md">
+    <div className="space-y-3">
+      {/* Top Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900 p-3 border border-slate-200 dark:border-slate-800 rounded">
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={parentFilter}
-            onChange={(e) => setParentFilter(e.target.value)}
-            className="text-xs px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-          >
-            {parentCategories.map((c) => (
-              <option key={c} value={c}>
-                {c === 'ALL' ? 'All Parent Categories' : c}
-              </option>
-            ))}
-          </select>
-
           <select
             value={modeFilter}
             onChange={(e) => setModeFilter(e.target.value as 'ALL' | ScanMode)}
             className="text-xs px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
           >
-            <option value="ALL">All Scan Modes</option>
+            <option value="ALL">All Scan Groups</option>
             <option value="tracking">Tracking (Fixed Panel)</option>
             <option value="discovery">Discovery (Adaptive)</option>
           </select>
 
-          <span className="text-xs text-slate-500 dark:text-slate-400 ml-1">
-            Showing {filtered.length} of {targets.length} targets
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Showing {filtered.length} of {targets.length} targets (
+            {targets.filter((t) => t.enabled).length} enabled)
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={handleExportTargetsJson}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
           >
-            <Download size={13} /> Export JSON
+            <Download size={12} /> Export JSON
           </button>
 
-          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
-            <Upload size={13} /> Import JSON
+          <label className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+            <Upload size={12} /> Import JSON
             <input
               type="file"
               accept="application/json"
@@ -228,127 +278,348 @@ export function TargetsPanel({
           <button
             type="button"
             onClick={openAddModal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-slate-900 text-white dark:bg-emerald-600 hover:opacity-90"
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded bg-slate-900 text-white dark:bg-emerald-600"
           >
-            <Plus size={13} /> Add Target
+            <Plus size={12} /> Add Target
           </button>
         </div>
       </div>
 
-      {/* Table */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md overflow-x-auto">
-        <table className="w-full text-xs text-left">
-          <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
-            <tr>
-              <th className="py-2.5 px-3 font-medium">Category</th>
-              <th className="py-2.5 px-3 font-medium">Mode</th>
-              <th className="py-2.5 px-3 font-medium">Sort Mix</th>
-              <th className="py-2.5 px-3 font-medium">Pages</th>
-              <th className="py-2.5 px-3 font-medium">Priority</th>
-              <th className="py-2.5 px-3 font-medium">Status</th>
-              <th className="py-2.5 px-3 font-medium">Last Scan</th>
-              <th className="py-2.5 px-3 font-medium text-right">Unique Ads</th>
-              <th className="py-2.5 px-3 font-medium text-right">Discovery Rate</th>
-              <th className="py-2.5 px-3 font-medium text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-            {filtered.map((t) => {
-              const activeSorts = t.sort_strategies
-                .filter((s) => s.enabled && s.weight > 0)
-                .map((s) => `${s.mode === 'relevancy' ? 'Rel' : s.mode === 'most_recent' ? 'Rec' : s.mode} ${s.weight}%`)
-                .join(' / ');
+      {/* Bulk Action Bar */}
+      {selectedIds.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-100 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded text-xs">
+          <span className="font-medium">{selectedIds.size} target(s) selected</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleBulkEnable(true)}
+              className="px-2 py-1 rounded bg-emerald-600 text-white"
+            >
+              Bulk Enable
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleBulkEnable(false)}
+              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
+            >
+              Bulk Disable
+            </button>
+            <input
+              type="number"
+              min={1}
+              max={250}
+              value={bulkPages}
+              onChange={(e) => setBulkPages(e.target.value)}
+              placeholder="Max Pages"
+              className="w-24 px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
+            />
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={bulkPriority}
+              onChange={(e) => setBulkPriority(e.target.value)}
+              placeholder="Priority"
+              className="w-20 px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
+            />
+            <button
+              type="button"
+              onClick={() => void handleBulkApplySettings()}
+              className="px-2.5 py-1 rounded bg-slate-900 text-white dark:bg-slate-700"
+            >
+              Apply Bulk Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="px-2 py-1 text-slate-500 hover:underline"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
 
-              return (
-                <tr key={t.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                  <td className="py-2.5 px-3">
-                    <div className="font-medium text-slate-900 dark:text-slate-100">
-                      {t.name}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {t.parent_category} · {t.source_type}
-                    </div>
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <span
-                      className={`px-2 py-0.5 rounded text-[11px] font-medium border ${
-                        t.scan_mode === 'tracking'
-                          ? 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900 dark:bg-blue-950/60 dark:text-blue-300'
-                          : 'border-purple-200 bg-purple-50 text-purple-700 dark:border-purple-900 dark:bg-purple-950/60 dark:text-purple-300'
-                      }`}
-                    >
-                      {t.scan_mode}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-3 tabular-nums text-slate-600 dark:text-slate-300">
-                    {activeSorts || 'Rel 100%'}
-                  </td>
-                  <td className="py-2.5 px-3 tabular-nums">{t.max_pages}</td>
-                  <td className="py-2.5 px-3 tabular-nums font-medium">{t.priority}</td>
-                  <td className="py-2.5 px-3">
-                    <StatusBadge status={t.enabled ? 'enabled' : 'disabled'} />
-                  </td>
-                  <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400">
-                    {formatShortTime(t.last_scanned_at)}
-                  </td>
-                  <td className="py-2.5 px-3 text-right tabular-nums font-medium">
-                    {t.unique_ads_collected.toLocaleString()}
-                  </td>
-                  <td className="py-2.5 px-3 text-right tabular-nums">
-                    {(t.discovery_rate * 100).toFixed(1)}%
-                  </td>
-                  <td className="py-2.5 px-3 text-right">
-                    <div className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleEnabled(t)}
-                        className="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        {t.enabled ? 'Disable' : 'Enable'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(t)}
-                        className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        title="Edit target"
-                      >
-                        <Edit2 size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(t.id)}
-                        className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600"
-                        title="Delete target"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </td>
+      {/* Grouped Collapsible Parent Categories */}
+      {grouped.map(([parentCategory, groupItems]) => {
+        const isCollapsed = Boolean(collapsedGroups[parentCategory]);
+        const groupAllSelected = groupItems.every((i) => selectedIds.has(i.id));
+        const groupUniqueSum = groupItems.reduce((s, i) => s + i.unique_ads_collected, 0);
+
+        return (
+          <div
+            key={parentCategory}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded overflow-hidden"
+          >
+            <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={groupAllSelected}
+                  onChange={() => toggleGroupSelection(groupItems)}
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedGroups((prev) => ({
+                      ...prev,
+                      [parentCategory]: !prev[parentCategory],
+                    }))
+                  }
+                  className="flex items-center gap-1 font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                  {parentCategory} ({groupItems.length})
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {groupItems.filter((i) => i.enabled).length} enabled ·{' '}
+                {groupUniqueSum.toLocaleString()} unique ads
+              </div>
+            </div>
+
+            {!isCollapsed && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="text-[11px] text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="py-2 px-2.5 w-7" />
+                      <th className="py-2 px-2.5 font-medium">Target</th>
+                      <th className="py-2 px-2.5 font-medium">Source / Group</th>
+                      <th className="py-2 px-2.5 font-medium">Sort Mix</th>
+                      <th className="py-2 px-2.5 font-medium text-right" title="Configured / Effective Max Pages">
+                        Cfg / Eff Pg
+                      </th>
+                      <th className="py-2 px-2.5 font-medium text-right">Scanned</th>
+                      <th className="py-2 px-2.5 font-medium text-right">Unique Ads</th>
+                      <th className="py-2 px-2.5 font-medium text-right">New</th>
+                      <th className="py-2 px-2.5 font-medium">Health / Score</th>
+                      <th className="py-2 px-2.5 font-medium">Last Scan</th>
+                      <th className="py-2 px-2.5 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {groupItems.map((t) => {
+                      const effectivePages = computeEffectiveMaxPages(t, settings);
+                      const activeSorts = t.sort_strategies
+                        .filter((s) => s.enabled && s.weight > 0)
+                        .map(
+                          (s) =>
+                            `${s.mode === 'relevancy' ? 'Rel' : s.mode === 'most_recent' ? 'Rec' : s.mode} ${s.weight}%`
+                        )
+                        .join(' / ');
+
+                      return (
+                        <tr
+                          key={t.id}
+                          className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
+                            !t.enabled ? 'opacity-55' : ''
+                          }`}
+                        >
+                          <td className="py-2 px-2.5">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(t.id)}
+                              onChange={() => toggleSelect(t.id)}
+                            />
+                          </td>
+                          <td className="py-2 px-2.5 font-medium text-slate-900 dark:text-slate-100">
+                            {t.name}
+                          </td>
+                          <td className="py-2 px-2.5 text-[11px] text-slate-500">
+                            {t.source_type} · <span className="font-medium">{t.scan_mode}</span>
+                          </td>
+                          <td className="py-2 px-2.5 tabular-nums text-[11px]">{activeSorts}</td>
+                          <td className="py-2 px-2.5 text-right tabular-nums">
+                            {t.configured_max_pages} / <b>{effectivePages}</b>
+                          </td>
+                          <td className="py-2 px-2.5 text-right tabular-nums">
+                            {t.valid_pages}
+                          </td>
+                          <td className="py-2 px-2.5 text-right tabular-nums font-medium">
+                            {t.unique_ads_collected.toLocaleString()}
+                          </td>
+                          <td className="py-2 px-2.5 text-right tabular-nums text-emerald-700 dark:text-emerald-400">
+                            {t.new_listings_collected.toLocaleString()}
+                          </td>
+                          <td className="py-2 px-2.5">
+                            <div className="flex items-center gap-1.5">
+                              <StatusBadge status={t.target_health} />
+                              <span className="text-[11px] tabular-nums text-slate-500">
+                                D:{t.discovery_score}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2.5 text-[11px] text-slate-500">
+                            {formatShortTime(t.last_scanned_at)}
+                          </td>
+                          <td className="py-2 px-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void openDiagnostics(t.id)}
+                                className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                title="Inspect Target Diagnostics"
+                              >
+                                <Eye size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await sendCollectorCommand({
+                                    type: 'UPSERT_TARGET',
+                                    target: { ...t, enabled: !t.enabled },
+                                  });
+                                  await onChanged();
+                                }}
+                                className="px-1.5 py-0.5 text-[11px] rounded border border-slate-200 dark:border-slate-700"
+                              >
+                                {t.enabled ? 'Off' : 'On'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(t)}
+                                className="p-1 rounded border border-slate-200 dark:border-slate-700"
+                                title="Edit"
+                              >
+                                <Edit2 size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await sendCollectorCommand({ type: 'DELETE_TARGET', id: t.id });
+                                  await onChanged();
+                                }}
+                                className="p-1 rounded border border-slate-200 dark:border-slate-700 text-rose-600"
+                                title="Delete"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {/* Target Detail Diagnostics Modal */}
+      {detailSnap && detailSnap.target && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl max-h-[85vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+              <div>
+                <h3 className="text-sm font-semibold">
+                  Target Diagnostics: {detailSnap.target.name} ({detailSnap.target.source_type})
+                </h3>
+                <p className="text-[11px] font-mono text-slate-500 break-all">
+                  {detailSnap.target.category_url}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailSnap(null)}
+                className="p-1 rounded border border-slate-200 dark:border-slate-700"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2">
+              <div className="p-2 border border-slate-200 dark:border-slate-800 rounded">
+                <div className="text-slate-500">Configured / Effective</div>
+                <div className="font-semibold mt-0.5">
+                  {detailSnap.target.configured_max_pages} / {detailSnap.effectiveMaxPages} pages
+                </div>
+              </div>
+              <div className="p-2 border border-slate-200 dark:border-slate-800 rounded">
+                <div className="text-slate-500">Valid / Attempted</div>
+                <div className="font-semibold mt-0.5">
+                  {detailSnap.target.valid_pages} / {detailSnap.target.attempted_pages}
+                </div>
+              </div>
+              <div className="p-2 border border-slate-200 dark:border-slate-800 rounded">
+                <div className="text-slate-500">Health / Discovery</div>
+                <div className="font-semibold mt-0.5">
+                  {detailSnap.target.target_health.toUpperCase()} ({detailSnap.target.target_health_score}) · Score {detailSnap.target.discovery_score}
+                </div>
+              </div>
+              <div className="p-2 border border-slate-200 dark:border-slate-800 rounded">
+                <div className="text-slate-500">Last Outcome</div>
+                <div className="font-semibold mt-0.5">
+                  {detailSnap.target.last_outcome ?? 'UNTESTED'}
+                </div>
+              </div>
+            </div>
+
+            <h4 className="font-semibold pt-1">Recent Page Tasks & Identity Diagnostics</h4>
+            <table className="w-full text-[11px] text-left border border-slate-200 dark:border-slate-800">
+              <thead className="bg-slate-50 dark:bg-slate-800">
+                <tr>
+                  <th className="p-2">Round</th>
+                  <th className="p-2">Expected / Detected Pg</th>
+                  <th className="p-2">Sort</th>
+                  <th className="p-2">Outcome</th>
+                  <th className="p-2 text-right">Cards / Ads</th>
+                  <th className="p-2">Skip / Error Reason</th>
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {detailSnap.recentTasks.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="p-4 text-center text-slate-500">
+                      No tasks executed for this target yet.
+                    </td>
+                  </tr>
+                ) : (
+                  detailSnap.recentTasks.map((tk) => (
+                    <tr key={tk.task_id}>
+                      <td className="p-2">#{tk.round_number}</td>
+                      <td className="p-2 tabular-nums">
+                        p.{tk.page_number} / det:{tk.detected_page ?? '—'}
+                      </td>
+                      <td className="p-2">{tk.sort_mode}</td>
+                      <td className="p-2">
+                        <StatusBadge status={tk.outcome ?? tk.status} />
+                      </td>
+                      <td className="p-2 text-right tabular-nums">
+                        {tk.diagnostics?.total_cards ?? '—'} / <b>{tk.ads_found}</b>
+                      </td>
+                      <td className="p-2 text-rose-600 dark:text-rose-400">
+                        {tk.skip_reason ?? tk.error_message ?? '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
-      {/* Add/Edit Modal */}
+      {/* Add/Edit Target Modal */}
       {showModal && (
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
           <form
             onSubmit={(e) => void handleSaveTarget(e)}
-            className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md p-5 space-y-3.5"
+            className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded p-4 space-y-3"
           >
             <h3 className="text-sm font-semibold">
               {editing ? `Edit Scan Target: ${editing.name}` : 'Add Etsy Scan Target'}
             </h3>
 
             {formError && (
-              <div className="p-2.5 text-xs rounded border border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200">
+              <div className="p-2 text-xs rounded border border-rose-200 bg-rose-50 text-rose-700">
                 {formError}
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
               <div>
                 <label className="block font-medium mb-1">Target Name</label>
                 <input
@@ -356,7 +627,6 @@ export function TargetsPanel({
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
-                  placeholder="e.g. Vintage Cat T-Shirts"
                 />
               </div>
               <div>
@@ -381,13 +651,13 @@ export function TargetsPanel({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-3 gap-2.5 text-xs">
               <div>
                 <label className="block font-medium mb-1">Scan Group</label>
                 <select
                   value={scanMode}
                   onChange={(e) => setScanMode(e.target.value as ScanMode)}
-                  className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  className="w-full px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                 >
                   <option value="discovery">Discovery (Adaptive)</option>
                   <option value="tracking">Tracking (Fixed)</option>
@@ -405,19 +675,19 @@ export function TargetsPanel({
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Max Pages</label>
+                <label className="block font-medium mb-1">Configured Max Pages</label>
                 <input
                   type="number"
                   min={1}
                   max={250}
-                  value={maxPages}
-                  onChange={(e) => setMaxPages(Number(e.target.value))}
+                  value={configuredMaxPages}
+                  onChange={(e) => setConfiguredMaxPages(Number(e.target.value))}
                   className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-3 gap-2.5 text-xs">
               <div>
                 <label className="block font-medium mb-1">Frequency (min)</label>
                 <input
@@ -430,7 +700,7 @@ export function TargetsPanel({
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Relevancy Weight %</label>
+                <label className="block font-medium mb-1">Relevancy %</label>
                 <input
                   type="number"
                   min={0}
@@ -441,7 +711,7 @@ export function TargetsPanel({
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Most Recent Weight %</label>
+                <label className="block font-medium mb-1">Most Recent %</label>
                 <input
                   type="number"
                   min={0}

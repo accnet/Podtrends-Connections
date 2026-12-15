@@ -23,6 +23,23 @@ Phiên bản V1.1 giữ nguyên kiến trúc nền tảng **Passive DOM Observat
 
 ---
 
+## 1b. Đồng bộ với Merch Research (V1.3)
+
+```text
+Phiên quét kết thúc ─► planner: gom trang thành lô ─► sync_queue (nội dung + SHA-256 + số thứ tự)
+                                                        │ PUT /sessions/{id}
+                                                        │ PUT /sessions/{id}/batches/{seq}   (gửi lại đúng từng byte)
+                                                        ▼ POST /sessions/{id}/finalize ─► "finalized" ─► synced
+```
+
+- Hợp đồng: `docs/merch-research/collector-sync-api.v1.json` (nguồn chuẩn nằm ở Merch Research). Mã nguồn: `src/sync/`.
+- Đơn vị đồng bộ là phiên. `synced` chỉ được ghi sau khi máy chủ trả `finalized`; trước đó nội dung lô được giữ lại.
+- Mỗi lúc có một lượt đồng bộ, lưu trong `kv_state` (`sync_job`). Alarm và lúc mở trình duyệt sẽ chạy tiếp lượt dở dang.
+- Lỗi token hoặc quyền dừng cả lượt. Lỗi của một phiên chỉ dừng phiên đó. Lỗi mạng và lỗi 5xx được thử lại, chờ 5 giây rồi gấp đôi tới 15 phút.
+- `Collection` (lượt quét) và `Sync` (đồng bộ) là hai trạng thái riêng. Trạng thái làm giàu dữ liệu chỉ có ở Merch Research.
+
+---
+
 ## 2. Sơ đồ Máy Trạng thái Vận hành (V1.1 State Machine)
 
 ```mermaid
@@ -49,7 +66,7 @@ stateDiagram-v2
 
 ---
 
-## 3. Lược đồ IndexedDB `EtsyAdsCollectorDB` — Version 2
+## 3. Lược đồ IndexedDB `EtsyAdsCollectorDB` — Version 4
 
 | Object Store | Key Path | Indexes chính | Vai trò trong V1.1 |
 |---|---|---|---|
@@ -62,7 +79,9 @@ stateDiagram-v2
 | `daily_unique_listings` | `key` | `by_report_date`, `by_listing_id` | Đảm bảo đếm `Daily Unique Ads` O(1) theo ngày báo cáo |
 | `daily_rollups` *(Mới v2)* | `report_date` | — | Tổng hợp sẵn KPI ngày, page outcomes & mảng 24 giờ cho Overview/Popup O(1) |
 | `run_unique_index` *(Mới v2)* | `key` (`run_id:listing_id`) | `by_run_id` | Đảm bảo đếm `Round Unique Ads` chính xác tuyệt đối O(1) |
-| `sync_queue` | `batch_id` | `by_status`, `by_next_retry_at` | Hàng đợi đồng bộ lô có hỗ trợ Partial Batch Success |
+| `page_scans` *(v3)* | `page_scan_id` | `by_session_id`, `by_target_id`, `by_report_date` | Kết quả của từng trang đã mở |
+| `sync_queue` *(v4)* | `batch_id` | `by_session_id` | Lô đã đóng gói: nội dung, SHA-256, số thứ tự, trạng thái `stored` / `confirmed` / `abandoned` |
+| `sync_sessions` *(v4)* | `session_id` | `by_status` | Trạng thái đồng bộ của từng phiên |
 | `error_logs` | `id` (auto) | `by_level`, `by_timestamp`, `by_code` | Nhật ký vận hành & chẩn đoán đã lọc bỏ dữ liệu nhạy cảm |
 | `kv_state` | `key` | — | Lưu `collector_settings`, `engine_runtime_state`, `v1_migration_backup` |
 

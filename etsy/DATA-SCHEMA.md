@@ -1,4 +1,4 @@
-# Data Model, Image Metadata & Storage Schema (`DB_VERSION = 3`)
+# Data Model, Image Metadata & Storage Schema (`DB_VERSION = 4`)
 
 ## 1. IndexedDB Architecture Overview
 
@@ -22,7 +22,8 @@ All `listing_id` values are stored, indexed, synced, and exported strictly as **
 | `scan_runs` | `run_id` | `by_report_date`, `by_status` | Collection session summaries (`session_id` aliases `run_id`) |
 | `scan_jobs` | `job_id` | `by_run_id`, `by_status` | Sequential/lazy parent jobs (`target + sort + session`) |
 | `scan_tasks` | `task_id` | `by_status`, `by_run_id`, `by_dedupe_signature`, `by_job_id` | Lazy per-page execution tasks with `PageDiagnostics` & explicit `SkipReason` |
-| `sync_queue` | `batch_id` | `by_status`, `by_next_retry_at` | Durable outbox batches for Merch Research Collector Connection |
+| `sync_queue` | `batch_id` | `by_session_id` | Batches for Merch Research: exact body, SHA-256, number, `stored` / `confirmed` / `abandoned`. The body is dropped after the session is finalized |
+| `sync_sessions` | `session_id` | `by_status` | Sync state per session: `pending`, `sending`, `waiting`, `synced`, `blocked`, `closed` |
 | `error_logs` | `id` (`autoIncrement`) | `by_level`, `by_timestamp` | Sanitized operational & safety audit log |
 | `kv_state` | `key` | — | `collector_settings`, `engine_runtime_state`, migration backup metadata |
 
@@ -167,14 +168,17 @@ Uses deterministic `page_scan_id = "${session_id}:${task_id}"` so task retries a
 
 ---
 
-## 4. Non-Destructive Database Migrations (`V1 → V2 → V3`)
+## 4. Non-Destructive Database Migrations (`V1 → V2 → V3 → V4`)
 
 - **V1 → V2**: Creates `scan_jobs`, `daily_rollups`, `run_unique_index`; records `v1_migration_backup_meta` in `kv_state`; backfills daily rollups and normalizes legacy `'pending'` sync status in Local Only mode to `'local_only'`.
 - **V2 → V3**: Creates `page_scans` object store (`by_session_id`, `by_target_id`, `by_report_date`); upgrades existing `master_listings` in-place with `primary_image_url`, `image_urls`, `metadata_source: 'captured_card'`; upgrades existing `scan_targets` with 250-page checkpoint fields (`current_page`, `last_successful_page`, `next_page`, `last_status`, `image_coverage`) and `daily_rollups` with `daily_unique_with_image` without losing a single existing record.
+- **V3 → V4**: Recreates `sync_queue` for the contract of Merch Research and adds `sync_sessions`. Collected data stays. Labels of the old protocol (`synced`, `queued`, `uploading`, `failed`, `retry_scheduled`) go back to `ready_to_sync`, because no server ever confirmed them.
 
 ---
 
 ## 5. Export Bundle Format (`SCHEMA_VERSION = 2`)
+
+The machine-readable form is `docs/merch-research/etsy-ads-export-package.v2.json`; Merch Research imports the same package through its file import.
 
 Full ZIP export (`src/pipeline/exporter.ts`) produces 9 sanitized files (zero tokens/credentials):
 
@@ -185,5 +189,5 @@ Full ZIP export (`src/pipeline/exporter.ts`) produces 9 sanitized files (zero to
 5. `<prefix>_<date>_runs.csv` — backward-compatible V1.1 run summary alias.
 6. `<prefix>_<date>_categories.csv` — per-target metrics including `image_coverage_pct`, `current_page`, `last_successful_page`, `last_status`.
 7. `<prefix>_<date>_errors.csv` — sanitized operational/error log rows.
-8. `<prefix>_<date>_manifest.json` — `schema_version: 2`, `extension_version: "1.2.0"`, `collector_type: "etsy_ads_browser_extension"`, `session_ids`, `exported_at`, `market`, `image_coverage`, `file_counts`, `dataset_descriptions`.
+8. `<prefix>_<date>_manifest.json` — `schema_version: 2`, `extension_version: "1.3.0"`, `collector_type: "etsy_ads_browser_extension"`, `session_ids`, `exported_at`, `market`, `image_coverage`, `file_counts`, `dataset_descriptions`.
 9. `<prefix>_<date>_diagnostics.json` — token-redacted target, session, storage, and log diagnostics.

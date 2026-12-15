@@ -2,6 +2,24 @@
 
 All notable changes to the **Etsy Ads Collector** browser extension and Merch Research backend contract are documented in this file.
 
+## [1.3.0] — 2026-12-15
+
+Sync with Merch Research over its Collector Sync API (protocol 1, contract 1.1.0). Merch Research owns the contract; copies are in `docs/merch-research/`.
+
+### Added
+- **Settings › 7. Merch Research**: Paste configuration, Test connection, "Use this connection", "Sync automatically when a session ends" (off by default). The browser asks for permission for the one host of the connection.
+- **Sync & Export**: sessions with collection status and sync status, Sync Now, progress, Retry, ZIP of one session.
+- **Sync client** (`src/sync/`): a session is the unit of sync and counts as synced only after the server answered `finalized`. The exact body of each batch is stored with its SHA-256 before it is sent and is sent unchanged on every retry. One job at a time, continued by an alarm and at browser start.
+- **End-to-end tests** (`pnpm e2e chrome|firefox`) with a real browser, a real test Merch Research and an invented Etsy; `pnpm benchmark:sync`.
+
+### Changed
+- IndexedDB v4: `sync_queue` holds contract batches, new store `sync_sessions`. Collected data is kept. Records labelled `synced` go back to `ready_to_sync`, because no server ever confirmed them.
+- A session that stopped early can be synced and exported like a completed one.
+- `page_scans.csv` now carries the keyword of a search target; the column used to be empty.
+
+### Removed
+- The old client for `/v1/etsy/…`, its payload types and the mock server. No Merch Research ever had those endpoints.
+
 ## [1.2.0] — 2026-12-15
 
 ### Summary

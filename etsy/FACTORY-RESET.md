@@ -22,14 +22,14 @@
   - `auto_sync_enabled = false` (Manual Sync default)
   - UI theme & operational timing defaults
 - **Preserves**:
-  - All collected `master_listings`, `ad_observations`, `page_scans`, `daily_unique_listings`, `daily_rollups`, `scan_runs`, `scan_jobs`, `scan_tasks`, and `sync_queue`
+  - All collected `master_listings`, `ad_observations`, `page_scans`, `daily_unique_listings`, `daily_rollups`, `scan_runs`, `scan_jobs`, `scan_tasks`, and `sync_queue`, `sync_sessions`
   - Configured `scan_targets` (a separate **`Restore Default Targets`** action is provided alongside `Reset Settings` to restore the 19 default POD targets independently)
   - Installation `collector_id` and Merch Research connection credentials (`backend_enabled`, `backend_base_url`, `backend_api_token`)
 
 ### Tier B — Clear Collection Data (`clear_collection_data`)
 
 - **Deletes**:
-  - `master_listings`, `ad_observations`, `page_scans`, `daily_unique_listings`, `daily_rollups`, `run_unique_index`, `scan_runs`, `scan_jobs`, `scan_tasks`, `sync_queue`, and `error_logs`
+  - `master_listings`, `ad_observations`, `page_scans`, `daily_unique_listings`, `daily_rollups`, `run_unique_index`, `scan_runs`, `scan_jobs`, `scan_tasks`, `sync_queue`, `sync_sessions`, and `error_logs`
   - Resets cumulative counters, adaptive scores, and page checkpoints (`current_page = 0`, `last_successful_page = 0`, `next_page = start_page`, `last_status = 'idle'`) on configured `scan_targets`
 - **Preserves**:
   - User `CollectorSettings`
@@ -39,14 +39,14 @@
 ### Tier C — Factory Reset (`factory_reset`)
 
 - **Deletes All Application-Owned Local State**:
-  - Drops and recreates the entire `etsy_ads_collector_db` IndexedDB database (`deleteDatabaseSafely()`)
+  - Drops and recreates the entire `EtsyAdsCollectorDB` IndexedDB database (`deleteDatabaseSafely()`)
   - Clears `browser.storage.local` and `browser.storage.session`
   - Clears extension-owned `etsy_ads_*` keys in `window.localStorage` and `window.sessionStorage`
   - Removes custom scan targets, collection sessions, tasks, observations, listings, image metadata, statistics, logs, sync outbox, local backend credentials, adaptive state, checkpoints, and all WebExtensions alarms
 - **Reinitializes Clean First-Run State**:
-  - Opens fresh `DB_VERSION = 3` IndexedDB schema
+  - Opens fresh `DB_VERSION = 4` IndexedDB schema
   - Seeds the 19 curated POD default targets (`10` core leaf targets enabled at `250` pages, `9` umbrella/secondary targets disabled)
-  - Generates a fresh installation `collector_id` (`col_<uuid8>`)
+  - Generates a fresh installation `collector_id` (`col_<uuid8>`). A connection of Merch Research belongs to one `collector_id`, so create a new connection after a Factory Reset
   - Sets `status = 'idle'` (or `'safety_paused'` if an active access restriction lock was engaged — see Section 4)
   - Sets `backend_enabled = false` (`Local Only`), `schedule_mode = 'manual'` (`Automatic Collection OFF`), `auto_sync_enabled = false` (`Automatic Sync OFF`), `first_run_pending = true`
 
@@ -64,7 +64,7 @@
 6. **Stop Scheduler Alarms**: Calls `adapter.clearAllAlarms()`.
 7. **Quiesce Scan Runner**: Engages `engine.quiesceForReset()` (`isMaintenanceLocked = true`), awaits any in-flight task iteration, cancels pending tasks, and closes the extension-owned background scanner tab.
 8. **Quiesce Sync Runner**: Calls `syncClient.quiesceForReset()` and awaits any in-flight HTTP batch upload so no worker writes to IndexedDB during deletion.
-9. **Release Open IndexedDB Connections**: `closeDbConnection()` + `openDB` `blocking()` listener closes open handles immediately so `deleteDB('etsy_ads_collector_db')` never deadlocks on `onblocked`.
+9. **Release Open IndexedDB Connections**: `closeDbConnection()` + `openDB` `blocking()` listener closes open handles immediately so `deleteDB('EtsyAdsCollectorDB')` never deadlocks on `onblocked`.
 10. **Wipe Application-Owned Data**: Clears stores / drops database and clears extension-owned local/session storage.
 11. **Reinitialize Schema & Defaults**: Recreates `DB_VERSION = 3`, seeds default POD targets, and saves clean default settings.
 12. **Clear Reset Journal**: Removes `etsy_ads_collector_reset_journal`.

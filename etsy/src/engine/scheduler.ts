@@ -8,8 +8,10 @@ import type {
   ScanTask,
   SortMode,
 } from '../types/schemas';
-import { generateId, nowUtcIso } from '../utils/time';
+import { isScannable } from '../categories/season';
+import { generateId, getReportDateAndHour, nowUtcIso } from '../utils/time';
 import { computeEffectiveMaxPages } from './adaptive-discovery';
+import { nextBudgetShare } from './budget-share';
 
 export interface TargetSortAllocation {
   sortMode: SortMode;
@@ -143,6 +145,24 @@ export function selectSortModeForRound(
   );
 }
 
+/** Pages a job asks for, from its first page to the last one without the shared budget. */
+export function wantedPages(job: ScanJob): number {
+  return (job.requested_max_pages ?? job.effective_max_pages) - job.start_page + 1;
+}
+
+/** The job cut to its share of `remainingPages`, or null when nothing is left for it. `waiting` starts with the job. */
+export function withBudgetShare(waiting: ScanJob[], remainingPages: number): ScanJob | null {
+  const job = waiting[0];
+  if (!job) return null;
+  const share = nextBudgetShare(remainingPages, waiting.map(wantedPages));
+  if (share < 1) return null;
+  return {
+    ...job,
+    requested_max_pages: job.requested_max_pages ?? job.effective_max_pages,
+    effective_max_pages: job.start_page + share - 1,
+  };
+}
+
 export interface BuildRoundPlanOptions {
   targets: ScanTarget[];
   settings: CollectorSettings;
@@ -153,6 +173,13 @@ export interface BuildRoundPlanOptions {
   modeFilter?: 'all' | ScanMode;
   targetIds?: string[];
   remainingPageBudget: number;
+}
+
+function wasScannedOn(target: ScanTarget, reportDate: string, timeZone: string): boolean {
+  return (
+    target.last_scanned_at !== null &&
+    getReportDateAndHour(target.last_scanned_at, timeZone).reportDate === reportDate
+  );
 }
 
 export function createPageTaskFromJob(
@@ -229,7 +256,7 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
       if (explicitIds) {
         return explicitIds.has(t.id);
       }
-      if (!t.enabled) return false;
+      if (!isScannable(t, options.reportDate)) return false;
       if (
         options.modeFilter &&
         options.modeFilter !== 'all' &&
@@ -253,7 +280,8 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
       return b.priority - a.priority;
     });
 
-  const jobs: ScanJob[] = [];
+  const fairShare = options.settings.budget_allocation === 'fair_share';
+  let jobs: ScanJob[] = [];
   const tasks: ScanTask[] = [];
   const maxSessionBudget = Math.max(0, options.remainingPageBudget);
   let theoreticalMaxPagesSum = 0;
@@ -275,6 +303,8 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
         const baseStartPage = Math.max(1, target.start_page ?? 1);
         const canResumeFromCheckpoint =
           options.settings.resume_unfinished_targets &&
+          // With shares nearly every target may end unfinished. The first pages matter most, so each day starts there.
+          (!fairShare || wasScannedOn(target, options.reportDate, options.settings.reporting_timezone)) &&
           target.next_page > baseStartPage &&
           target.next_page <= alloc.allocatedPages &&
           (target.last_status === 'budget_reached' ||
@@ -306,9 +336,11 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
           start_page: initialPage,
           configured_max_pages: configuredMax,
           effective_max_pages: maxPagesThisJob,
+          requested_max_pages: null,
           next_page_to_scan: initialPage + 1,
           attempted_pages: 0,
           valid_pages: 0,
+          consecutive_low_yield: 0,
           skipped_remaining_pages: 0,
           ads_found: 0,
           last_page_signature: null,
@@ -323,6 +355,18 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
         theoreticalMaxPagesSum += maxPagesThisJob - initialPage + 1;
       }
     }
+  }
+
+  if (fairShare) {
+    const shared: ScanJob[] = [];
+    let remaining = maxSessionBudget;
+    for (let i = 0; i < jobs.length; i++) {
+      const job = withBudgetShare(jobs.slice(i), remaining);
+      if (!job) break;
+      shared.push(job);
+      remaining -= job.effective_max_pages - job.start_page + 1;
+    }
+    jobs = shared;
   }
 
   // Seed ONLY the first job's initial page task so Deep Scan runs sequentially target-by-target!

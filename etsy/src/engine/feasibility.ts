@@ -4,6 +4,8 @@ import type {
   FeasibilityAssessment,
   ScanTarget,
 } from '../types/schemas';
+import { isScannable } from '../categories/season';
+import { getTodayReportDate } from '../utils/time';
 import { computeEffectiveMaxPages } from './adaptive-discovery';
 
 /**
@@ -17,7 +19,8 @@ export function evaluateCollectionFeasibility(
   dailyStats: DailyStatsSummary,
   targets: ScanTarget[]
 ): FeasibilityAssessment {
-  const enabledTargets = targets.filter((t) => t.enabled);
+  const today = getTodayReportDate(settings.reporting_timezone);
+  const enabledTargets = targets.filter((t) => isScannable(t, today));
   const pagesPerSinglePass = enabledTargets.reduce(
     (sum, t) => sum + computeEffectiveMaxPages(t, settings),
     0
@@ -82,7 +85,7 @@ export function evaluateCollectionFeasibility(
   let warningMessage: string | null = null;
 
   if (enabledTargets.length === 0) {
-    warningMessage = 'No scan targets are enabled. Enable at least one POD target to collect ads.';
+    warningMessage = 'No scan targets are enabled and in season. Enable at least one POD target to collect ads.';
   } else if (effectiveRoundCapacityPages < settings.daily_page_budget && !isTargetFeasible) {
     warningMessage =
       `Enabled target page capacity (${effectiveRoundCapacityPages} pages) is below Daily Page Budget ` +

@@ -456,6 +456,52 @@ export function SettingsPanel({
                   />
                   <span>Stop scanning automatically once daily unique target is met</span>
                 </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.budget_allocation === 'fair_share'}
+                    onChange={(e) =>
+                      update('budget_allocation', e.target.checked ? 'fair_share' : 'sequential')
+                    }
+                  />
+                  <span>
+                    Share the daily page budget between all targets (each day starts at page 1 again)
+                  </span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.early_stop_enabled}
+                    onChange={(e) => update('early_stop_enabled', e.target.checked)}
+                  />
+                  <span>Leave a target early when its pages bring few new ads</span>
+                </label>
+                {draft.early_stop_enabled && (
+                  <div className="grid grid-cols-3 gap-3 pl-6">
+                    {(
+                      [
+                        ['early_stop_min_pages', 'Not before page', 250],
+                        ['early_stop_low_pages', 'Pages in a row', 50],
+                        ['early_stop_min_new_ads', 'New ads needed per page', 50],
+                      ] as const
+                    ).map(([key, label, max]) => (
+                      <div key={key}>
+                        <label htmlFor={key} className="block font-medium mb-1">
+                          {label}
+                        </label>
+                        <input
+                          id={key}
+                          type="number"
+                          min={1}
+                          max={max}
+                          value={draft[key]}
+                          onChange={(e) => update(key, Number(e.target.value))}
+                          className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Section 13 Budget & Projection Summary */}

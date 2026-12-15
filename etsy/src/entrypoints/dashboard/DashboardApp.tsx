@@ -54,6 +54,7 @@ import {
 import { applyThemePreference, sendCollectorCommand } from '../../ui/rpc-client';
 import { SettingsPanel } from './SettingsPanel';
 import { SyncPanel } from './SyncPanel';
+import { CORE_POD_SETTINGS } from '../../categories/core-pod-preset';
 import { TargetsPanel } from './TargetsPanel';
 
 type DashboardTab =
@@ -275,6 +276,15 @@ export function DashboardApp() {
     setSettingsBaseline(saved);
     setSettingsDraft((prev) => (prev ? { ...prev, first_run_pending: false } : saved));
     await loadOverview();
+  };
+
+  /** The preset wrote some settings: an unsaved draft keeps its other changes but must not bring the old values back. */
+  const adoptPresetSettings = (saved: CollectorSettings) => {
+    const written = Object.fromEntries(
+      Object.keys(CORE_POD_SETTINGS).map((key) => [key, saved[key as keyof CollectorSettings]])
+    ) as Partial<CollectorSettings>;
+    setSettingsBaseline(saved);
+    setSettingsDraft((prev) => (prev ? { ...prev, ...written } : saved));
   };
 
   const toggleTheme = async () => {
@@ -887,6 +897,7 @@ export function DashboardApp() {
               targets={targets}
               settings={settings}
               onChanged={loadActiveTabData}
+              onSettingsSaved={adoptPresetSettings}
             />
           )}
 

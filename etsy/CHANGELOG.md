@@ -2,6 +2,23 @@
 
 All notable changes to the **Etsy Ads Collector** browser extension and Merch Research backend contract are documented in this file.
 
+## [1.4.0] — unreleased
+
+Scan a few core POD groups every day instead of three groups to page 250. The sync contract does not change.
+
+After replacing the files of an unpacked extension, press **Reload** on the browser's extensions page. Until then the old background script keeps running and drops the new fields.
+
+### Added
+- **Scan Targets › Use Core POD**: after a confirmation, only T-shirts (60 pages), Sweatshirts (50), Hoodies (30), Mugs (30), Blankets (20) and Ornaments (20) stay on. Other targets, custom ones included, are turned off and not deleted. The day becomes 250 pages, shared between the groups, with early stop on. Refused while a scan is running or paused.
+- **Shared page budget** (`budget_allocation = 'fair_share'`): each target gets a part of the day in proportion to its pages; pages it does not use go to the later ones. Each day starts at page 1 again.
+- **Early stop** (`early_stop_enabled`): a target ends (`LOW_YIELD_STOP`) after 5 pages in a row with fewer than 2 ads new that day, not before 10 pages. Never for `tracking` targets.
+- **Season** (`season_start`, `season_end`, `MM-DD`): outside it a round skips the target; starting the target by hand still works. The preset gives Ornaments 08-01 to 12-15.
+
+### Changed
+- In the preset Mugs, Blankets, Sweatshirts and Hoodies use another search (`custom mug`, `personalized blanket`, `graphic sweatshirt`, `graphic hoodie`), so their target counters start at zero. Collected ads are kept.
+
+Nothing changes for an installation until someone uses the preset or turns the new settings on.
+
 ## [1.3.0] — 2026-12-15
 
 Sync with Merch Research over its Collector Sync API (protocol 1, contract 1.1.0). Merch Research owns the contract; copies are in `docs/merch-research/`.

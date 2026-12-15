@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const SCHEMA_VERSION = 2 as const;
-export const EXTENSION_VERSION = '1.3.0' as const;
+export const EXTENSION_VERSION = '1.4.0' as const;
 export const EXTRACTOR_VERSION = '1.2.0' as const;
 
 export const SortModeSchema = z.enum([
@@ -245,6 +245,9 @@ export const TargetHealthStatusSchema = z.enum([
 ]);
 export type TargetHealthStatus = z.infer<typeof TargetHealthStatusSchema>;
 
+/** A day of the year, `MM-DD`. */
+const MonthDaySchema = z.string().regex(/^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, 'Use MM-DD, for example 08-01');
+
 /**
  * Sections 3, 4, 7, 12 & 14: Scan Target Schema with Deep Scan 250-page checkpoints,
  * explicit ordering, overlap advisories, and per-target image coverage.
@@ -264,6 +267,9 @@ export const ScanTargetSchema = z
     taxonomy_id: z.number().int().positive().nullable().default(null),
     scan_mode: ScanModeSchema.default('deep_scan'),
     enabled: z.boolean().default(true),
+    /** Scanned only between these days of the year, both included; null means all year. */
+    season_start: MonthDaySchema.nullable().default(null),
+    season_end: MonthDaySchema.nullable().default(null),
     priority: z.number().int().min(1).max(100).default(80),
     sort_strategies: z.array(SortStrategyConfigSchema).min(1),
     start_page: z.number().int().min(1).max(250).default(1),
@@ -350,9 +356,13 @@ export const ScanJobSchema = z.object({
   start_page: z.number().int().min(1).max(250).default(1),
   configured_max_pages: z.number().int().min(1).max(250),
   effective_max_pages: z.number().int().min(1).max(250),
+  /** Last page without the shared budget; only set when `effective_max_pages` is a share of it. */
+  requested_max_pages: z.number().int().min(1).max(250).nullable().default(null),
   next_page_to_scan: z.number().int().min(1),
   attempted_pages: z.number().int().nonnegative().default(0),
   valid_pages: z.number().int().nonnegative().default(0),
+  /** Valid pages in a row with too few ads that are new today. */
+  consecutive_low_yield: z.number().int().nonnegative().default(0),
   skipped_remaining_pages: z.number().int().nonnegative().default(0),
   ads_found: z.number().int().nonnegative().default(0),
   last_page_signature: z.string().nullable().default(null),
@@ -732,6 +742,13 @@ export const CollectorSettingsSchema = z.object({
   daily_unique_ads_target: z.number().int().min(10).max(100000).default(5000),
   daily_page_budget: z.number().int().min(5).max(10000).default(650),
   stop_on_target_reached: z.boolean().default(true),
+  /** `sequential`: the first target may use the whole day. `fair_share`: every target gets its part. */
+  budget_allocation: z.enum(['sequential', 'fair_share']).default('sequential'),
+  /** Leave a target after `low_pages` pages in a row with fewer than `min_new_ads` ads new today. Never for tracking. */
+  early_stop_enabled: z.boolean().default(false),
+  early_stop_min_pages: z.number().int().min(1).max(250).default(10),
+  early_stop_low_pages: z.number().int().min(1).max(50).default(5),
+  early_stop_min_new_ads: z.number().int().min(1).max(50).default(2),
 
   // 3. Sort & Optional Adaptive Discovery
   enable_most_recent_sort: z.boolean().default(false),

@@ -7,7 +7,9 @@ import type {
 import { computeEffectiveMaxPages } from './adaptive-discovery';
 
 /**
- * Section 12: Evaluates Daily Target & Page Budget Feasibility using measured yield.
+ * Sections 12 & 13: Evaluates Daily Target & Page Budget Feasibility.
+ * Exposes expected maximum raw ads (`budget * 16`), actual unique ads per valid page,
+ * projected collection yield, remaining page budget, and remaining unique target.
  * Never automatically mutates page budget or request pacing.
  */
 export function evaluateCollectionFeasibility(
@@ -16,16 +18,23 @@ export function evaluateCollectionFeasibility(
   targets: ScanTarget[]
 ): FeasibilityAssessment {
   const enabledTargets = targets.filter((t) => t.enabled);
-  const pagesPerSingleRound = enabledTargets.reduce(
+  const pagesPerSinglePass = enabledTargets.reduce(
     (sum, t) => sum + computeEffectiveMaxPages(t, settings),
     0
   );
+  const passesCount =
+    settings.schedule_mode === 'scheduled' ? Math.max(1, settings.rounds_per_day) : 1;
   const effectiveRoundCapacityPages = Math.min(
     settings.daily_page_budget,
-    pagesPerSingleRound * Math.max(1, settings.rounds_per_day)
+    pagesPerSinglePass * passesCount
   );
 
-  // Measure unique yield per valid page (today's valid pages first, fallback to historical targets valid pages)
+  const expectedMaxRawAds = settings.daily_page_budget * 16;
+  const actualUniquePerValidPage =
+    dailyStats.valid_pages > 0
+      ? Number((dailyStats.daily_unique_ads / dailyStats.valid_pages).toFixed(2))
+      : 0;
+
   let sampleValidPages = dailyStats.valid_pages;
   let measuredYield =
     dailyStats.valid_pages > 0
@@ -52,12 +61,15 @@ export function evaluateCollectionFeasibility(
     confidence = 'high';
   }
 
-  // Fallback conservative benchmark yield (8.0 unique/page) ONLY when 0 empirical data exists
   const yieldForProjection = sampleValidPages >= 1 ? measuredYield : 8.0;
 
   const remainingBudgetPages = Math.max(
     0,
     effectiveRoundCapacityPages - dailyStats.valid_pages
+  );
+  const remainingUniqueTarget = Math.max(
+    0,
+    settings.daily_unique_ads_target - dailyStats.daily_unique_ads
   );
   const projectedDailyUniqueAds = Math.round(
     dailyStats.daily_unique_ads + remainingBudgetPages * yieldForProjection
@@ -70,10 +82,10 @@ export function evaluateCollectionFeasibility(
   let warningMessage: string | null = null;
 
   if (enabledTargets.length === 0) {
-    warningMessage = 'No scan targets are enabled. Enable at least one target to collect ads.';
+    warningMessage = 'No scan targets are enabled. Enable at least one POD target to collect ads.';
   } else if (effectiveRoundCapacityPages < settings.daily_page_budget && !isTargetFeasible) {
     warningMessage =
-      `Configured rounds × effective target pages (${effectiveRoundCapacityPages} pages/day) is below Daily Page Budget ` +
+      `Enabled target page capacity (${effectiveRoundCapacityPages} pages) is below Daily Page Budget ` +
       `(${settings.daily_page_budget}) and projects ~${projectedDailyUniqueAds.toLocaleString()} unique ads vs ` +
       `${settings.daily_unique_ads_target.toLocaleString()} target.`;
   } else if (!isTargetFeasible && sampleValidPages >= 3) {
@@ -83,20 +95,23 @@ export function evaluateCollectionFeasibility(
       `below the ${settings.daily_unique_ads_target.toLocaleString()} target.`;
   } else if (!isTargetFeasible) {
     warningMessage =
-      `Preliminary estimate: a ${settings.daily_page_budget}-page budget projects ~${projectedDailyUniqueAds.toLocaleString()} unique ads/day ` +
-      `(below the ${settings.daily_unique_ads_target.toLocaleString()} target). Scan >= 5 pages for measured confidence.`;
+      `Preliminary estimate: a ${settings.daily_page_budget}-page budget (max ~${expectedMaxRawAds.toLocaleString()} raw slots) ` +
+      `projects ~${projectedDailyUniqueAds.toLocaleString()} unique ads/day vs ${settings.daily_unique_ads_target.toLocaleString()} target.`;
   }
 
   return {
     daily_target: settings.daily_unique_ads_target,
     daily_page_budget: settings.daily_page_budget,
+    expected_max_raw_ads: expectedMaxRawAds,
     effective_round_capacity_pages: effectiveRoundCapacityPages,
     measured_unique_yield_per_page: Number(yieldForProjection.toFixed(2)),
+    actual_unique_ads_per_valid_page: actualUniquePerValidPage,
     sample_valid_pages: sampleValidPages,
     confidence,
     projected_daily_unique_ads: projectedDailyUniqueAds,
     already_collected_unique_ads: dailyStats.daily_unique_ads,
     remaining_budget_pages: remainingBudgetPages,
+    remaining_unique_target: remainingUniqueTarget,
     is_target_feasible: isTargetFeasible,
     warning_message: warningMessage,
   };

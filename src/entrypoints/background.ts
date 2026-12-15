@@ -15,10 +15,13 @@ export default defineBackground(() => {
   const syncClient = new BackendSyncClient();
 
   engine.setOnRunCompletedHook(async (runId) => {
-    await syncClient.syncPendingObservations();
-    await syncClient.syncCompletedRun(runId);
-
     const settings = await getSettings();
+    // Section 17C & 19: Manual Sync is default; only auto-sync when explicitly enabled
+    if (settings.backend_enabled && settings.auto_sync_enabled) {
+      await syncClient.syncPendingObservations();
+      await syncClient.syncCompletedRun(runId);
+    }
+
     if (settings.auto_export_enabled) {
       await triggerExportDownload({ format: settings.auto_export_format }, adapter);
     }
@@ -30,9 +33,11 @@ export default defineBackground(() => {
     if (alarm.name === ALARM_SCHEDULER_TICK) {
       await engine.handleSchedulerTick();
     } else if (alarm.name === ALARM_SYNC_AND_MAINTENANCE) {
-      await syncClient.syncPendingObservations();
-      await syncClient.sendHeartbeat();
       const settings = await getSettings();
+      if (settings.backend_enabled && settings.auto_sync_enabled) {
+        await syncClient.syncPendingObservations();
+        await syncClient.sendHeartbeat();
+      }
       await pruneRetentionData(
         settings.retention_days,
         settings.max_log_entries,

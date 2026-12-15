@@ -3,35 +3,54 @@ import type {
   ExtractionOutcome,
   ScanTarget,
   TargetHealthStatus,
+  TargetRunStatus,
 } from '../types/schemas';
 import { nowUtcIso } from '../utils/time';
 
 export interface PagePerformanceSample {
   outcome: ExtractionOutcome;
+  pageNumber?: number;
   rawAds: number;
   newlyAddedToDailyUnique: number;
   newListingsToSystem: number;
+  listingsWithImageOnPage?: number;
+  newUniqueWithImage?: number;
   uniqueShopsOnPage: number;
   detectedMaxPages: number | null;
   durationMs: number;
   errorReason: string | null;
+  targetStatus?: TargetRunStatus;
+  stopReason?: string | null;
 }
 
 /**
  * Computes the effective max pages for a target without EVER mutating `configured_max_pages`.
- * - Fixed Tracking targets ALWAYS use `configured_max_pages`.
- * - Discovery targets respect `Math.min(configured_max_pages, settings.max_pages_cap)` when adaptive mode is enabled.
+ *
+ * CRITICAL DEEP SCAN RULE (Section 4 & 5):
+ * - In `deep_scan` mode (either global `collection_strategy === 'deep_scan'` or `target.scan_mode === 'deep_scan'`)
+ *   and in `tracking` mode, Adaptive Discovery NEVER reduces a 250-page target to 25 pages!
+ * - Only optional `discovery` targets when `adaptive_discovery_enabled === true` and
+ *   `collection_strategy !== 'deep_scan'` (or when target is explicitly `discovery` in non-deep-scan mode)
+ *   apply `settings.max_pages_cap`.
  */
 export function computeEffectiveMaxPages(
   target: ScanTarget,
-  settings: Pick<CollectorSettings, 'adaptive_discovery_enabled' | 'max_pages_cap'>
+  settings: Pick<
+    CollectorSettings,
+    'adaptive_discovery_enabled' | 'max_pages_cap'
+  > & { collection_strategy?: CollectorSettings['collection_strategy'] }
 ): number {
   const configured = target.configured_max_pages ?? target.max_pages;
 
-  if (target.scan_mode === 'tracking' || !settings.adaptive_discovery_enabled) {
+  if (
+    target.scan_mode === 'deep_scan' ||
+    target.scan_mode === 'tracking' ||
+    !settings.adaptive_discovery_enabled
+  ) {
     return configured;
   }
 
+  // `target.scan_mode === 'discovery'` with `adaptive_discovery_enabled === true`
   const hardCeiling = Math.min(configured, settings.max_pages_cap);
   if (target.adaptive_allocated_pages !== null && target.adaptive_allocated_pages >= 1) {
     return Math.min(hardCeiling, target.adaptive_allocated_pages);
@@ -40,15 +59,8 @@ export function computeEffectiveMaxPages(
 }
 
 /**
- * Section 10: Decoupled Target Health & Bayesian-Shrinkage Discovery Score (V1.1).
- *
- * Key properties:
- * 1. `Target Health` tracks technical validity (`valid_pages / attempted_pages`, consecutive failures, access restrictions).
- * 2. `Discovery Score` evaluates market discovery yield ONLY from valid observation pages (`SUCCESS_WITH_ADS` / `SUCCESS_ZERO_ADS`),
- *    never treating extraction errors or CAPTCHAs as "low market demand".
- * 3. Uses Bayesian shrinkage toward prior `50` with sample size `K = adaptive_min_sample_pages` (default 5)
- *    so 1-2 pages never saturate scores to `100` or `40`.
- * 4. Fixed `tracking` targets NEVER have their priority, configured pages, or cooldown modified.
+ * Updates target health, image coverage, per-page checkpoint progress, and (for optional `discovery` targets only)
+ * Bayesian-shrinkage discovery score.
  */
 export function applyAdaptiveTargetUpdate(
   target: ScanTarget,
@@ -98,18 +110,23 @@ export function applyAdaptiveTargetUpdate(
     targetHealthScore = Math.round(validRatio * 100);
   }
 
-  // Rolling latency & error rate
   const avgDuration =
     attemptedPages <= 1
       ? sample.durationMs
       : Math.round(target.avg_scan_duration_ms * 0.8 + sample.durationMs * 0.2);
   const errorRate = Number(((attemptedPages - validPages) / attemptedPages).toFixed(4));
 
-  // If NOT a valid observation page, do NOT pollute discovery metrics or discovery_score!
+  const pageNum = sample.pageNumber ?? target.current_page;
+
   if (!isValidPage) {
     return {
       ...target,
       last_scanned_at: now,
+      current_page: pageNum,
+      last_status:
+        sample.targetStatus ??
+        (isRestricted ? 'safety_paused' : 'failed'),
+      last_stop_reason: sample.stopReason ?? sample.errorReason,
       attempted_pages: attemptedPages,
       valid_pages: validPages,
       pages_scanned: validPages,
@@ -127,13 +144,22 @@ export function applyAdaptiveTargetUpdate(
     };
   }
 
-  // 2. Discovery Yield Metrics (computed strictly across valid observation pages!)
+  // 2. Valid Page Metrics & Image Coverage
   const rawAdsTotal = target.raw_ads_collected + sample.rawAds;
   const uniqueAdsTotal = target.unique_ads_collected + sample.newlyAddedToDailyUnique;
   const newListingsTotal = target.new_listings_collected + sample.newListingsToSystem;
+  const addedWithImage = sample.newUniqueWithImage ?? 0;
+  const listingsWithImageCount = Math.min(
+    uniqueAdsTotal,
+    (target.listings_with_image_count ?? 0) + addedWithImage
+  );
+  const imageCoverage =
+    uniqueAdsTotal > 0 ? Number((listingsWithImageCount / uniqueAdsTotal).toFixed(4)) : 0;
+
   const observedShopsCount = Math.max(
     target.observed_shops_count ?? 0,
-    (target.observed_shops_count ?? 0) + Math.min(sample.uniqueShopsOnPage, sample.newListingsToSystem)
+    (target.observed_shops_count ?? 0) +
+      Math.min(sample.uniqueShopsOnPage, sample.newListingsToSystem)
   );
 
   const duplicateRate =
@@ -143,7 +169,6 @@ export function applyAdaptiveTargetUpdate(
   const uniqueAdsPerPage = validPages > 0 ? uniqueAdsTotal / validPages : 0;
   const newListingsPerPage = validPages > 0 ? newListingsTotal / validPages : 0;
 
-  // Bayesian shrinkage discovery score (prior = 50, sample weight = validPages / (validPages + K))
   const minSampleK = Math.max(2, settings.adaptive_min_sample_pages ?? 5);
   const normNew = Math.min(1, newListingsPerPage / 12);
   const normUnique = Math.min(1, uniqueAdsPerPage / 14);
@@ -166,6 +191,9 @@ export function applyAdaptiveTargetUpdate(
       ? sample.detectedMaxPages
       : target.detected_available_pages;
 
+  const lastSuccessfulPage = pageNum > 0 ? pageNum : target.last_successful_page;
+  const nextPage = pageNum > 0 ? pageNum + 1 : target.next_page;
+
   const updatedBase: ScanTarget = {
     ...target,
     last_scanned_at: now,
@@ -173,9 +201,17 @@ export function applyAdaptiveTargetUpdate(
       Date.now() + target.scan_frequency_minutes * 60_000
     ).toISOString(),
     detected_available_pages: detectedAvailablePages,
+    current_page: pageNum,
+    last_successful_page: lastSuccessfulPage,
+    next_page: nextPage,
+    last_status: sample.targetStatus ?? target.last_status,
+    last_stop_reason:
+      sample.stopReason !== undefined ? sample.stopReason : target.last_stop_reason,
     raw_ads_collected: rawAdsTotal,
     unique_ads_collected: uniqueAdsTotal,
     new_listings_collected: newListingsTotal,
+    listings_with_image_count: listingsWithImageCount,
+    image_coverage: imageCoverage,
     attempted_pages: attemptedPages,
     valid_pages: validPages,
     pages_scanned: validPages,
@@ -199,12 +235,16 @@ export function applyAdaptiveTargetUpdate(
     last_error_reason: null,
   };
 
-  // Fixed Tracking targets NEVER have their priority, page depth, or cooldown altered!
-  if (target.scan_mode === 'tracking' || !settings.adaptive_discovery_enabled) {
+  // Deep Scan and Tracking targets NEVER have their priority, page depth, or cooldown altered!
+  if (
+    target.scan_mode === 'deep_scan' ||
+    target.scan_mode === 'tracking' ||
+    !settings.adaptive_discovery_enabled
+  ) {
     return updatedBase;
   }
 
-  // Adaptive allocation for Discovery targets ONLY (strictly bounded by configured_max_pages & max_pages_cap)
+  // Optional Discovery mode adaptive allocation
   const configured = target.configured_max_pages ?? target.max_pages;
   const hardCeiling = Math.min(configured, settings.max_pages_cap);
   const currentAlloc = target.adaptive_allocated_pages ?? hardCeiling;
@@ -216,7 +256,6 @@ export function applyAdaptiveTargetUpdate(
   let priority = target.priority;
   let cooldownUntil = target.cooldown_until;
 
-  // Only adjust allocation once minimum sample size is reached
   if (validPages >= minSampleK) {
     priority = discoveryScore;
     if (sample.newListingsToSystem >= 4 && nextAlloc < hardCeiling) {

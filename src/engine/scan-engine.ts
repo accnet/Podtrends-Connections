@@ -16,6 +16,7 @@ import {
   ingestObservationsBatch,
   recordPageOutcomeInDailyRollup,
 } from '../pipeline/deduplicator';
+import { recoverInterruptedResetIfNeeded } from '../storage/reset-manager';
 import {
   appendLog,
   cancelPendingWorkWithReason,
@@ -32,6 +33,7 @@ import {
   getScanTasks,
   getSettings,
   recoverOrphanedRunningTasks,
+  savePageScanRecord,
   saveRuntimeState,
   saveScanJobs,
   saveScanRun,
@@ -41,10 +43,13 @@ import {
 } from '../storage/repositories';
 import {
   EXTRACTOR_VERSION,
+  PageScanRecordSchema,
   type CollectorSettings,
   type CompletionReason,
   type RunStatus,
+  type ScanMode,
   type ScanTask,
+  type TargetRunStatus,
 } from '../types/schemas';
 import {
   generateId,
@@ -79,6 +84,7 @@ export type SimulationPageProvider = (
 export class ScanEngine {
   private activeLoopPromise: Promise<void> | null = null;
   private localRunnerToken: string | null = null;
+  private isMaintenanceLocked = false;
   private simulationProvider: SimulationPageProvider | null = null;
   private onRunCompletedHook?: (runId: string) => Promise<void>;
 
@@ -92,14 +98,65 @@ export class ScanEngine {
     this.onRunCompletedHook = hook;
   }
 
+  async pauseForMaintenance(): Promise<void> {
+    this.isMaintenanceLocked = true;
+    const state = await getRuntimeState();
+    if (state.status === 'running') {
+      await this.pauseScan('Paused for Reset & Maintenance');
+    }
+    if (this.activeLoopPromise) {
+      await this.activeLoopPromise.catch(() => undefined);
+    }
+  }
+
+  async quiesceForReset(): Promise<void> {
+    this.isMaintenanceLocked = true;
+    const state = await getRuntimeState();
+    if (state.active_run_id || state.status === 'running' || state.status === 'paused') {
+      await this.stopScan('Stopped for Reset & Maintenance');
+    } else {
+      await this.releaseScannerTab(true);
+    }
+    if (this.activeLoopPromise) {
+      await this.activeLoopPromise.catch(() => undefined);
+    }
+  }
+
+  resumeAfterMaintenance(): void {
+    this.isMaintenanceLocked = false;
+  }
+
+  async ensureMaintenanceAlarmsOnly(): Promise<void> {
+    const settings = await getSettings();
+    if (settings.schedule_mode !== 'manual') {
+      await this.adapter.createAlarm(ALARM_SCHEDULER_TICK, { periodInMinutes: 1 });
+    } else {
+      await this.adapter.clearAlarm(ALARM_SCHEDULER_TICK);
+    }
+  }
+
   async initializeAndRecover(): Promise<void> {
+    // 1. Recover cleanly if browser closed mid-reset (Section 18 & 20)
+    const recoveredReset = await recoverInterruptedResetIfNeeded(this.adapter);
     await ensureSeedScanTargets();
     const settings = await getSettings();
 
-    await this.adapter.createAlarm(ALARM_SCHEDULER_TICK, { periodInMinutes: 1 });
-    await this.adapter.createAlarm(ALARM_SYNC_AND_MAINTENANCE, {
-      periodInMinutes: Math.max(1, settings.heartbeat_interval_minutes),
-    });
+    if (settings.schedule_mode !== 'manual') {
+      await this.adapter.createAlarm(ALARM_SCHEDULER_TICK, { periodInMinutes: 1 });
+    } else {
+      await this.adapter.clearAlarm(ALARM_SCHEDULER_TICK);
+    }
+
+    if (settings.backend_enabled && settings.auto_sync_enabled) {
+      await this.adapter.createAlarm(ALARM_SYNC_AND_MAINTENANCE, {
+        periodInMinutes: Math.max(1, settings.heartbeat_interval_minutes),
+      });
+    }
+
+    if (recoveredReset) {
+      // Never auto-start collection after recovering an interrupted reset
+      return;
+    }
 
     const state = await getRuntimeState();
 
@@ -148,8 +205,12 @@ export class ScanEngine {
 
   async startScan(options?: {
     trigger?: 'manual' | 'scheduled' | 'continuous';
-    modeFilter?: 'all' | 'discovery' | 'tracking';
+    modeFilter?: 'all' | ScanMode;
+    targetIds?: string[];
   }): Promise<{ ok: boolean; message: string; runId?: string }> {
+    if (this.isMaintenanceLocked) {
+      return { ok: false, message: 'Reset & Maintenance operation is currently in progress.' };
+    }
     const settings = await getSettings();
     const state = await getRuntimeState();
 
@@ -228,6 +289,7 @@ export class ScanEngine {
       reportDate,
       trigger,
       modeFilter: options?.modeFilter ?? 'all',
+      targetIds: options?.targetIds,
       remainingPageBudget,
     });
 
@@ -242,10 +304,22 @@ export class ScanEngine {
     await saveScanJobs(jobs);
     await enqueueScanTasks(tasks);
 
+    const firstTask = tasks[0]!;
+    const firstJob = jobs[0];
+
+    if (settings.first_run_pending) {
+      const { saveSettings: persistSettings } = await import('../storage/repositories');
+      await persistSettings({ first_run_pending: false });
+    }
+
     await saveRuntimeState({
       status: 'running',
       active_run_id: run.run_id,
       current_round: roundNumber,
+      current_job_id: firstJob?.job_id ?? null,
+      current_target_id: firstTask.category_id,
+      current_page: firstTask.page_number,
+      current_target_max_pages: firstJob?.effective_max_pages ?? 250,
       consecutive_errors: 0,
       last_error: null,
     });
@@ -489,6 +563,18 @@ export class ScanEngine {
       }
     }
 
+    if (beforeState.current_target_id && !preserveSafetyLock) {
+      const allTargets = await getAllScanTargets();
+      const interruptedTarget = allTargets.find((t) => t.id === beforeState.current_target_id);
+      if (interruptedTarget && interruptedTarget.last_status === 'running') {
+        await upsertScanTarget({
+          ...interruptedTarget,
+          last_status: 'operator_stopped',
+          last_stop_reason: reason,
+        });
+      }
+    }
+
     // CRITICAL P0-05 FIX: Stopping a run MUST NOT silently clear `safety_lock_active`!
     await saveRuntimeState({
       status: preserveSafetyLock ? 'safety_paused' : 'stopped',
@@ -497,7 +583,10 @@ export class ScanEngine {
       active_runner_token: null,
       current_job_id: null,
       current_task_id: null,
+      current_target_id: null,
       current_category_name: null,
+      current_page: 0,
+      current_target_max_pages: 0,
     });
 
     await appendLog('info', 'engine', 'STOPPED', reason, {
@@ -642,6 +731,7 @@ export class ScanEngine {
           settings.stop_on_target_reached &&
           dailyStats.daily_unique_ads >= settings.daily_unique_ads_target
         ) {
+          await this.markActiveTargetStopped(state.current_target_id, 'budget_reached', 'DAILY_TARGET_REACHED');
           const cancelled = await cancelPendingWorkWithReason(
             state.active_run_id,
             'DAILY_TARGET_REACHED'
@@ -662,6 +752,7 @@ export class ScanEngine {
         }
 
         if (dailyStats.valid_pages >= settings.daily_page_budget) {
+          await this.markActiveTargetStopped(state.current_target_id, 'budget_reached', 'DAILY_PAGE_BUDGET_REACHED');
           const cancelled = await cancelPendingWorkWithReason(
             state.active_run_id,
             'DAILY_PAGE_BUDGET_REACHED'
@@ -681,7 +772,41 @@ export class ScanEngine {
           break;
         }
 
-        const task = await claimNextPendingTask(state.active_run_id);
+        let task = await claimNextPendingTask(state.active_run_id, state.current_job_id);
+
+        // Sequential Deep Scan Job Progression: when current target job finishes all pages, activate the next pending ScanJob!
+        if (!task && state.active_run_id) {
+          const runJobs = await getJobsForRun(state.active_run_id);
+          const nextJob = runJobs
+            .filter((j) => j.status === 'pending')
+            .sort(
+              (a, b) =>
+                (a.sort_order ?? 100) - (b.sort_order ?? 100) ||
+                b.priority - a.priority
+            )[0];
+
+          if (nextJob) {
+            const startedJob = { ...nextJob, status: 'running' as const };
+            await updateScanJob(startedJob);
+            const firstPageTask = createPageTaskFromJob(
+              startedJob,
+              startedJob.start_page,
+              settings.max_task_retries
+            );
+            const added = await enqueueScanTasks([firstPageTask]);
+            if (added > 0) {
+              const activeRun = await getScanRun(state.active_run_id);
+              if (activeRun) {
+                await saveScanRun({
+                  ...activeRun,
+                  tasks_total: activeRun.tasks_total + 1,
+                });
+              }
+            }
+            task = await claimNextPendingTask(state.active_run_id, startedJob.job_id);
+          }
+        }
+
         if (!task) {
           await this.completeActiveRun(
             state.active_run_id,
@@ -691,10 +816,14 @@ export class ScanEngine {
           break;
         }
 
+        const taskJob = task.job_id ? await getScanJob(task.job_id) : undefined;
         await saveRuntimeState({
           current_job_id: task.job_id ?? null,
           current_task_id: task.task_id,
+          current_target_id: task.category_id,
           current_category_name: `${task.category_name} (p.${task.page_number}, ${task.sort_mode})`,
+          current_page: task.page_number,
+          current_target_max_pages: taskJob?.effective_max_pages ?? 250,
         });
 
         await this.executeSingleTask(task, settings, reportDate);
@@ -799,6 +928,7 @@ export class ScanEngine {
           error_message: extraction.safety.message ?? extraction.diagnostics.error_reason,
         });
 
+        await savePageScanRecord(extraction.page_scan);
         await recordPageOutcomeInDailyRollup(reportDate, outcome);
 
         const run = await getScanRun(task.run_id);
@@ -849,6 +979,7 @@ export class ScanEngine {
             extraction.diagnostics.repeated_content_detected);
 
         if (isPaginationBounce) {
+          await savePageScanRecord(extraction.page_scan);
           await updateScanTask({
             ...task,
             status: 'skipped',
@@ -880,6 +1011,15 @@ export class ScanEngine {
               completed_targets: run.completed_targets + 1,
             });
           }
+          if (target) {
+            await upsertScanTarget({
+              ...target,
+              current_page: task.page_number,
+              next_page: target.start_page ?? 1,
+              last_status: 'pagination_ended',
+              last_stop_reason: 'PAGINATION_END',
+            });
+          }
           return;
         }
 
@@ -902,6 +1042,7 @@ export class ScanEngine {
         });
 
         if (!canRetry) {
+          await savePageScanRecord(extraction.page_scan);
           await recordPageOutcomeInDailyRollup(reportDate, extraction.outcome);
           if (job) {
             await updateScanJob({
@@ -942,10 +1083,12 @@ export class ScanEngine {
         return;
       }
 
-      // 3. Valid Page (`SUCCESS_WITH_ADS` or `SUCCESS_ZERO_ADS`) -> Commit Observations & Rollups!
+      // 3. Valid Page (`SUCCESS_WITH_ADS` or `SUCCESS_ZERO_ADS`) -> Commit Observations, Images, PageScan & Rollups!
       const defaultSync = settings.backend_enabled ? 'ready_to_sync' : 'local_only';
       const ingested = await ingestObservationsBatch(extraction.observations, {
         defaultSyncStatus: defaultSync,
+        capturedCards: extraction.cards,
+        pageScan: extraction.page_scan,
       });
 
       await recordPageOutcomeInDailyRollup(reportDate, extraction.outcome);
@@ -970,6 +1113,9 @@ export class ScanEngine {
       // 4. Lazy Next-Page Generation on Parent ScanJob
       let jobCompletedThisTurn = false;
       let spawnedNextTask = false;
+      let targetNextStatus: TargetRunStatus = 'running';
+      let targetStopReason: string | null = null;
+      let resetTargetCheckpointToStart = false;
 
       if (job) {
         const nextPage = task.page_number + 1;
@@ -999,9 +1145,28 @@ export class ScanEngine {
           spawnedNextTask = added > 0;
         } else {
           jobCompletedThisTurn = true;
-          const endReason = !extraction.has_next_page || extraction.is_empty_results
+          const configuredMax = target?.configured_max_pages ?? job.configured_max_pages;
+          const reachedConfiguredRange =
+            task.page_number >= configuredMax && !extraction.is_empty_results;
+          const hitPaginationEnd =
+            !reachedConfiguredRange &&
+            (!extraction.has_next_page || extraction.is_empty_results);
+          const endReason = hitPaginationEnd
             ? 'PAGINATION_END'
             : 'COMPLETED_EFFECTIVE_PAGES';
+
+          if (reachedConfiguredRange) {
+            targetNextStatus = 'completed';
+            targetStopReason = 'COMPLETED_PAGE_RANGE';
+            resetTargetCheckpointToStart = true;
+          } else if (hitPaginationEnd) {
+            targetNextStatus = 'pagination_ended';
+            targetStopReason = 'PAGINATION_END';
+            resetTargetCheckpointToStart = true;
+          } else {
+            targetNextStatus = 'budget_reached';
+            targetStopReason = 'DAILY_PAGE_BUDGET_REACHED';
+          }
 
           await updateScanJob({
             ...job,
@@ -1014,11 +1179,13 @@ export class ScanEngine {
           });
         }
       } else if (!extraction.has_next_page || extraction.is_empty_results) {
-        // Legacy V1 pre-queued tasks compatibility
+        targetNextStatus = 'pagination_ended';
+        targetStopReason = 'PAGINATION_END';
+        resetTargetCheckpointToStart = true;
         await this.skipLegacyPreQueuedHigherPages(task, 'PAGINATION_END', reportDate);
       }
 
-      // 5. Update Run Summary (`round_unique_ads` vs `daily_new_additions` tracked distinctly!)
+      // 5. Update Run Summary (`round_unique_ads` vs `daily_new_additions` + `images_captured_count`)
       const run = await getScanRun(task.run_id);
       if (run) {
         const nextRoundUnique = run.round_unique_ads + ingested.newlyAddedToRoundUnique;
@@ -1049,27 +1216,38 @@ export class ScanEngine {
             run.existing_listings_found + ingested.existingListings,
           duplicate_ads_found:
             run.duplicate_ads_found + ingested.duplicateObservationsToday,
+          images_captured_count:
+            (run.images_captured_count ?? 0) + ingested.imagesCapturedInBatch,
           duration_ms: Math.max(0, Date.now() - new Date(run.started_at).getTime()),
         });
       }
 
-      // 6. Update Target Health & Discovery Score
+      // 6. Update Target Health, Image Coverage, Checkpoint & Discovery Score
       if (target) {
         const updatedTarget = applyAdaptiveTargetUpdate(
           target,
           {
             outcome: extraction.outcome,
+            pageNumber: task.page_number,
             rawAds: ingested.insertedObservations,
             newlyAddedToDailyUnique: ingested.newlyAddedToDailyUnique,
             newListingsToSystem: ingested.newListingsToSystem,
+            newUniqueWithImage: ingested.newUniqueWithImage,
             uniqueShopsOnPage: ingested.uniqueShopsInBatch,
             detectedMaxPages: extraction.diagnostics.max_detected_page,
             durationMs,
             errorReason: null,
+            targetStatus: targetNextStatus,
+            stopReason: targetStopReason,
           },
           settings
         );
-        await upsertScanTarget(updatedTarget);
+        await upsertScanTarget({
+          ...updatedTarget,
+          next_page: resetTargetCheckpointToStart
+            ? (target.start_page ?? 1)
+            : updatedTarget.next_page,
+        });
       }
 
       await saveRuntimeState({ consecutive_errors: 0 });
@@ -1123,6 +1301,34 @@ export class ScanEngine {
       });
 
       if (!canRetry) {
+        await savePageScanRecord(
+          PageScanRecordSchema.parse({
+            page_scan_id: `${task.run_id}:${task.task_id}`,
+            session_id: task.run_id,
+            task_id: task.task_id,
+            target_id: task.category_id,
+            category: task.category_name,
+            source_type: task.source_type,
+            keyword: null,
+            sort_mode: task.sort_mode,
+            market: settings.market,
+            page_number: task.page_number,
+            detected_page: null,
+            expected_url: task.target_url,
+            actual_url: task.target_url,
+            scanned_at: nowUtcIso(),
+            report_date: reportDate,
+            result: 'network_error',
+            outcome: 'NETWORK_ERROR',
+            ads_count: 0,
+            organic_count: 0,
+            unknown_count: 0,
+            has_next_page: false,
+            duration_ms: durationMs,
+            extractor_version: EXTRACTOR_VERSION,
+            error_reason: errMsg,
+          })
+        );
         await recordPageOutcomeInDailyRollup(reportDate, 'NETWORK_ERROR');
         if (job) {
           await updateScanJob({
@@ -1265,6 +1471,7 @@ export class ScanEngine {
       cards.push(`
         <div class="v2-listing-card" data-listing-id="${idNum}" data-shop-id="${8000 + (adIdx % 12)}">
           <a class="listing-link" href="https://www.etsy.com/listing/${idNum}/${task.category_id}-item-${adIdx}">
+            <img src="https://i.etsystatic.com/mock/il_340x270.${idNum}.jpg" srcset="https://i.etsystatic.com/mock/il_340x270.${idNum}.jpg 340w, https://i.etsystatic.com/mock/il_570xN.${idNum}.jpg 570w" alt="" />
             <h3 class="v2-listing-card__title">${task.category_name} Sponsored Design #${adIdx}</h3>
             ${badgeHtml}
             <p class="shop-name" data-shop-name="PodStudio${(adIdx % 12) + 1}">PodStudio${(adIdx % 12) + 1}</p>
@@ -1383,7 +1590,10 @@ export class ScanEngine {
       active_runner_token: null,
       current_job_id: null,
       current_task_id: null,
+      current_target_id: null,
       current_category_name: null,
+      current_page: 0,
+      current_target_max_pages: 0,
     });
 
     await appendLog(
@@ -1396,6 +1606,23 @@ export class ScanEngine {
 
     if (runId && this.onRunCompletedHook) {
       await this.onRunCompletedHook(runId);
+    }
+  }
+
+  private async markActiveTargetStopped(
+    targetId: string | null,
+    status: TargetRunStatus,
+    reason: string
+  ): Promise<void> {
+    if (!targetId) return;
+    const all = await getAllScanTargets();
+    const found = all.find((t) => t.id === targetId);
+    if (found) {
+      await upsertScanTarget({
+        ...found,
+        last_status: status,
+        last_stop_reason: reason,
+      });
     }
   }
 

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 
-export const SCHEMA_VERSION = 1 as const;
-export const EXTRACTOR_VERSION = '1.1.0' as const;
+export const SCHEMA_VERSION = 2 as const;
+export const EXTENSION_VERSION = '1.2.0' as const;
+export const EXTRACTOR_VERSION = '1.2.0' as const;
 
 export const SortModeSchema = z.enum([
   'relevancy',
@@ -15,8 +16,35 @@ export type SortMode = z.infer<typeof SortModeSchema>;
 export const SourceTypeSchema = z.enum(['category', 'subcategory', 'search', 'market']);
 export type SourceType = z.infer<typeof SourceTypeSchema>;
 
-export const ScanModeSchema = z.enum(['discovery', 'tracking']);
+/**
+ * Simplified Collection Strategies (Sections 4 & 5):
+ * - `deep_scan` (Default): Sequentially scans each target across pages 1..250 without adaptive page reduction.
+ * - `discovery` (Optional): Adaptive target allocation to surface unseen advertised listings.
+ * - `tracking` (Optional): Fixed panel monitoring without adaptive changes.
+ */
+export const ScanModeSchema = z.enum(['deep_scan', 'discovery', 'tracking']);
 export type ScanMode = z.infer<typeof ScanModeSchema>;
+
+export const TargetGroupSchema = z.enum([
+  'Clothing',
+  'Home & Living',
+  'Accessories',
+  'Art & Other POD',
+  'Custom Targets',
+]);
+export type TargetGroup = z.infer<typeof TargetGroupSchema>;
+
+export const TargetRunStatusSchema = z.enum([
+  'idle',
+  'running',
+  'completed',
+  'pagination_ended',
+  'budget_reached',
+  'operator_stopped',
+  'failed',
+  'safety_paused',
+]);
+export type TargetRunStatus = z.infer<typeof TargetRunStatusSchema>;
 
 export const TaskStatusSchema = z.enum([
   'pending',
@@ -29,9 +57,6 @@ export const TaskStatusSchema = z.enum([
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
-/**
- * V1.1 Explicit Sync States (backward-compatible with V1 'pending')
- */
 export const SyncStatusSchema = z.enum([
   'local_only',
   'ready_to_sync',
@@ -53,9 +78,16 @@ export const AdDetectionEvidenceSchema = z.enum([
 ]);
 export type AdDetectionEvidence = z.infer<typeof AdDetectionEvidenceSchema>;
 
-/**
- * Section 4: Explicit Extraction Outcomes
- */
+export const ImageSourceSchema = z.enum([
+  'srcset',
+  'picture_source',
+  'current_src',
+  'img_src',
+  'lazy_attr',
+  'structured_data',
+]);
+export type ImageSource = z.infer<typeof ImageSourceSchema>;
+
 export const ExtractionOutcomeSchema = z.enum([
   'SUCCESS_WITH_ADS',
   'SUCCESS_ZERO_ADS',
@@ -68,9 +100,18 @@ export const ExtractionOutcomeSchema = z.enum([
 ]);
 export type ExtractionOutcome = z.infer<typeof ExtractionOutcomeSchema>;
 
-/**
- * Section 6: Explicit Skip Reasons (replaces generic SKIPPED)
- */
+export const PageScanResultCodeSchema = z.enum([
+  'ok',
+  'zero_ads',
+  'incomplete',
+  'error',
+  'invalid_page',
+  'network_error',
+  'restricted',
+  'captcha',
+]);
+export type PageScanResultCode = z.infer<typeof PageScanResultCodeSchema>;
+
 export const SkipReasonSchema = z.enum([
   'DAILY_TARGET_REACHED',
   'DAILY_PAGE_BUDGET_REACHED',
@@ -84,9 +125,6 @@ export const SkipReasonSchema = z.enum([
 ]);
 export type SkipReason = z.infer<typeof SkipReasonSchema>;
 
-/**
- * Section 4 & 5: Page Extraction & Pagination Identity Diagnostics
- */
 export const PageDiagnosticsSchema = z.object({
   expected_url: z.string(),
   actual_url: z.string(),
@@ -116,40 +154,87 @@ export const SortStrategyConfigSchema = z.object({
 export type SortStrategyConfig = z.infer<typeof SortStrategyConfigSchema>;
 
 /**
- * Ad Observation Schema (backward-compatible with V1 records)
+ * Section 11: First-Class Page Scan Record (`page_scans` IndexedDB store)
+ * Uses a stable `page_scan_id` per session/task attempt to prevent duplicate writes on retry,
+ * while creating separate records when the same page is scanned at different times/sessions.
  */
-export const AdObservationSchema = z.object({
-  schema_version: z.literal(1),
-  idempotency_key: z.string().min(5),
-  listing_id: z.string().regex(/^\d+$/, 'listing_id must be numeric string'),
-  listing_url: z.string().url(),
-  source_type: SourceTypeSchema,
-  category_id: z.string().min(1),
-  category_name: z.string().min(1),
-  source_url: z.string().min(1),
-  sort_mode: SortModeSchema,
-  page_number: z.number().int().min(1),
-  position: z.number().int().min(1),
-  ad_position: z.number().int().min(1),
-  is_ad: z.literal(true),
-  ad_detection_evidence: AdDetectionEvidenceSchema,
-  observed_at: z.string().datetime(),
-  report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  report_hour: z.number().int().min(0).max(23),
-  market: z.string().min(2).max(10).default('US'),
-  run_id: z.string().min(1),
+export const PageScanRecordSchema = z.object({
+  page_scan_id: z.string().min(3),
+  session_id: z.string().min(1),
   task_id: z.string().min(1),
-  collector_id: z.string().min(1),
-  extractor_version: z.string().min(1),
-  // Optional passive card fields (never fetched from detail page)
-  title: z.string().nullable().optional(),
-  shop_id: z.string().nullable().optional(),
-  shop_name: z.string().nullable().optional(),
-  price_text: z.string().nullable().optional(),
-  image_url: z.string().nullable().optional(),
-  sync_status: SyncStatusSchema.default('local_only'),
+  target_id: z.string().min(1),
+  category: z.string().min(1),
+  source_type: SourceTypeSchema,
+  keyword: z.string().nullable().default(null),
+  sort_mode: SortModeSchema,
+  market: z.string().min(2).max(10).default('US'),
+  page_number: z.number().int().min(1),
+  detected_page: z.number().int().min(1).nullable().default(null),
+  expected_url: z.string(),
+  actual_url: z.string(),
+  scanned_at: z.string().datetime(),
+  report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  result: PageScanResultCodeSchema,
+  outcome: ExtractionOutcomeSchema,
+  ads_count: z.number().int().nonnegative(),
+  organic_count: z.number().int().nonnegative(),
+  unknown_count: z.number().int().nonnegative().default(0),
+  has_next_page: z.boolean().default(false),
+  duration_ms: z.number().nonnegative().default(0),
+  extractor_version: z.string().default(EXTRACTOR_VERSION),
+  error_reason: z.string().nullable().default(null),
 });
-export type AdObservation = z.infer<typeof AdObservationSchema>;
+export type PageScanRecord = z.infer<typeof PageScanRecordSchema>;
+
+/**
+ * Section 11: Ad Observation Schema (backward-compatible with V1/V1.1 records,
+ * avoids duplicating multi-image metadata arrays on every observation row)
+ */
+export const AdObservationSchema = z
+  .object({
+    schema_version: z.union([z.literal(1), z.literal(2)]).default(SCHEMA_VERSION),
+    idempotency_key: z.string().min(5),
+    observation_id: z.string().optional(),
+    page_scan_id: z.string().nullable().optional(),
+    session_id: z.string().optional(),
+    listing_id: z.string().regex(/^\d+$/, 'listing_id must be numeric string'),
+    listing_url: z.string().url(),
+    source_type: SourceTypeSchema,
+    category_id: z.string().min(1),
+    category_name: z.string().min(1),
+    source_url: z.string().min(1),
+    sort_mode: SortModeSchema,
+    page_number: z.number().int().min(1),
+    position: z.number().int().min(1),
+    ad_position: z.number().int().min(1),
+    is_ad: z.literal(true),
+    ad_detection_evidence: AdDetectionEvidenceSchema,
+    evidence: AdDetectionEvidenceSchema.optional(),
+    observed_at: z.string().datetime(),
+    report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    report_hour: z.number().int().min(0).max(23),
+    market: z.string().min(2).max(10).default('US'),
+    run_id: z.string().min(1),
+    task_id: z.string().min(1),
+    collector_id: z.string().min(1),
+    extractor_version: z.string().min(1),
+    // Lightweight single-value passive card fields (never fetched from detail page; multi-image arrays live on MasterListing)
+    title: z.string().nullable().optional(),
+    shop_id: z.string().nullable().optional(),
+    shop_name: z.string().nullable().optional(),
+    price_text: z.string().nullable().optional(),
+    image_url: z.string().nullable().optional(),
+    sync_status: SyncStatusSchema.default('local_only'),
+  })
+  .transform((o) => ({
+    ...o,
+    observation_id: o.observation_id ?? o.idempotency_key,
+    session_id: o.session_id ?? o.run_id,
+    page_scan_id: o.page_scan_id ?? `${o.run_id}:${o.task_id}`,
+    evidence: o.evidence ?? o.ad_detection_evidence,
+  }));
+export type AdObservation = z.output<typeof AdObservationSchema>;
+export type AdObservationInput = z.input<typeof AdObservationSchema>;
 
 export const TargetHealthStatusSchema = z.enum([
   'healthy',
@@ -161,27 +246,37 @@ export const TargetHealthStatusSchema = z.enum([
 export type TargetHealthStatus = z.infer<typeof TargetHealthStatusSchema>;
 
 /**
- * Scan Target Schema (V1.1 separates configured_max_pages vs effective/adaptive allocation
- * and separates Target Health from Discovery Score)
+ * Sections 3, 4, 7, 12 & 14: Scan Target Schema with Deep Scan 250-page checkpoints,
+ * explicit ordering, overlap advisories, and per-target image coverage.
  */
 export const ScanTargetSchema = z
   .object({
     id: z.string().min(1),
     name: z.string().min(1),
     parent_category: z.string().min(1),
+    is_custom: z.boolean().default(false),
+    sort_order: z.number().int().nonnegative().default(100),
+    overlap_parent_id: z.string().nullable().default(null),
+    overlap_note: z.string().nullable().default(null),
     source_type: SourceTypeSchema,
     category_url: z.string().url(),
     url_verified: z.boolean().default(true),
     taxonomy_id: z.number().int().positive().nullable().default(null),
-    scan_mode: ScanModeSchema.default('discovery'),
+    scan_mode: ScanModeSchema.default('deep_scan'),
     enabled: z.boolean().default(true),
-    priority: z.number().int().min(1).max(100).default(50),
+    priority: z.number().int().min(1).max(100).default(80),
     sort_strategies: z.array(SortStrategyConfigSchema).min(1),
-    // `max_pages` is preserved as user's configured max pages for V1 compatibility; never mutated by Adaptive Discovery
-    max_pages: z.number().int().min(1).max(250).default(5),
+    start_page: z.number().int().min(1).max(250).default(1),
+    max_pages: z.number().int().min(1).max(250).default(250),
     configured_max_pages: z.number().int().min(1).max(250).optional(),
     adaptive_allocated_pages: z.number().int().min(1).max(250).nullable().default(null),
     detected_available_pages: z.number().int().min(1).nullable().default(null),
+    // Per-target Deep Scan Checkpoint & Progress (Section 7)
+    current_page: z.number().int().nonnegative().default(0),
+    last_successful_page: z.number().int().nonnegative().default(0),
+    next_page: z.number().int().min(1).max(251).default(1),
+    last_status: TargetRunStatusSchema.default('idle'),
+    last_stop_reason: z.string().nullable().default(null),
     scan_frequency_minutes: z.number().int().min(15).max(10080).default(180),
     last_scanned_at: z.string().nullable().default(null),
     next_scheduled_at: z.string().nullable().default(null),
@@ -189,7 +284,9 @@ export const ScanTargetSchema = z
     raw_ads_collected: z.number().int().nonnegative().default(0),
     unique_ads_collected: z.number().int().nonnegative().default(0),
     new_listings_collected: z.number().int().nonnegative().default(0),
-    pages_scanned: z.number().int().nonnegative().default(0), // Valid pages scanned
+    listings_with_image_count: z.number().int().nonnegative().default(0),
+    image_coverage: z.number().min(0).max(1).default(0),
+    pages_scanned: z.number().int().nonnegative().default(0),
     attempted_pages: z.number().int().nonnegative().default(0),
     valid_pages: z.number().int().nonnegative().default(0),
     pages_with_ads: z.number().int().nonnegative().default(0),
@@ -208,7 +305,7 @@ export const ScanTargetSchema = z
     target_health: TargetHealthStatusSchema.default('untested'),
     target_health_score: z.number().min(0).max(100).default(100),
     discovery_score: z.number().min(0).max(100).default(50),
-    adaptive_score: z.number().default(50), // Synced alias for backward compatibility
+    adaptive_score: z.number().default(50),
     consecutive_low_yield: z.number().int().nonnegative().default(0),
     consecutive_failures: z.number().int().nonnegative().default(0),
     cooldown_until: z.string().nullable().default(null),
@@ -223,7 +320,7 @@ export type ScanTarget = z.output<typeof ScanTargetSchema>;
 export type ScanTargetInput = z.input<typeof ScanTargetSchema>;
 
 /**
- * Section 6: Parent ScanJob for Lazy Page Task Generation
+ * Parent ScanJob for Sequential / Lazy Page Task Generation
  */
 export const JobStatusSchema = z.enum([
   'pending',
@@ -243,15 +340,17 @@ export const ScanJobSchema = z.object({
   round_number: z.number().int().min(1),
   category_id: z.string().min(1),
   category_name: z.string().min(1),
-  parent_category: z.string().default('General'),
+  parent_category: z.string().min(1),
   source_type: SourceTypeSchema,
   scan_mode: ScanModeSchema,
   base_url: z.string().url(),
   sort_mode: SortModeSchema,
+  sort_order: z.number().int().nonnegative().default(100),
   priority: z.number().int().min(1).max(100),
+  start_page: z.number().int().min(1).max(250).default(1),
   configured_max_pages: z.number().int().min(1).max(250),
   effective_max_pages: z.number().int().min(1).max(250),
-  next_page_to_scan: z.number().int().min(1).default(1),
+  next_page_to_scan: z.number().int().min(1),
   attempted_pages: z.number().int().nonnegative().default(0),
   valid_pages: z.number().int().nonnegative().default(0),
   skipped_remaining_pages: z.number().int().nonnegative().default(0),
@@ -265,13 +364,10 @@ export const ScanJobSchema = z.object({
 });
 export type ScanJob = z.infer<typeof ScanJobSchema>;
 
-/**
- * Child ScanTask Schema (1 page navigation unit, backward-compatible with V1)
- */
 export const ScanTaskSchema = z.object({
   task_id: z.string().min(1),
-  job_id: z.string().optional(),
-  dedupe_signature: z.string().min(1),
+  job_id: z.string().nullable().default(null),
+  dedupe_signature: z.string().min(3),
   run_id: z.string().min(1),
   round_number: z.number().int().min(1),
   scan_mode: ScanModeSchema,
@@ -281,14 +377,15 @@ export const ScanTaskSchema = z.object({
   target_url: z.string().url(),
   actual_url: z.string().nullable().default(null),
   sort_mode: SortModeSchema,
+  sort_order: z.number().int().nonnegative().default(100),
   page_number: z.number().int().min(1),
-  detected_page: z.number().int().nullable().default(null),
+  detected_page: z.number().int().min(1).nullable().default(null),
   priority: z.number().int().min(1).max(100),
   status: TaskStatusSchema,
   outcome: ExtractionOutcomeSchema.nullable().default(null),
   skip_reason: SkipReasonSchema.nullable().default(null),
   attempt_count: z.number().int().nonnegative().default(0),
-  max_attempts: z.number().int().min(1).max(5).default(2),
+  max_attempts: z.number().int().positive().default(2),
   created_at: z.string().datetime(),
   started_at: z.string().datetime().nullable().default(null),
   completed_at: z.string().datetime().nullable().default(null),
@@ -303,14 +400,11 @@ export const ScanTaskSchema = z.object({
 });
 export type ScanTask = z.infer<typeof ScanTaskSchema>;
 
-/**
- * Section 7: Rich Run Lifecycle & Completion Reasons
- */
 export const RunStatusSchema = z.enum([
   'running',
   'paused',
   'safety_paused',
-  'paused_safety', // Legacy V1 alias
+  'paused_safety',
   'stopping',
   'completed',
   'partially_completed',
@@ -331,11 +425,14 @@ export const CompletionReasonSchema = z.enum([
 ]);
 export type CompletionReason = z.infer<typeof CompletionReasonSchema>;
 
+/**
+ * Scan Session / Run Summary (`scan_runs` store; `session_id` aliases `run_id`)
+ */
 export const ScanRunSchema = z.object({
   run_id: z.string().min(1),
   round_number: z.number().int().min(1),
   scheduled_round_index: z.number().int().positive().nullable().default(null),
-  scan_mode: z.enum(['discovery', 'tracking', 'mixed']),
+  scan_mode: z.enum(['deep_scan', 'discovery', 'tracking', 'mixed']),
   trigger: z.enum(['manual', 'scheduled', 'continuous', 'recovery']),
   status: RunStatusSchema,
   completion_reason: CompletionReasonSchema.nullable().default(null),
@@ -343,7 +440,6 @@ export const ScanRunSchema = z.object({
   started_at: z.string().datetime(),
   ended_at: z.string().datetime().nullable().default(null),
   duration_ms: z.number().nonnegative().default(0),
-  // Target & Page coverage breakdown
   planned_targets: z.number().int().nonnegative().default(0),
   completed_targets: z.number().int().nonnegative().default(0),
   planned_pages: z.number().int().nonnegative().default(0),
@@ -351,55 +447,88 @@ export const ScanRunSchema = z.object({
   valid_pages: z.number().int().nonnegative().default(0),
   pages_with_ads: z.number().int().nonnegative().default(0),
   zero_ads_pages: z.number().int().nonnegative().default(0),
-  pages_scanned: z.number().int().nonnegative().default(0), // Valid completed pages
+  pages_scanned: z.number().int().nonnegative().default(0),
   skipped_pages: z.number().int().nonnegative().default(0),
   restricted_pages: z.number().int().nonnegative().default(0),
   error_pages: z.number().int().nonnegative().default(0),
   tasks_total: z.number().int().nonnegative().default(0),
   tasks_completed: z.number().int().nonnegative().default(0),
   tasks_failed: z.number().int().nonnegative().default(0),
-  // Unambiguous distinct metrics (Section 9)
   raw_ads_found: z.number().int().nonnegative().default(0),
-  round_unique_ads: z.number().int().nonnegative().default(0), // COUNT DISTINCT listing_id in this round
-  daily_new_additions: z.number().int().nonnegative().default(0), // Listings seen for 1st time today in this round
-  unique_ads_found: z.number().int().nonnegative().default(0), // Kept synced with round_unique_ads
-  new_listings_found: z.number().int().nonnegative().default(0), // New master listings
+  round_unique_ads: z.number().int().nonnegative().default(0),
+  daily_new_additions: z.number().int().nonnegative().default(0),
+  unique_ads_found: z.number().int().nonnegative().default(0),
+  new_listings_found: z.number().int().nonnegative().default(0),
   existing_listings_found: z.number().int().nonnegative().default(0),
   duplicate_ads_found: z.number().int().nonnegative().default(0),
+  images_captured_count: z.number().int().nonnegative().default(0),
   stop_reason: z.string().nullable().default(null),
   sync_status: SyncStatusSchema.default('local_only'),
 });
 export type ScanRun = z.infer<typeof ScanRunSchema>;
 
 /**
- * Master Listing Record (V1.1 adds observed_days_count & passive image_url)
+ * Sections 9, 10 & 11: Master Listing Record with Verified Image Metadata & Price Breakdown.
+ * Tagged with `metadata_source` so captured card metadata never overwrites fresher official API data on Merch Research.
  */
-export const MasterListingSchema = z.object({
-  listing_id: z.string().regex(/^\d+$/),
-  listing_url: z.string().url(),
-  title: z.string().nullable().default(null),
-  shop_id: z.string().nullable().default(null),
-  shop_name: z.string().nullable().default(null),
-  price_text: z.string().nullable().default(null),
-  image_url: z.string().nullable().default(null),
-  first_seen_at: z.string().datetime(),
-  last_seen_at: z.string().datetime(),
-  first_report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  last_report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  observed_count: z.number().int().min(1),
-  observed_days_count: z.number().int().min(1).default(1),
-  categories: z.array(z.string()),
-  category_names: z.array(z.string()),
-  sort_modes: z.array(SortModeSchema),
-  sync_status: SyncStatusSchema.default('local_only'),
-});
-export type MasterListing = z.infer<typeof MasterListingSchema>;
+export const MasterListingSchema = z
+  .object({
+    listing_id: z.string().regex(/^\d+$/),
+    listing_url: z.string().url(),
+    title: z.string().nullable().default(null),
+    shop_id: z.string().nullable().default(null),
+    shop_name: z.string().nullable().default(null),
+    price: z.string().nullable().default(null),
+    original_price: z.string().nullable().default(null),
+    currency: z.string().nullable().default(null),
+    discount: z.string().nullable().default(null),
+    price_text: z.string().nullable().default(null),
+    primary_image_url: z.string().nullable().default(null),
+    image_url: z.string().nullable().default(null),
+    image_urls: z.array(z.string()).default([]),
+    image_width: z.number().int().positive().nullable().default(null),
+    image_height: z.number().int().positive().nullable().default(null),
+    image_source: ImageSourceSchema.nullable().default(null),
+    image_observed_at: z.string().nullable().default(null),
+    last_evidence: AdDetectionEvidenceSchema.nullable().default(null),
+    metadata_source: z.enum(['captured_card', 'official_api']).default('captured_card'),
+    first_seen_at: z.string().datetime(),
+    last_seen_at: z.string().datetime(),
+    first_report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    last_report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    first_session_id: z.string().nullable().default(null),
+    last_session_id: z.string().nullable().default(null),
+    observed_count: z.number().int().min(1),
+    observed_days_count: z.number().int().min(1).default(1),
+    categories: z.array(z.string()),
+    category_names: z.array(z.string()),
+    sort_modes: z.array(SortModeSchema),
+    sync_status: SyncStatusSchema.default('local_only'),
+  })
+  .transform((m) => {
+    const primary = m.primary_image_url ?? m.image_url ?? m.image_urls[0] ?? null;
+    const urls =
+      m.image_urls.length > 0
+        ? m.image_urls
+        : primary
+          ? [primary]
+          : [];
+    return {
+      ...m,
+      primary_image_url: primary,
+      image_url: primary,
+      image_urls: urls,
+    };
+  });
+export type MasterListing = z.output<typeof MasterListingSchema>;
+export type MasterListingInput = z.input<typeof MasterListingSchema>;
 
 export const DailyUniqueListingSchema = z.object({
   key: z.string(), // `${report_date}:${listing_id}`
   report_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   listing_id: z.string().regex(/^\d+$/),
   is_new_to_system: z.boolean(),
+  has_image: z.boolean().default(false),
   first_observed_at: z.string().datetime(),
   last_observed_at: z.string().datetime(),
   observations_today: z.number().int().min(1),
@@ -410,13 +539,11 @@ export const DailyUniqueListingSchema = z.object({
 });
 export type DailyUniqueListing = z.infer<typeof DailyUniqueListingSchema>;
 
-/**
- * Pre-aggregated O(1) Daily Rollup Record stored in `daily_rollups`
- */
 export interface DailyRollupRecord {
   report_date: string;
   raw_observations: number;
   daily_unique_ads: number;
+  daily_unique_with_image: number;
   new_master_listings: number;
   existing_master_listings: number;
   duplicate_observations: number;
@@ -427,54 +554,54 @@ export interface DailyRollupRecord {
   extraction_errors: number;
   restricted_pages: number;
   skipped_tasks: number;
-  hourly_observations: number[]; // length 24
-  hourly_unique_ads: number[]; // length 24
+  hourly_observations: number[];
+  hourly_unique_ads: number[];
   updated_at: string;
 }
 
-/**
- * Unified Statistics Summary exposed across Overview, Popup, History & Export
- */
 export interface DailyStatsSummary {
   report_date: string;
-  raw_ads: number; // Alias for raw_observations
+  raw_ads: number;
   raw_observations: number;
   daily_unique_ads: number;
-  new_listings: number; // Alias for new_master_listings
+  daily_unique_with_image: number;
+  image_coverage: number; // daily_unique_with_image / daily_unique_ads (0..1)
+  new_listings: number;
   new_master_listings: number;
-  existing_listings: number; // Alias for existing_master_listings
+  existing_listings: number;
   existing_master_listings: number;
   duplicate_ads: number;
   duplicate_observations: number;
-  duplicate_rate: number; // (raw_observations - daily_unique_ads) / raw_observations
+  duplicate_rate: number;
   attempted_pages: number;
   valid_pages: number;
-  pages_scanned: number; // Valid pages
+  pages_scanned: number;
   pages_with_ads: number;
   zero_ads_pages: number;
   extraction_errors: number;
   restricted_pages: number;
   skipped_tasks: number;
-  ads_per_page: number; // Ads per Valid Page
+  ads_per_page: number;
   ads_per_valid_page: number;
-  unique_yield_per_attempt: number; // Daily Unique Ads / Attempted Pages
+  unique_ads_per_valid_page: number;
+  unique_yield_per_attempt: number;
   hourly_observations: number[];
   hourly_unique_ads: number[];
 }
 
-/**
- * Section 12: Daily Target & Budget Feasibility Projection
- */
 export interface FeasibilityAssessment {
   daily_target: number;
   daily_page_budget: number;
+  expected_max_raw_ads: number;
   effective_round_capacity_pages: number;
   measured_unique_yield_per_page: number;
+  actual_unique_ads_per_valid_page: number;
   sample_valid_pages: number;
   confidence: 'insufficient_data' | 'low' | 'medium' | 'high';
   projected_daily_unique_ads: number;
   already_collected_unique_ads: number;
   remaining_budget_pages: number;
+  remaining_unique_target: number;
   is_target_feasible: boolean;
   warning_message: string | null;
 }
@@ -482,20 +609,19 @@ export interface FeasibilityAssessment {
 export const SyncBatchSchema = z.object({
   batch_id: z.string().min(1),
   idempotency_key: z.string().min(1),
-  payload_type: z.enum(['observations', 'run']),
+  payload_type: z.enum(['observations', 'run_report']),
   observation_keys: z.array(z.string()),
   accepted_keys: z.array(z.string()).default([]),
   rejected_keys: z.array(z.string()).default([]),
   run_id: z.string().nullable().default(null),
   status: z.enum([
-    'pending',
     'queued',
-    'in_flight',
     'uploading',
-    'partial',
     'synced',
+    'partial',
     'retry_scheduled',
     'failed',
+    'pending',
   ]),
   attempt_count: z.number().int().nonnegative().default(0),
   max_attempts: z.number().int().positive().default(6),
@@ -538,27 +664,32 @@ export const CollectorSettingsSchema = z.object({
   market: z.string().min(2).max(10).default('US'),
   reporting_timezone: z.string().default('Asia/Ho_Chi_Minh'),
   theme: z.enum(['system', 'light', 'dark']).default('system'),
+  first_run_pending: z.boolean().default(true),
 
-  // 2. Collection Targets
+  // 2. Collection Strategy & Daily Budget
+  collection_strategy: ScanModeSchema.default('deep_scan'),
+  default_max_pages_per_target: z.number().int().min(1).max(250).default(250),
+  resume_unfinished_targets: z.boolean().default(true),
   daily_target_preset: DailyTargetPresetSchema.default('5000'),
   daily_unique_ads_target: z.number().int().min(10).max(100000).default(5000),
   daily_page_budget: z.number().int().min(5).max(10000).default(650),
   stop_on_target_reached: z.boolean().default(true),
 
-  // 3. Scan Strategies & Adaptive Discovery
-  default_relevancy_weight: z.number().min(0).max(100).default(70),
-  default_most_recent_weight: z.number().min(0).max(100).default(30),
-  sort_allocation_mode: z.enum(['page_budget_split', 'round_rotation']).default('page_budget_split'),
+  // 3. Sort & Optional Adaptive Discovery
+  enable_most_recent_sort: z.boolean().default(false),
+  default_relevancy_weight: z.number().min(0).max(100).default(100),
+  default_most_recent_weight: z.number().min(0).max(100).default(0),
+  sort_allocation_mode: z.enum(['page_budget_split', 'round_rotation']).default('round_rotation'),
   enable_top_reviews: z.boolean().default(false),
   enable_lowest_price: z.boolean().default(false),
   enable_highest_price: z.boolean().default(false),
-  adaptive_discovery_enabled: z.boolean().default(true),
+  adaptive_discovery_enabled: z.boolean().default(false),
   adaptive_min_sample_pages: z.number().int().min(2).max(50).default(5),
   low_yield_threshold: z.number().min(0).max(5).default(0.5),
   max_pages_cap: z.number().int().min(1).max(250).default(25),
 
-  // 4. Scheduling
-  schedule_mode: z.enum(['manual', 'scheduled', 'continuous']).default('scheduled'),
+  // 4. Scheduling (Automatic Collection OFF by default per Section 17C)
+  schedule_mode: z.enum(['manual', 'scheduled', 'continuous']).default('manual'),
   rounds_per_day: z.number().int().min(1).max(24).default(4),
   count_manual_runs_toward_schedule_limit: z.boolean().default(false),
   round_interval_minutes: z.number().int().min(15).max(1440).default(180),
@@ -577,8 +708,9 @@ export const CollectorSettingsSchema = z.object({
   max_log_entries: z.number().int().min(200).max(50000).default(5000),
   protect_unsynced_data: z.boolean().default(true),
 
-  // 7. Backend Integration
+  // 7. Backend Integration (Manual Sync default per Section 17C & 19)
   backend_enabled: z.boolean().default(false),
+  auto_sync_enabled: z.boolean().default(false),
   backend_base_url: z.string().default('http://localhost:8787'),
   backend_api_token: z.string().default(''),
   sync_batch_size: z.number().int().min(10).max(500).default(100),
@@ -607,15 +739,12 @@ export const CollectorSettingsSchema = z.object({
 });
 export type CollectorSettings = z.infer<typeof CollectorSettingsSchema>;
 
-/**
- * Engine Persistent Checkpoint State (V1.1 adds independent `safety_lock_active` & `active_runner_token`)
- */
 export type EngineStatus =
   | 'idle'
   | 'running'
   | 'paused'
   | 'safety_paused'
-  | 'paused_safety' // Legacy V1 compatibility
+  | 'paused_safety'
   | 'stopping'
   | 'stopped';
 
@@ -626,10 +755,13 @@ export interface EngineRuntimeState {
   current_round: number;
   current_job_id: string | null;
   current_task_id: string | null;
+  current_target_id: string | null;
   current_category_name: string | null;
+  current_page: number;
+  current_target_max_pages: number;
   scanner_tab_id: number | null;
   consecutive_errors: number;
-  // Independent Safety Lock — survives Stop & blocks Scheduled Alarms until operator confirms access
+  // Independent Safety Lock — survives Stop AND survives Factory Reset until operator confirms access
   safety_lock_active: boolean;
   safety_lock_code: string | null;
   safety_block_reason: string | null;
@@ -637,6 +769,7 @@ export interface EngineRuntimeState {
   last_heartbeat_at: string | null;
   last_sync_at: string | null;
   last_export_at: string | null;
+  last_reset_at: string | null;
   last_error: string | null;
   last_warning: string | null;
   updated_at: string;

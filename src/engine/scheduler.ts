@@ -2,6 +2,7 @@ import { buildEtsyScanUrl } from '../categories/url-builder';
 import type {
   CollectorSettings,
   ScanJob,
+  ScanMode,
   ScanRun,
   ScanTarget,
   ScanTask,
@@ -16,16 +17,12 @@ export interface TargetSortAllocation {
 }
 
 /**
- * Section 11: Explicit, Testable Sort Strategy Allocation.
+ * Sections 4, 5 & 6: Sort Strategy Allocation.
  *
- * - Fixed `tracking` targets: Use deterministic primary configured sort (`relevancy`) on odd rounds
- *   or exact configured sort without dynamic drift, keeping full `configured_max_pages`.
- * - `discovery` targets:
- *   - In `page_budget_split` mode (default): splits `effective_max_pages` across enabled sort modes
- *     by their percentage weights (e.g. 70% Relevancy / 30% Most Recent -> 10 pages = 7 Relevancy + 3 Most Recent).
- *     When `effective_max_pages < 3`, uses weighted round schedule (`rounds 1,2,3 = relevancy`, `round 4 = most_recent` -> 75/25 ~ 70/30)
- *     so even shallow targets respect the 70/30 mix across daily rounds!
- *   - In `round_rotation` mode: selects one sort per round proportional to weights.
+ * - Default primary sort is `relevancy` (100% of configured pages, e.g., pages 1..250 in Deep Scan).
+ * - `most_recent` is optional: only included when `settings.enable_most_recent_sort === true`
+ *   OR when the operator explicitly enabled `most_recent` with `weight > 0` on that target.
+ * - Never forces an unverified 70/30 split in `deep_scan` mode unless Most Recent is explicitly enabled.
  */
 export function allocateSortModesForTarget(
   target: ScanTarget,
@@ -33,14 +30,19 @@ export function allocateSortModesForTarget(
   effectiveMaxPages: number,
   settings: CollectorSettings
 ): TargetSortAllocation[] {
-  const baseStrategies = target.sort_strategies.filter((s) => s.enabled && s.weight > 0);
+  const targetStrategies = target.sort_strategies.filter((s) => s.enabled && s.weight > 0);
   const pool: Array<{ mode: SortMode; weight: number }> =
-    baseStrategies.length > 0
-      ? baseStrategies.map((s) => ({ mode: s.mode, weight: s.weight }))
-      : [
-          { mode: 'relevancy', weight: settings.default_relevancy_weight || 70 },
-          { mode: 'most_recent', weight: settings.default_most_recent_weight || 30 },
-        ];
+    targetStrategies.length > 0
+      ? targetStrategies.map((s) => ({ mode: s.mode, weight: s.weight }))
+      : [{ mode: 'relevancy', weight: 100 }];
+
+  // If operator enabled global Most Recent toggle and target didn't already include it
+  if (settings.enable_most_recent_sort && !pool.some((p) => p.mode === 'most_recent')) {
+    pool.push({
+      mode: 'most_recent',
+      weight: settings.default_most_recent_weight > 0 ? settings.default_most_recent_weight : 30,
+    });
+  }
 
   if (target.scan_mode === 'discovery') {
     if (settings.enable_top_reviews && !pool.some((p) => p.mode === 'top_reviews')) {
@@ -56,22 +58,23 @@ export function allocateSortModesForTarget(
 
   pool.sort((a, b) => b.weight - a.weight);
 
-  // Fixed Tracking targets remain reproducible per round (single consistent sort stream per round)
-  if (target.scan_mode === 'tracking') {
-    const picked = selectWeightedSortForRound(pool, roundNumber);
-    return [{ sortMode: picked, allocatedPages: effectiveMaxPages }];
+  // Single sort mode (the default for Deep Scan: Relevancy 1..250)
+  if (pool.length <= 1) {
+    return [{ sortMode: pool[0]?.mode ?? 'relevancy', allocatedPages: effectiveMaxPages }];
   }
 
+  // Deep Scan or Tracking with multiple enabled sorts: run one consistent sort stream per session/round
   if (
+    target.scan_mode === 'deep_scan' ||
+    target.scan_mode === 'tracking' ||
     settings.sort_allocation_mode === 'round_rotation' ||
-    effectiveMaxPages < 3 ||
-    pool.length <= 1
+    effectiveMaxPages < 3
   ) {
     const picked = selectWeightedSortForRound(pool, roundNumber);
     return [{ sortMode: picked, allocatedPages: effectiveMaxPages }];
   }
 
-  // Proportional Page Budget Split (e.g. 70% Relevancy, 30% Most Recent within the round!)
+  // Discovery mode with `page_budget_split` explicitly chosen
   const totalWeight = pool.reduce((s, p) => s + p.weight, 0) || 100;
   const allocations: TargetSortAllocation[] = [];
   let assigned = 0;
@@ -101,13 +104,10 @@ export function selectWeightedSortForRound(
   if (pool.length === 0) return 'relevancy';
   if (pool.length === 1) return pool[0]!.mode;
 
-  // Deterministic 10-slot Bresenham schedule matching weights (e.g. 70/30 -> 7 relevancy, 3 most_recent; round 1=rel, round 2=rec, round 3=rel, round 4=rel...)
   const totalWeight = pool.reduce((s, p) => s + p.weight, 0) || 100;
   const primary = pool[0]!;
   const secondary = pool[1]!;
 
-  // Guarantee Round 2 covers secondary sort when weight >= 20% so 2-round schedules observe both modes,
-  // while 4+ round schedules converge to exact weight ratio (e.g., Rounds 1,3,4 = Relevancy [75%], Round 2 = Most Recent [25%]).
   if (roundNumber === 1) return primary.mode;
   if (roundNumber === 2 && secondary.weight / totalWeight >= 0.2) {
     return secondary.mode;
@@ -122,7 +122,6 @@ export function selectWeightedSortForRound(
   return primary.mode;
 }
 
-// Backward-compatible helper
 export function selectSortModeForRound(
   target: ScanTarget,
   roundNumber: number,
@@ -135,8 +134,10 @@ export function selectSortModeForRound(
     pool.length > 0
       ? pool
       : [
-          { mode: 'relevancy', weight: settings.default_relevancy_weight },
-          { mode: 'most_recent', weight: settings.default_most_recent_weight },
+          { mode: 'relevancy', weight: settings.default_relevancy_weight || 100 },
+          ...(settings.enable_most_recent_sort
+            ? [{ mode: 'most_recent' as const, weight: settings.default_most_recent_weight || 30 }]
+            : []),
         ],
     roundNumber
   );
@@ -149,7 +150,8 @@ export interface BuildRoundPlanOptions {
   scheduledRoundIndex?: number | null;
   reportDate: string;
   trigger: ScanRun['trigger'];
-  modeFilter?: 'all' | 'discovery' | 'tracking';
+  modeFilter?: 'all' | ScanMode;
+  targetIds?: string[];
   remainingPageBudget: number;
 }
 
@@ -175,6 +177,7 @@ export function createPageTaskFromJob(
     target_url: targetUrl,
     actual_url: null,
     sort_mode: job.sort_mode,
+    sort_order: job.sort_order,
     page_number: pageNumber,
     detected_page: null,
     priority: job.priority,
@@ -198,12 +201,16 @@ export function createPageTaskFromJob(
 }
 
 /**
- * Section 6: Lazy Parent-Job + Initial Page-1 Task Planner.
+ * Sections 4, 5 & 7: Sequential Deep Scan Session & Lazy Job Planner.
  *
- * Instead of pre-creating 600+ tasks upfront (which caused 1,409 skipped tasks in V1.0),
- * creates one `ScanJob` per `(target, sortMode)` and ONLY enqueues **Page 1** initially.
- * Subsequent pages (`2..effective_max_pages`) are lazily spawned one-by-one by `ScanEngine`
- * ONLY after the current page completes validly with `has_next_page === true`!
+ * - Orders targets deterministically by `sort_order ASC` then `priority DESC`.
+ * - Does NOT subtract 250 upfront from `remainingPageBudget` when creating `ScanJob`s! That way,
+ *   if Target 1 (`configured_max_pages = 250`) reaches Etsy pagination end at Page 38, Target 2
+ *   immediately receives the remaining 612 pages of `daily_page_budget` instead of being starved!
+ * - Supports checkpoint resume (`target.next_page`) when an unfinished target was stopped by budget or operator.
+ * - Seeds ONLY the FIRST eligible job's starting page `ScanTask` initially so targets execute
+ *   strictly sequentially (`Target 1 pages 1..250` -> `Target 2 pages 1..250`) without creating
+ *   unnecessary skipped Page-1 tasks on later targets!
  */
 export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
   run: ScanRun;
@@ -211,10 +218,17 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
   tasks: ScanTask[];
 } {
   const now = nowUtcIso();
-  const runId = generateId(`run_r${options.roundNumber}`);
+  const runId = generateId(`ses_r${options.roundNumber}`);
+  const explicitIds =
+    options.targetIds && options.targetIds.length > 0
+      ? new Set(options.targetIds)
+      : null;
 
   const eligibleTargets = options.targets
     .filter((t) => {
+      if (explicitIds) {
+        return explicitIds.has(t.id);
+      }
       if (!t.enabled) return false;
       if (
         options.modeFilter &&
@@ -223,83 +237,117 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
       ) {
         return false;
       }
-      if (t.scan_mode === 'discovery' && t.cooldown_until && t.cooldown_until > now) {
+      if (
+        t.scan_mode === 'discovery' &&
+        options.settings.adaptive_discovery_enabled &&
+        t.cooldown_until &&
+        t.cooldown_until > now
+      ) {
         return false;
       }
       return true;
     })
     .sort((a, b) => {
-      if (a.scan_mode !== b.scan_mode) {
-        return a.scan_mode === 'tracking' ? -1 : 1;
-      }
+      const orderDiff = (a.sort_order ?? 100) - (b.sort_order ?? 100);
+      if (orderDiff !== 0) return orderDiff;
       return b.priority - a.priority;
     });
 
   const jobs: ScanJob[] = [];
   const tasks: ScanTask[] = [];
-  let budgetLeft = Math.max(0, options.remainingPageBudget);
-  let plannedPagesTotal = 0;
+  const maxSessionBudget = Math.max(0, options.remainingPageBudget);
+  let theoreticalMaxPagesSum = 0;
 
-  for (const target of eligibleTargets) {
-    if (budgetLeft <= 0) break;
-
-    const configuredMax = target.configured_max_pages ?? target.max_pages;
-    const rawEffectiveMax = computeEffectiveMaxPages(target, options.settings);
-    const allocations = allocateSortModesForTarget(
-      target,
-      options.roundNumber,
-      rawEffectiveMax,
-      options.settings
-    );
-
-    for (const alloc of allocations) {
-      if (budgetLeft <= 0) break;
-
-      const jobEffectivePages = Math.min(alloc.allocatedPages, budgetLeft);
-      if (jobEffectivePages <= 0) continue;
-
-      const jobId = `${runId}:${target.id}:${alloc.sortMode}`;
-      const job: ScanJob = {
-        job_id: jobId,
-        run_id: runId,
-        round_number: options.roundNumber,
-        category_id: target.id,
-        category_name: target.name,
-        parent_category: target.parent_category,
-        source_type: target.source_type,
-        scan_mode: target.scan_mode,
-        base_url: target.category_url,
-        sort_mode: alloc.sortMode,
-        priority: target.priority,
-        configured_max_pages: configuredMax,
-        effective_max_pages: jobEffectivePages,
-        next_page_to_scan: 2, // Page 1 is seeded right below; Page 2+ spawned lazily!
-        attempted_pages: 0,
-        valid_pages: 0,
-        skipped_remaining_pages: 0,
-        ads_found: 0,
-        last_page_signature: null,
-        status: 'pending',
-        skip_reason: null,
-        stop_reason: null,
-        created_at: now,
-        updated_at: now,
-      };
-
-      jobs.push(job);
-      tasks.push(
-        createPageTaskFromJob(job, 1, options.settings.max_task_retries, now)
+  if (maxSessionBudget > 0) {
+    for (const target of eligibleTargets) {
+      const configuredMax = target.configured_max_pages ?? target.max_pages;
+      const rawEffectiveMax = computeEffectiveMaxPages(target, options.settings);
+      const allocations = allocateSortModesForTarget(
+        target,
+        options.roundNumber,
+        rawEffectiveMax,
+        options.settings
       );
 
-      plannedPagesTotal += jobEffectivePages;
-      budgetLeft -= jobEffectivePages;
+      for (const alloc of allocations) {
+        if (alloc.allocatedPages <= 0) continue;
+
+        const baseStartPage = Math.max(1, target.start_page ?? 1);
+        const canResumeFromCheckpoint =
+          options.settings.resume_unfinished_targets &&
+          target.next_page > baseStartPage &&
+          target.next_page <= alloc.allocatedPages &&
+          (target.last_status === 'budget_reached' ||
+            target.last_status === 'operator_stopped' ||
+            target.last_status === 'safety_paused' ||
+            target.last_status === 'running');
+
+        const initialPage = canResumeFromCheckpoint ? target.next_page : baseStartPage;
+        const maxPagesThisJob = Math.min(
+          alloc.allocatedPages,
+          initialPage + maxSessionBudget - 1
+        );
+        if (maxPagesThisJob < initialPage) continue;
+
+        const jobId = `${runId}:${target.id}:${alloc.sortMode}`;
+        const job: ScanJob = {
+          job_id: jobId,
+          run_id: runId,
+          round_number: options.roundNumber,
+          category_id: target.id,
+          category_name: target.name,
+          parent_category: target.parent_category,
+          source_type: target.source_type,
+          scan_mode: target.scan_mode,
+          base_url: target.category_url,
+          sort_mode: alloc.sortMode,
+          sort_order: target.sort_order ?? 100,
+          priority: target.priority,
+          start_page: initialPage,
+          configured_max_pages: configuredMax,
+          effective_max_pages: maxPagesThisJob,
+          next_page_to_scan: initialPage + 1,
+          attempted_pages: 0,
+          valid_pages: 0,
+          skipped_remaining_pages: 0,
+          ads_found: 0,
+          last_page_signature: null,
+          status: 'pending',
+          skip_reason: null,
+          stop_reason: null,
+          created_at: now,
+          updated_at: now,
+        };
+
+        jobs.push(job);
+        theoreticalMaxPagesSum += maxPagesThisJob - initialPage + 1;
+      }
     }
   }
 
-  const hasTracking = jobs.some((j) => j.scan_mode === 'tracking');
-  const hasDiscovery = jobs.some((j) => j.scan_mode === 'discovery');
+  // Seed ONLY the first job's initial page task so Deep Scan runs sequentially target-by-target!
+  if (jobs.length > 0) {
+    const firstJob = jobs[0]!;
+    firstJob.status = 'running';
+    tasks.push(
+      createPageTaskFromJob(
+        firstJob,
+        firstJob.start_page,
+        options.settings.max_task_retries,
+        now
+      )
+    );
+  }
+
+  const plannedPages = Math.min(maxSessionBudget, theoreticalMaxPagesSum);
+
+  const modesInSession = new Set(jobs.map((j) => j.scan_mode));
   const scanMode: ScanRun['scan_mode'] =
-    hasTracking && hasDiscovery ? 'mixed' : hasTracking ? 'tracking' : 'discovery';
+    modesInSession.size === 1
+      ? (Array.from(modesInSession)[0] ?? 'deep_scan')
+      : modesInSession.size > 1
+        ? 'mixed'
+        : options.settings.collection_strategy;
 
   const defaultSync = options.settings.backend_enabled ? 'ready_to_sync' : 'local_only';
 
@@ -317,7 +365,7 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
     duration_ms: 0,
     planned_targets: new Set(jobs.map((j) => j.category_id)).size,
     completed_targets: 0,
-    planned_pages: plannedPagesTotal,
+    planned_pages: plannedPages,
     attempted_pages: 0,
     valid_pages: 0,
     pages_with_ads: 0,
@@ -336,6 +384,7 @@ export function buildRoundRunAndTasks(options: BuildRoundPlanOptions): {
     new_listings_found: 0,
     existing_listings_found: 0,
     duplicate_ads_found: 0,
+    images_captured_count: 0,
     stop_reason: tasks.length > 0 ? null : 'NO_ELIGIBLE_TARGETS_OR_BUDGET_EXHAUSTED',
     sync_status: defaultSync,
   };

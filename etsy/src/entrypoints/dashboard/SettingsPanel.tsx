@@ -22,6 +22,7 @@ import {
 } from '../../types/schemas';
 import { isValidTimeZone } from '../../utils/time';
 import { applyThemePreference, sendCollectorCommand } from '../../ui/rpc-client';
+import { ConnectionPanel } from './ConnectionPanel';
 
 const PRESET_MAP: Record<Exclude<DailyTargetPreset, 'custom'>, { target: number; budget: number }> = {
   '1000': { target: 1000, budget: 140 },
@@ -50,7 +51,7 @@ const SETTINGS_GROUPS: Array<{ id: SettingsGroupKey; label: string }> = [
   { id: 'scheduling', label: '4. Scheduling' },
   { id: 'browser', label: '5. Browser' },
   { id: 'storage', label: '6. Storage' },
-  { id: 'backend', label: '7. Backend' },
+  { id: 'backend', label: '7. Merch Research' },
   { id: 'export', label: '8. Export' },
   { id: 'safety', label: '9. Safety' },
   { id: 'advanced', label: '10. Advanced' },
@@ -768,75 +769,20 @@ export function SettingsPanel({
           )}
 
           {activeGroup === 'backend' && (
-            <>
-              <h3 className="text-sm font-semibold">Merch Research Collector Connection</h3>
-              <p className="text-slate-500">
-                Manual Sync is the default mode even when connected. Etsy Bulk API v3 keys stay strictly on Merch Research backend.
-              </p>
-              <div className="space-y-1.5 pt-1">
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={draft.backend_enabled}
-                    onChange={(e) => update('backend_enabled', e.target.checked)}
-                  />
-                  <span>Enable Merch Research Backend Connection</span>
-                </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    disabled={!draft.backend_enabled}
-                    checked={draft.auto_sync_enabled}
-                    onChange={(e) => update('auto_sync_enabled', e.target.checked)}
-                  />
-                  <span>
-                    Enable Automatic Background Sync (when unchecked, Manual Sync is used)
-                  </span>
-                </label>
-              </div>
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block font-medium mb-1">Backend Base URL</label>
-                  <input
-                    value={draft.backend_base_url}
-                    onChange={(e) => update('backend_base_url', e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Collector Bearer Token</label>
-                  <input
-                    type="password"
-                    value={draft.backend_api_token}
-                    onChange={(e) => update('backend_api_token', e.target.value)}
-                    placeholder="Never included in exports or logs"
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Sync Batch Size (10-500)</label>
-                  <input
-                    type="number"
-                    min={10}
-                    max={500}
-                    value={draft.sync_batch_size}
-                    onChange={(e) => update('sync_batch_size', Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium mb-1">Max Sync Retries</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={12}
-                    value={draft.sync_max_retries}
-                    onChange={(e) => update('sync_max_retries', Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
-                  />
-                </div>
-              </div>
-            </>
+            <ConnectionPanel
+              draft={draft}
+              update={(patch) => onDraftChange({ ...draft, ...patch })}
+              onConnected={async (saved) => {
+                await onSaved(saved);
+                // Keep what was changed in the other groups and is not saved yet.
+                onDraftChange({
+                  ...draft,
+                  backend_enabled: saved.backend_enabled,
+                  backend_base_url: saved.backend_base_url,
+                  backend_api_token: saved.backend_api_token,
+                });
+              }}
+            />
           )}
 
           {activeGroup === 'export' && (

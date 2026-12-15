@@ -32,7 +32,6 @@ import type {
   LogsListResult,
   OverviewSnapshot,
   RunDetailsSnapshot,
-  SyncStateSnapshot,
   TasksListResult,
 } from '../../messaging/protocol';
 import {
@@ -54,6 +53,7 @@ import {
 } from '../../ui/components';
 import { applyThemePreference, sendCollectorCommand } from '../../ui/rpc-client';
 import { SettingsPanel } from './SettingsPanel';
+import { SyncPanel } from './SyncPanel';
 import { TargetsPanel } from './TargetsPanel';
 
 type DashboardTab =
@@ -113,7 +113,6 @@ export function DashboardApp() {
   const [selectedRunDetail, setSelectedRunDetail] = useState<RunDetailsSnapshot | null>(null);
 
   // Sync & Date-Range Export state
-  const [syncState, setSyncState] = useState<SyncStateSnapshot | null>(null);
   const [exportStartDate, setExportStartDate] = useState('');
   const [exportEndDate, setExportEndDate] = useState('');
 
@@ -186,11 +185,6 @@ export function DashboardApp() {
           limit: 100,
         });
         setRuns(list);
-      } else if (activeTab === 'sync_export') {
-        const st = await sendCollectorCommand<SyncStateSnapshot>({
-          type: 'GET_SYNC_STATE',
-        });
-        setSyncState(st);
       } else if (activeTab === 'logs') {
         const list = await sendCollectorCommand<LogsListResult>({
           type: 'GET_LOGS',
@@ -319,23 +313,6 @@ export function DashboardApp() {
       await loadActiveTabData();
     } catch (err: unknown) {
       setBannerMsg(`Export error: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const handleSyncNow = async () => {
-    try {
-      const res = await sendCollectorCommand<{
-        syncedObservations: number;
-        rejectedObservations: number;
-        batchesProcessed: number;
-        failedBatches: number;
-      }>({ type: 'TRIGGER_SYNC_NOW' });
-      setBannerMsg(
-        `Sync completed: ${res.syncedObservations} synced, ${res.rejectedObservations} rejected (${res.batchesProcessed} batches, ${res.failedBatches} failed).`
-      );
-      await loadActiveTabData();
-    } catch (err: unknown) {
-      setBannerMsg(`Sync error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1696,130 +1673,7 @@ export function DashboardApp() {
                 </div>
               </div>
 
-              {!settings.backend_enabled ? (
-                <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="text-sm font-semibold">Local Only Mode Active</h3>
-                      <StatusBadge status="local_only" />
-                    </div>
-                    <p className="text-xs text-slate-500 mt-1">
-                      <b>
-                        {(syncState?.backlog.local_only ?? syncBacklog.local_only).toLocaleString()}
-                      </b>{' '}
-                      observations are stored in local IndexedDB (`local_only`) ready for CSV/ZIP export or Collector Connection handoff.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('settings')}
-                    className="px-3 py-1.5 text-xs font-medium rounded border border-slate-300 dark:border-slate-700"
-                  >
-                    Configure Backend
-                  </button>
-                </div>
-              ) : (
-                <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-semibold">
-                        Merch Research Backend Sync ({settings.backend_base_url})
-                      </h3>
-                      <p className="text-xs text-slate-500">
-                        Mode: <b>{settings.auto_sync_enabled ? 'Automatic Sync' : 'Manual Sync (Default)'}</b>{' '}
-                        · Last sync: {formatShortTime(runtime.last_sync_at)} · Heartbeat:{' '}
-                        {formatShortTime(runtime.last_heartbeat_at)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleSyncNow()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-slate-900 text-white dark:bg-emerald-600"
-                    >
-                      <RefreshCw size={12} /> Sync Now
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
-                    <KpiCard
-                      label="Ready to Sync"
-                      value={(
-                        syncState?.backlog.ready_to_sync ?? syncBacklog.ready_to_sync
-                      ).toLocaleString()}
-                    />
-                    <KpiCard
-                      label="Queued"
-                      value={(syncState?.backlog.queued ?? syncBacklog.queued).toLocaleString()}
-                    />
-                    <KpiCard
-                      label="Uploading"
-                      value={(
-                        syncState?.backlog.uploading ?? syncBacklog.uploading
-                      ).toLocaleString()}
-                    />
-                    <KpiCard
-                      label="Synced"
-                      value={(syncState?.backlog.synced ?? syncBacklog.synced).toLocaleString()}
-                      tone="emerald"
-                    />
-                    <KpiCard
-                      label="Retry Scheduled"
-                      value={(
-                        syncState?.backlog.retry_scheduled ?? syncBacklog.retry_scheduled
-                      ).toLocaleString()}
-                      tone="amber"
-                    />
-                    <KpiCard
-                      label="Failed"
-                      value={(syncState?.backlog.failed ?? syncBacklog.failed).toLocaleString()}
-                      tone="rose"
-                    />
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="bg-slate-50 dark:bg-slate-800/70 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                        <tr>
-                          <th className="py-2 px-3 font-medium">Batch ID</th>
-                          <th className="py-2 px-3 font-medium">Items</th>
-                          <th className="py-2 px-3 font-medium">Status</th>
-                          <th className="py-2 px-3 font-medium">Attempts</th>
-                          <th className="py-2 px-3 font-medium">Next Retry</th>
-                          <th className="py-2 px-3 font-medium">Last Error</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {!syncState || syncState.batches.length === 0 ? (
-                          <tr>
-                            <td colSpan={6} className="py-6 text-center text-slate-500">
-                              No sync batches queued.
-                            </td>
-                          </tr>
-                        ) : (
-                          syncState.batches.map((b) => (
-                            <tr key={b.batch_id}>
-                              <td className="py-1.5 px-3 font-mono text-[11px]">{b.batch_id}</td>
-                              <td className="py-1.5 px-3 tabular-nums">
-                                {b.observation_keys.length}
-                              </td>
-                              <td className="py-1.5 px-3">
-                                <StatusBadge status={b.status} />
-                              </td>
-                              <td className="py-1.5 px-3 tabular-nums">{b.attempt_count}</td>
-                              <td className="py-1.5 px-3 text-slate-500">
-                                {formatShortTime(b.next_retry_at)}
-                              </td>
-                              <td className="py-1.5 px-3 text-rose-600 truncate max-w-xs">
-                                {b.last_error ?? '—'}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              )}
+              <SyncPanel settings={settings} onNotice={setBannerMsg} onOpenSettings={() => setActiveTab('settings')} />
             </div>
           )}
 

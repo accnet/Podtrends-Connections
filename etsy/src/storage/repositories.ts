@@ -14,7 +14,6 @@ import {
   type ScanTargetInput,
   type ScanTask,
   type SkipReason,
-  type SyncBatch,
   type TaskStatus,
 } from '../types/schemas';
 import { buildDefaultScanTargets } from '../categories/default-targets';
@@ -70,11 +69,19 @@ export async function getSettings(): Promise<CollectorSettings> {
     await saveSettings(defaults);
     return defaults;
   }
-  const parsed = CollectorSettingsSchema.safeParse(rec.value);
+  return readStoredSettings(rec.value);
+}
+
+/**
+ * One unreadable value must not cost the rest: only the wrong fields go back to their defaults. The collector_id is what
+ * ties this installation to its connection in Merch Research, so it is never replaced while one is stored.
+ */
+function readStoredSettings(value: unknown): CollectorSettings {
+  const parsed = CollectorSettingsSchema.safeParse(value);
   if (parsed.success) return parsed.data;
-  const fallback = createDefaultSettings();
-  await saveSettings(fallback);
-  return fallback;
+  const stored = { ...(typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {}) };
+  for (const issue of parsed.error.issues) delete stored[String(issue.path[0])];
+  return CollectorSettingsSchema.parse({ collector_id: generateId('col'), ...stored });
 }
 
 export async function saveSettings(
@@ -82,9 +89,7 @@ export async function saveSettings(
 ): Promise<CollectorSettings> {
   const db = await getDb();
   const existingRec = await db.get('kv_state', SETTINGS_KV_KEY);
-  const current = existingRec
-    ? CollectorSettingsSchema.safeParse(existingRec.value).data ?? createDefaultSettings()
-    : createDefaultSettings();
+  const current = existingRec ? readStoredSettings(existingRec.value) : createDefaultSettings();
 
   const wasBackendEnabled = current.backend_enabled;
   const merged = CollectorSettingsSchema.parse({
@@ -1009,14 +1014,6 @@ export async function getPendingSyncCount(): Promise<number> {
     breakdown.failed +
     breakdown.retry_scheduled
   );
-}
-
-export async function getSyncBatches(status?: SyncBatch['status']): Promise<SyncBatch[]> {
-  const db = await getDb();
-  if (status) {
-    return db.getAllFromIndex('sync_queue', 'by_status', status);
-  }
-  return db.getAll('sync_queue');
 }
 
 function sanitizeLogDetails(

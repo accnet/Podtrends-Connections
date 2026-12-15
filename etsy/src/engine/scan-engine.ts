@@ -16,6 +16,7 @@ import {
   ingestObservationsBatch,
   recordPageOutcomeInDailyRollup,
 } from '../pipeline/deduplicator';
+import { parseEtsyUrl } from '../categories/url-builder';
 import { recoverInterruptedResetIfNeeded } from '../storage/reset-manager';
 import {
   appendLog,
@@ -63,6 +64,9 @@ import { buildRoundRunAndTasks, createPageTaskFromJob } from './scheduler';
 export const ALARM_SCHEDULER_TICK = 'etsy_ads_scheduler_tick';
 export const ALARM_SYNC_AND_MAINTENANCE = 'etsy_ads_sync_maintenance';
 
+/** `completed`: the queue ran out or a limit was reached. `stopped`: a person or a safety lock ended the session. */
+export type SessionEndHook = (runId: string, how: 'completed' | 'stopped') => Promise<void>;
+
 export type SimulationPageProvider = (
   url: string,
   task: ScanTask
@@ -86,7 +90,8 @@ export class ScanEngine {
   private localRunnerToken: string | null = null;
   private isMaintenanceLocked = false;
   private simulationProvider: SimulationPageProvider | null = null;
-  private onRunCompletedHook?: (runId: string) => Promise<void>;
+  private workingRunId: string | null = null;
+  private sessionEndHook?: SessionEndHook;
 
   constructor(private readonly adapter: BrowserAdapter = getBrowserAdapter()) {}
 
@@ -94,8 +99,8 @@ export class ScanEngine {
     this.simulationProvider = provider;
   }
 
-  setOnRunCompletedHook(hook: (runId: string) => Promise<void>): void {
-    this.onRunCompletedHook = hook;
+  setOnSessionEndHook(hook: SessionEndHook): void {
+    this.sessionEndHook = hook;
   }
 
   async pauseForMaintenance(): Promise<void> {
@@ -126,8 +131,29 @@ export class ScanEngine {
     this.isMaintenanceLocked = false;
   }
 
+  /** True while a page of this session is still being written. */
+  isWorkingOn(runId: string): boolean {
+    return this.workingRunId === runId;
+  }
+
+  /** Reports the end of a session. The caller does not wait: a sync can take minutes. */
+  private announceSessionEnd(runId: string, how: 'completed' | 'stopped'): void {
+    void this.sessionEndHook?.(runId, how).catch((err: unknown) =>
+      appendLog('error', 'engine', 'SESSION_END_HOOK_FAILED', err instanceof Error ? err.message : String(err), {
+        run_id: runId,
+      })
+    );
+  }
+
   async ensureMaintenanceAlarmsOnly(): Promise<void> {
     const settings = await getSettings();
+    if (settings.backend_enabled && settings.auto_sync_enabled) {
+      await this.adapter.createAlarm(ALARM_SYNC_AND_MAINTENANCE, {
+        periodInMinutes: Math.max(1, settings.heartbeat_interval_minutes),
+      });
+    } else {
+      await this.adapter.clearAlarm(ALARM_SYNC_AND_MAINTENANCE);
+    }
     if (settings.schedule_mode !== 'manual') {
       await this.adapter.createAlarm(ALARM_SCHEDULER_TICK, { periodInMinutes: 1 });
     } else {
@@ -454,6 +480,7 @@ export class ScanEngine {
             completion_reason: 'STOPPED_ACCESS_RESTRICTED',
             ended_at: prevRun.ended_at ?? nowUtcIso(),
           });
+          this.announceSessionEnd(prevRun.run_id, 'stopped');
         }
       }
       await saveRuntimeState({ active_run_id: null });
@@ -470,6 +497,7 @@ export class ScanEngine {
           completion_reason: 'STOPPED_ACCESS_RESTRICTED',
           ended_at: nowUtcIso(),
         });
+        this.announceSessionEnd(prevRun.run_id, 'stopped');
       }
     }
 
@@ -593,6 +621,9 @@ export class ScanEngine {
       run_id: beforeState.active_run_id,
       round_number: beforeState.current_round,
     });
+    if (beforeState.active_run_id && !this.isMaintenanceLocked) {
+      this.announceSessionEnd(beforeState.active_run_id, 'stopped');
+    }
   }
 
   /**
@@ -826,7 +857,12 @@ export class ScanEngine {
           current_target_max_pages: taskJob?.effective_max_pages ?? 250,
         });
 
-        await this.executeSingleTask(task, settings, reportDate);
+        this.workingRunId = task.run_id;
+        try {
+          await this.executeSingleTask(task, settings, reportDate);
+        } finally {
+          this.workingRunId = null;
+        }
 
         const afterState = await getRuntimeState();
         if (
@@ -1309,7 +1345,7 @@ export class ScanEngine {
             target_id: task.category_id,
             category: task.category_name,
             source_type: task.source_type,
-            keyword: null,
+            keyword: task.source_type === 'search' ? parseEtsyUrl(task.target_url).slugOrQuery : null,
             sort_mode: task.sort_mode,
             market: settings.market,
             page_number: task.page_number,
@@ -1463,8 +1499,9 @@ export class ScanEngine {
     const isSearch = task.source_type === 'search';
 
     for (let adIdx = 1; adIdx <= 16; adIdx++) {
+      // Ids no real listing has, so a simulated session can be synced to a connection for synthetic data.
       const idNum =
-        1500000000 + hash * 100 + sortOffset + ((task.page_number - 1) * 10 + adIdx);
+        9_900_000_000_000 + hash * 100 + sortOffset + ((task.page_number - 1) * 10 + adIdx);
       const badgeHtml = isSearch
         ? `<p class="wt-text-caption"><span class="wt-screen-reader-only">Ad from shop PodStudio${(adIdx % 12) + 1}</span><span aria-hidden="true">Ad by Etsy seller</span></p>`
         : `<span>Ad by Etsy seller</span>`;
@@ -1604,9 +1641,7 @@ export class ScanEngine {
       { run_id: runId }
     );
 
-    if (runId && this.onRunCompletedHook) {
-      await this.onRunCompletedHook(runId);
-    }
+    if (runId) this.announceSessionEnd(runId, 'completed');
   }
 
   private async markActiveTargetStopped(

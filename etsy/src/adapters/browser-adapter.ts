@@ -102,6 +102,9 @@ export interface BrowserAdapter {
 
   // Permissions & Native Messaging
   hasPermission(permission: string): Promise<boolean>;
+  hasHostPermission(originPattern: string): Promise<boolean>;
+  /** Shows the browser's own question. Works only inside a click handler of an extension page. */
+  requestHostPermission(originPattern: string): Promise<boolean>;
   sendNativeMessage<TReq extends Record<string, unknown>, TRes>(
     hostName: string,
     payload: TReq
@@ -503,6 +506,18 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
     }
   }
 
+  async hasHostPermission(originPattern: string): Promise<boolean> {
+    try {
+      return await this.api.permissions.contains({ origins: [originPattern] });
+    } catch {
+      return false;
+    }
+  }
+
+  async requestHostPermission(originPattern: string): Promise<boolean> {
+    return this.api.permissions.request({ origins: [originPattern] });
+  }
+
   async sendNativeMessage<TReq extends Record<string, unknown>, TRes>(
     hostName: string,
     payload: TReq
@@ -694,6 +709,16 @@ export class MockBrowserAdapter implements BrowserAdapter {
 
   async hasPermission(_permission: string): Promise<boolean> {
     return false;
+  }
+
+  public hostPermissionGranted = true;
+
+  async hasHostPermission(_originPattern: string): Promise<boolean> {
+    return this.hostPermissionGranted;
+  }
+
+  async requestHostPermission(_originPattern: string): Promise<boolean> {
+    return this.hostPermissionGranted;
   }
 
   async sendNativeMessage<TReq extends Record<string, unknown>, TRes>(

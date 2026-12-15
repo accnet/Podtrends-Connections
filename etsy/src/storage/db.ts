@@ -11,10 +11,12 @@ import type {
   ScanTarget,
   ScanTask,
   SyncBatch,
+  SyncSession,
+  SyncStatus,
 } from '../types/schemas';
 
 export const DB_NAME = 'EtsyAdsCollectorDB';
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 export interface KvRecord {
   key: string;
@@ -117,11 +119,17 @@ export interface EtsyCollectorDBSchema extends DBSchema {
     };
   };
   sync_queue: {
-    key: string;
+    key: string; // `${session_id}#${seq}`
     value: SyncBatch;
     indexes: {
+      by_session_id: string;
+    };
+  };
+  sync_sessions: {
+    key: string; // session_id
+    value: SyncSession;
+    indexes: {
       by_status: string;
-      by_next_retry_at: string;
     };
   };
   error_logs: {
@@ -165,14 +173,14 @@ export function createEmptyDailyRollup(reportDate: string): DailyRollupRecord {
 }
 
 /**
- * Non-destructive V1 / V2 -> V3 IndexedDB schema upgrade + automatic one-time data backfill.
+ * Non-destructive IndexedDB schema upgrade (V1..V3 -> V4) + automatic one-time data backfill.
  */
 export async function getDb(): Promise<IDBPDatabase<EtsyCollectorDBSchema>> {
   if (!dbPromise) {
     let upgradedFromLegacy = false;
 
     dbPromise = openDB<EtsyCollectorDBSchema>(DB_NAME, DB_VERSION, {
-      upgrade(db, oldVersion, _newVersion, transaction) {
+      async upgrade(db, oldVersion, _newVersion, transaction) {
         if (oldVersion < 1) {
           const targets = db.createObjectStore('scan_targets', { keyPath: 'id' });
           targets.createIndex('by_scan_mode', 'scan_mode');
@@ -213,10 +221,6 @@ export async function getDb(): Promise<IDBPDatabase<EtsyCollectorDBSchema>> {
           });
           daily.createIndex('by_report_date', 'report_date');
           daily.createIndex('by_listing_id', 'listing_id');
-
-          const sync = db.createObjectStore('sync_queue', { keyPath: 'batch_id' });
-          sync.createIndex('by_status', 'status');
-          sync.createIndex('by_next_retry_at', 'next_retry_at');
 
           const logs = db.createObjectStore('error_logs', {
             keyPath: 'id',
@@ -295,6 +299,26 @@ export async function getDb(): Promise<IDBPDatabase<EtsyCollectorDBSchema>> {
           const masterStore = transaction.objectStore('master_listings');
           if (!masterStore.indexNames.contains('by_category')) {
             masterStore.createIndex('by_category', 'categories', { multiEntry: true });
+          }
+        }
+
+        if (oldVersion < 4) {
+          // The old queue spoke a protocol that no server had, so nothing in it, and no `synced` label, was ever true.
+          if (db.objectStoreNames.contains('sync_queue')) db.deleteObjectStore('sync_queue');
+          const queue = db.createObjectStore('sync_queue', { keyPath: 'batch_id' });
+          queue.createIndex('by_session_id', 'session_id');
+          const sessions = db.createObjectStore('sync_sessions', { keyPath: 'session_id' });
+          sessions.createIndex('by_status', 'status');
+
+          const staleLabels: SyncStatus[] = ['synced', 'queued', 'uploading', 'failed', 'retry_scheduled'];
+          for (const label of staleLabels) {
+            for (const name of ['ad_observations', 'master_listings'] as const) {
+              let cursor = await transaction.objectStore(name).index('by_sync_status').openCursor(label);
+              while (cursor) {
+                await cursor.update({ ...cursor.value, sync_status: 'ready_to_sync' } as never);
+                cursor = await cursor.continue();
+              }
+            }
           }
         }
       },

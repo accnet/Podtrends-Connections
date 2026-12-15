@@ -1,6 +1,6 @@
 {
   "name": "etsy-ads-collector",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Cross-browser Etsy Ads Collector extension for Merch Research",
   "type": "module",
@@ -17,7 +17,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "benchmark": "NODE_OPTIONS=--max-old-space-size=6144 tsx benchmarks/run-benchmark.ts",
-    "lint": "eslint \"src/**/*.{ts,tsx}\" \"tests/**/*.{ts,tsx}\" \"server/**/*.ts\" \"benchmarks/**/*.ts\"",
+    "benchmark:sync": "NODE_OPTIONS=--max-old-space-size=6144 tsx benchmarks/sync-benchmark.ts",
+    "lint": "eslint \"src/**/*.{ts,tsx}\" \"tests/**/*.{ts,tsx}\" \"benchmarks/**/*.ts\"",
     "typecheck": "wxt prepare && tsc --noEmit"
   },
   "dependencies": {
@@ -38,6 +39,8 @@
     "@types/webextension-polyfill": "^0.12.3",
     "@vitejs/plugin-react": "4.3.4",
     "@wxt-dev/module-react": "^1.1.3",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
     "autoprefixer": "^10.4.20",
     "eslint": "^9.20.1",
     "fake-indexeddb": "^6.0.0",

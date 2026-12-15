@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const SCHEMA_VERSION = 2 as const;
-export const EXTENSION_VERSION = '1.2.0' as const;
+export const EXTENSION_VERSION = '1.3.0' as const;
 export const EXTRACTOR_VERSION = '1.2.0' as const;
 
 export const SortModeSchema = z.enum([
@@ -606,30 +606,88 @@ export interface FeasibilityAssessment {
   warning_message: string | null;
 }
 
-export const SyncBatchSchema = z.object({
-  batch_id: z.string().min(1),
-  idempotency_key: z.string().min(1),
-  payload_type: z.enum(['observations', 'run_report']),
-  observation_keys: z.array(z.string()),
-  accepted_keys: z.array(z.string()).default([]),
-  rejected_keys: z.array(z.string()).default([]),
-  run_id: z.string().nullable().default(null),
-  status: z.enum([
-    'queued',
-    'uploading',
-    'synced',
-    'partial',
-    'retry_scheduled',
-    'failed',
-    'pending',
-  ]),
-  attempt_count: z.number().int().nonnegative().default(0),
-  max_attempts: z.number().int().positive().default(6),
-  created_at: z.string().datetime(),
-  next_retry_at: z.string().datetime(),
-  last_error: z.string().nullable().default(null),
-});
-export type SyncBatch = z.infer<typeof SyncBatchSchema>;
+/** One upload of a session (`sync_queue`). `body` is the exact text that is sent, and sent again, until it is confirmed. */
+export interface SyncBatch {
+  batch_id: string; // `${session_id}#${seq}`
+  session_id: string;
+  seq: number;
+  /** Emptied once the session is finalized; the rest of the row stays as a receipt. */
+  body: string | null;
+  sha256: string;
+  bytes: number;
+  page_scan_ids: string[];
+  observations: number;
+  outcomes: Record<string, number>;
+  /** stored: not confirmed yet. abandoned: never stored by the server, its pages went into other batches. */
+  status: 'stored' | 'confirmed' | 'abandoned';
+  abandoned_reason: string | null;
+  attempts: number;
+  created_at: string;
+  confirmed_at: string | null;
+}
+
+/**
+ * pending: not synced yet. sending: being sent. waiting: continues by itself at `next_retry_at`.
+ * synced: the server confirmed the whole session. blocked: needs a person.
+ * closed: nothing to send (empty session, or removed by an administrator).
+ */
+export type SyncSessionStatus = 'pending' | 'sending' | 'waiting' | 'synced' | 'blocked' | 'closed';
+
+export interface SyncProblem {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+/** Sync state of one scan session (`sync_sessions`). What the scan itself did stays in `scan_runs`. */
+export interface SyncSession {
+  session_id: string;
+  status: SyncSessionStatus;
+  trigger: 'manual' | 'automatic';
+  pages: number;
+  observations: number;
+  batches: number;
+  batches_confirmed: number;
+  /** Batches the server holds under this session that this outbox did not write. */
+  foreign_seqs: number[];
+  problem: SyncProblem | null;
+  /** True until the observations carry the `synced` label; a stopped worker finishes it later. */
+  labels_pending: boolean;
+  connection_id: string | null;
+  updated_at: string;
+  synced_at: string | null;
+}
+
+/** The one running or last sync (`kv_state`), stored so that an alarm or a browser start can continue it. */
+export interface SyncJob {
+  active: boolean;
+  trigger: 'manual' | 'automatic';
+  /** null: every ended session that is not synced. */
+  session_ids: string[] | null;
+  started_at: string;
+  finished_at: string | null;
+  next_retry_at: string | null;
+  /** Failures in a row without any progress. */
+  failures: number;
+  current_session_id: string | null;
+  sessions_synced: number;
+  observations_synced: number;
+  problem: SyncProblem | null;
+}
+
+/** Answer to the last "Test connection" or sync start (`kv_state`). Never holds the token. */
+export interface SyncConnection {
+  ok: boolean;
+  checked_at: string;
+  base_url: string;
+  connection_id: string | null;
+  contract_version: string | null;
+  data_class: 'synthetic' | 'live' | null;
+  manual_allowed: boolean;
+  automatic_allowed: boolean;
+  clock_offset_ms: number | null;
+  problem: SyncProblem | null;
+}
 
 export const LogLevelSchema = z.enum(['info', 'warn', 'error', 'safety']);
 export type LogLevel = z.infer<typeof LogLevelSchema>;
@@ -711,10 +769,9 @@ export const CollectorSettingsSchema = z.object({
   // 7. Backend Integration (Manual Sync default per Section 17C & 19)
   backend_enabled: z.boolean().default(false),
   auto_sync_enabled: z.boolean().default(false),
-  backend_base_url: z.string().default('http://localhost:8787'),
+  backend_base_url: z.string().default('http://localhost:8100'),
   backend_api_token: z.string().default(''),
-  sync_batch_size: z.number().int().min(10).max(500).default(100),
-  sync_max_payload_kb: z.number().int().min(64).max(2048).default(512),
+  sync_max_payload_kb: z.number().int().min(64).max(2048).default(900),
   sync_max_retries: z.number().int().min(1).max(12).default(6),
   heartbeat_interval_minutes: z.number().int().min(1).max(60).default(5),
 

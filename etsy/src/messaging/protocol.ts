@@ -22,7 +22,9 @@ import type {
   ScanTarget,
   ScanTargetInput,
   ScanTask,
-  SyncBatch,
+  SyncConnection,
+  SyncJob,
+  SyncSession,
   TaskStatus,
 } from '../types/schemas';
 
@@ -78,12 +80,17 @@ export type RuntimeCommand =
   | { type: 'GET_RUNS'; limit?: number }
   | { type: 'GET_RUN_DETAILS'; runId: string }
   | { type: 'GET_SYNC_STATE' }
-  | { type: 'TRIGGER_SYNC_NOW' }
+  | { type: 'TEST_CONNECTION'; baseUrl: string; token: string }
+  /** Without ids: every ended session that is not synced. Answers at once; GET_SYNC_STATE shows the progress. */
+  | { type: 'TRIGGER_SYNC_NOW'; sessionIds?: string[] }
+  | { type: 'RETRY_FAILED_SYNC'; sessionIds?: string[] }
   | {
       type: 'TRIGGER_EXPORT';
       reportDate?: string;
       startDate?: string;
       endDate?: string;
+      /** One session, whatever its dates are. */
+      sessionId?: string;
       format?: 'zip' | 'csv' | 'json';
       singleFile?:
         | 'listings'
@@ -127,11 +134,15 @@ export interface OverviewSnapshot {
 }
 
 export interface SyncStateSnapshot {
-  pendingObservations: number;
-  backlog: SyncBacklogBreakdown;
-  batches: SyncBatch[];
-  runtime: EngineRuntimeState;
-  settings: CollectorSettings;
+  unsyncedObservations: number;
+  syncedObservations: number;
+  /** Ended sessions that are not synced yet, blocked ones included. */
+  unsyncedSessions: number;
+  blockedSessions: number;
+  /** The newest 100, each with its scan and its sync state. */
+  sessions: Array<{ run: ScanRun; sync: SyncSession }>;
+  job: SyncJob | null;
+  connection: SyncConnection | null;
 }
 
 export interface RunDetailsSnapshot {

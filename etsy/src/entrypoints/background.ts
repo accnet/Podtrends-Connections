@@ -6,23 +6,23 @@ import {
 } from '../engine/scan-engine';
 import { createCommandDispatcher } from '../messaging/dispatcher';
 import { triggerExportDownload } from '../pipeline/exporter';
-import { BackendSyncClient } from '../pipeline/sync-client';
 import { getSettings, pruneRetentionData } from '../storage/repositories';
+import { ALARM_SYNC_CONTINUE, CollectorSyncClient } from '../sync/sync-client';
 
 export default defineBackground(() => {
   const adapter = getBrowserAdapter();
   const engine = new ScanEngine(adapter);
-  const syncClient = new BackendSyncClient();
+  const syncClient = new CollectorSyncClient({
+    adapter,
+    isSessionBusy: (sessionId) => engine.isWorkingOn(sessionId),
+  });
 
-  engine.setOnRunCompletedHook(async (runId) => {
+  engine.setOnSessionEndHook(async (_runId, how) => {
+    // Does nothing unless the connection and automatic sync are both switched on; the server has to allow it too.
+    await syncClient.start('automatic');
+
     const settings = await getSettings();
-    // Section 17C & 19: Manual Sync is default; only auto-sync when explicitly enabled
-    if (settings.backend_enabled && settings.auto_sync_enabled) {
-      await syncClient.syncPendingObservations();
-      await syncClient.syncCompletedRun(runId);
-    }
-
-    if (settings.auto_export_enabled) {
+    if (how === 'completed' && settings.auto_export_enabled) {
       await triggerExportDownload({ format: settings.auto_export_format }, adapter);
     }
   });
@@ -32,12 +32,12 @@ export default defineBackground(() => {
   adapter.onAlarm(async (alarm) => {
     if (alarm.name === ALARM_SCHEDULER_TICK) {
       await engine.handleSchedulerTick();
+    } else if (alarm.name === ALARM_SYNC_CONTINUE) {
+      await syncClient.resumeIfNeeded();
     } else if (alarm.name === ALARM_SYNC_AND_MAINTENANCE) {
       const settings = await getSettings();
-      if (settings.backend_enabled && settings.auto_sync_enabled) {
-        await syncClient.syncPendingObservations();
-        await syncClient.sendHeartbeat();
-      }
+      await syncClient.start('automatic');
+      await syncClient.idle();
       await pruneRetentionData(
         settings.retention_days,
         settings.max_log_entries,
@@ -46,13 +46,12 @@ export default defineBackground(() => {
     }
   });
 
-  adapter.onStartup(() => {
-    void engine.initializeAndRecover();
-  });
-
-  adapter.onInstalled(() => {
-    void engine.initializeAndRecover();
-  });
-
-  void engine.initializeAndRecover();
+  const wakeUp = async () => {
+    // First the engine: it finishes a reset that was interrupted, before anything reads the database.
+    await engine.initializeAndRecover();
+    await syncClient.resumeIfNeeded();
+  };
+  adapter.onStartup(wakeUp);
+  adapter.onInstalled(wakeUp);
+  void wakeUp();
 });

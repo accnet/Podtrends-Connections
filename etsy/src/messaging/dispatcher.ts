@@ -2,7 +2,6 @@ import { computeEffectiveMaxPages } from '../engine/adaptive-discovery';
 import { evaluateCollectionFeasibility } from '../engine/feasibility';
 import type { ScanEngine } from '../engine/scan-engine';
 import { triggerExportDownload } from '../pipeline/exporter';
-import type { BackendSyncClient } from '../pipeline/sync-client';
 import {
   executeSafeReset,
   getResetPreviewSummary,
@@ -25,7 +24,6 @@ import {
   getSettings,
   getStorageDiagnostics,
   getSyncBacklogBreakdown,
-  getSyncBatches,
   getTaskQueueCounts,
   importScanTargets,
   pruneRetentionData,
@@ -35,6 +33,8 @@ import {
   saveSettings,
   upsertScanTarget,
 } from '../storage/repositories';
+import type { CollectorSyncClient } from '../sync/sync-client';
+import { getSyncConnection, getSyncJob, listSyncSessions } from '../sync/sync-store';
 import { getTodayReportDate } from '../utils/time';
 import type {
   OverviewSnapshot,
@@ -98,7 +98,7 @@ export async function buildOverviewSnapshot(): Promise<OverviewSnapshot> {
 
 export function createCommandDispatcher(
   engine: ScanEngine,
-  syncClient: BackendSyncClient
+  syncClient: CollectorSyncClient
 ) {
   return async (rawMessage: unknown): Promise<RuntimeResponse | undefined> => {
     const cmd = rawMessage as RuntimeCommand | null;
@@ -251,37 +251,44 @@ export function createCommandDispatcher(
         }
 
         case 'GET_SYNC_STATE': {
-          const [pendingObservations, backlog, batches, runtime, settings] =
-            await Promise.all([
-              getPendingSyncCount(),
-              getSyncBacklogBreakdown(),
-              getSyncBatches(),
-              getRuntimeState(),
-              getSettings(),
-            ]);
+          const [backlog, sessions, job, connection] = await Promise.all([
+            getSyncBacklogBreakdown(),
+            listSyncSessions(),
+            getSyncJob(),
+            getSyncConnection(),
+          ]);
+          const waiting = sessions.filter(
+            ({ run, sync }) => run.ended_at && sync.status !== 'synced' && sync.status !== 'closed'
+          );
           const snapshot: SyncStateSnapshot = {
-            pendingObservations,
-            backlog,
-            batches: batches
-              .sort((a, b) => b.created_at.localeCompare(a.created_at))
-              .slice(0, 100),
-            runtime,
-            settings,
+            unsyncedObservations: Object.values(backlog).reduce((sum, n) => sum + n, 0) - backlog.synced,
+            syncedObservations: backlog.synced,
+            unsyncedSessions: waiting.length,
+            blockedSessions: waiting.filter(({ sync }) => sync.status === 'blocked').length,
+            sessions: sessions.slice(0, 100),
+            job,
+            connection,
           };
           return { ok: true, data: snapshot };
         }
 
-        case 'TRIGGER_SYNC_NOW': {
-          const res = await syncClient.syncPendingObservations();
-          await syncClient.sendHeartbeat();
-          return { ok: true, data: res };
+        case 'TEST_CONNECTION': {
+          const target = { baseUrl: cmd.baseUrl, token: cmd.token };
+          return { ok: true, data: await syncClient.testConnection(target) };
         }
+
+        case 'TRIGGER_SYNC_NOW':
+          return { ok: true, data: await syncClient.start('manual', cmd.sessionIds ?? null) };
+
+        case 'RETRY_FAILED_SYNC':
+          return { ok: true, data: await syncClient.retryFailed(cmd.sessionIds ?? null) };
 
         case 'TRIGGER_EXPORT': {
           const res = await triggerExportDownload({
             reportDate: cmd.reportDate,
             startDate: cmd.startDate,
             endDate: cmd.endDate,
+            sessionId: cmd.sessionId,
             format: cmd.format,
             singleFile: cmd.singleFile,
           });

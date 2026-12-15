@@ -1,6 +1,6 @@
 import { getBrowserAdapter, type BrowserAdapter } from '../adapters/browser-adapter';
 import type { ScanEngine } from '../engine/scan-engine';
-import type { BackendSyncClient } from '../pipeline/sync-client';
+import type { CollectorSyncClient } from '../sync/sync-client';
 import type { EngineRuntimeState } from '../types/schemas';
 import { generateId, nowUtcIso } from '../utils/time';
 import { deleteDatabaseSafely, getDb } from './db';
@@ -143,8 +143,8 @@ export async function getResetPreviewSummary(tier: ResetTier): Promise<ResetPrev
     getDb(),
   ]);
 
-  const batches = await db.getAll('sync_queue');
-  const activeBatches = batches.filter((b) => b.status !== 'synced').length;
+  const syncStates = await db.getAll('sync_sessions');
+  const openSyncs = syncStates.filter((s) => s.status !== 'synced' && s.status !== 'closed').length;
   const customTargets = targets.filter((t) => t.is_custom || t.parent_category === 'Custom Targets').length;
   const preservedSafety = extractPreservedSafety(runtime);
 
@@ -169,7 +169,7 @@ export async function getResetPreviewSummary(tier: ResetTier): Promise<ResetPrev
       runtime.status === 'running' ||
       runtime.status === 'paused' ||
       diag.counts.scan_tasks > 0,
-    has_pending_sync_batches: activeBatches > 0,
+    has_pending_sync_batches: openSyncs > 0,
     safety_lock_will_be_preserved: preservedSafety.safety_lock_active,
     safety_lock_reason: preservedSafety.safety_block_reason,
   };
@@ -190,7 +190,7 @@ export async function executeSafeReset(options: {
   tier: ResetTier;
   confirmed: boolean;
   engine: ScanEngine;
-  syncClient: BackendSyncClient;
+  syncClient: CollectorSyncClient;
   adapter?: BrowserAdapter;
 }): Promise<ResetExecutionResult> {
   if (!options.confirmed) {
@@ -246,6 +246,8 @@ export async function executeSafeReset(options: {
 
     options.engine.resumeAfterMaintenance();
     await options.engine.ensureMaintenanceAlarmsOnly();
+    // The alarms were cleared above; a sync that waits for its next try needs its own back.
+    await options.syncClient.resumeIfNeeded();
 
     return {
       ok: true,
@@ -306,6 +308,8 @@ export async function executeSafeReset(options: {
           'scan_jobs',
           'scan_tasks',
           'sync_queue',
+          'sync_sessions',
+          'kv_state',
           'error_logs',
           'scan_targets',
         ],
@@ -323,6 +327,8 @@ export async function executeSafeReset(options: {
         tx.objectStore('scan_jobs').clear(),
         tx.objectStore('scan_tasks').clear(),
         tx.objectStore('sync_queue').clear(),
+        tx.objectStore('sync_sessions').clear(),
+        tx.objectStore('kv_state').delete('sync_job'),
         tx.objectStore('error_logs').clear(),
       ]);
 
@@ -429,10 +435,10 @@ export async function executeSafeReset(options: {
     writeWindowResetJournal({ ...journal, step: 'reinitializing_defaults' });
     steps.push('cleared_extension_local_and_session_storage');
 
-    // Step 12: Reinitialize latest DB v3 schema, seed default POD targets, generate fresh collector_id,
+    // Step 12: Reinitialize latest DB schema, seed default POD targets, generate fresh collector_id,
     // set Idle, Local Only, Auto Collection OFF, Auto Sync OFF, First-Run pending, AND preserve any active safety lock!
     const freshCollectorId = await finalizeCleanFactoryReinit(preservedSafety);
-    steps.push('reinitialized_schema_v3_default_targets_fresh_identity');
+    steps.push('reinitialized_schema_default_targets_fresh_identity');
 
     await adapter.removeLocalStorage(RESET_JOURNAL_STORAGE_KEY);
     writeWindowResetJournal(null);
@@ -491,7 +497,7 @@ async function finalizeCleanFactoryReinit(
     'FACTORY_RESET_COMPLETED',
     preservedSafety.safety_lock_active
       ? `Factory Reset completed (new collector_id=${freshCollectorId}). Active safety restriction (${preservedSafety.safety_lock_code}) was preserved per compliance policy.`
-      : `Factory Reset completed cleanly (new collector_id=${freshCollectorId}). Reinitialized DB v3 and default POD targets in Idle / Local Only mode.`
+      : `Factory Reset completed cleanly (new collector_id=${freshCollectorId}). Reinitialized the database and default POD targets in Idle / Local Only mode.`
   );
 
   return freshCollectorId;
@@ -533,6 +539,8 @@ export async function recoverInterruptedResetIfNeeded(
         'scan_jobs',
         'scan_tasks',
         'sync_queue',
+        'sync_sessions',
+        'kv_state',
         'error_logs',
       ],
       'readwrite'
@@ -548,6 +556,8 @@ export async function recoverInterruptedResetIfNeeded(
       tx.objectStore('scan_jobs').clear(),
       tx.objectStore('scan_tasks').clear(),
       tx.objectStore('sync_queue').clear(),
+      tx.objectStore('sync_sessions').clear(),
+      tx.objectStore('kv_state').delete('sync_job'),
       tx.objectStore('error_logs').clear(),
     ]);
     await tx.done;

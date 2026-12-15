@@ -2,7 +2,7 @@ import { getBrowserAdapter } from '../adapters/browser-adapter';
 import { ScanEngine } from '../engine/scan-engine';
 import { createCommandDispatcher } from '../messaging/dispatcher';
 import type { RuntimeCommand, RuntimeResponse } from '../messaging/protocol';
-import { BackendSyncClient } from '../pipeline/sync-client';
+import { CollectorSyncClient } from '../sync/sync-client';
 
 let fallbackDispatcher: ((msg: unknown) => Promise<RuntimeResponse | undefined>) | null = null;
 
@@ -10,7 +10,7 @@ function getFallbackDispatcher() {
   if (!fallbackDispatcher) {
     const adapter = getBrowserAdapter();
     const engine = new ScanEngine(adapter);
-    const syncClient = new BackendSyncClient();
+    const syncClient = new CollectorSyncClient({ isSessionBusy: (id) => engine.isWorkingOn(id) });
     fallbackDispatcher = createCommandDispatcher(engine, syncClient);
   }
   return fallbackDispatcher;

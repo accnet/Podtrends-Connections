@@ -13,7 +13,6 @@
     ".wxt/wxt.d.ts",
     "src/**/*",
     "tests/**/*",
-    "server/**/*",
     "benchmarks/**/*",
     "tools/**/*",
     "wxt.config.ts",

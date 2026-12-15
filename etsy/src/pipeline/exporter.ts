@@ -24,6 +24,7 @@ import {
   type PageScanRecord,
   type ScanRun,
 } from '../types/schemas';
+import { keywordFromUrl } from '../sync/mapping';
 import { getTodayReportDate, nowUtcIso } from '../utils/time';
 
 export function escapeCsvCell(value: unknown): string {
@@ -55,6 +56,8 @@ export interface BuildExportOptions {
   reportDate?: string;
   startDate?: string;
   endDate?: string;
+  /** One session, whatever its dates are. */
+  sessionId?: string;
   filenamePrefix?: string;
 }
 
@@ -89,16 +92,13 @@ export async function buildExportArtifacts(
 
   const settings = await getSettings();
   const today = getTodayReportDate(settings.reporting_timezone);
+  const sessionId = opts.sessionId ?? null;
   const startDate = opts.startDate ?? opts.reportDate ?? today;
   const endDate = opts.endDate ?? opts.reportDate ?? startDate;
-  const dates = enumerateDateRange(
+  let dates = enumerateDateRange(
     startDate <= endDate ? startDate : endDate,
     startDate <= endDate ? endDate : startDate
   );
-
-  const reportDateLabel =
-    dates.length === 1 ? dates[0]! : `${dates[0]}_to_${dates[dates.length - 1]}`;
-  const prefix = `${opts.filenamePrefix ?? settings.export_filename_prefix}_${reportDateLabel}`;
 
   const db = await getDb();
 
@@ -107,7 +107,23 @@ export async function buildExportArtifacts(
   const pageScans: PageScanRecord[] = [];
   const runs: ScanRun[] = [];
 
-  for (const d of dates) {
+  if (sessionId) {
+    const [run, ps, ob] = await Promise.all([
+      db.get('scan_runs', sessionId),
+      db.getAllFromIndex('page_scans', 'by_session_id', sessionId),
+      db.getAllFromIndex('ad_observations', 'by_run_id', sessionId),
+    ]);
+    if (!run) throw new Error('This session is no longer stored here.');
+    runs.push(run);
+    pageScans.push(...ps);
+    observations.push(...ob);
+    dates = [...new Set([run.report_date, ...ob.map((o) => o.report_date)])].sort();
+    for (const key of new Set(ob.map((o) => `${o.report_date}:${o.listing_id}`))) {
+      const daily = await db.get('daily_unique_listings', key);
+      if (daily) dailyUniques.push(daily);
+    }
+  }
+  for (const d of sessionId ? [] : dates) {
     const [du, ob, ps, rn] = await Promise.all([
       db.getAllFromIndex('daily_unique_listings', 'by_report_date', d),
       db.getAllFromIndex('ad_observations', 'by_report_date', d),
@@ -119,6 +135,19 @@ export async function buildExportArtifacts(
     pageScans.push(...ps);
     runs.push(...rn);
   }
+
+  // A session that went past midnight belongs to its first day; its pages of the next day still need its row.
+  const runIds = new Set(runs.map((run) => run.run_id));
+  for (const id of new Set(pageScans.map((page) => page.session_id))) {
+    const run = runIds.has(id) ? undefined : await db.get('scan_runs', id);
+    if (run) runs.push(run);
+  }
+
+  const reportDateLabel =
+    dates.length === 1 ? dates[0]! : `${dates[0]}_to_${dates[dates.length - 1]}`;
+  const prefix =
+    `${opts.filenamePrefix ?? settings.export_filename_prefix}_${reportDateLabel}` +
+    (sessionId ? `_${sessionId.replace(/[^A-Za-z0-9_-]/g, '_')}` : '');
 
   // Deduplicate unique listing IDs across multi-day ranges for clean image coverage calculation
   const distinctExportListingIds = Array.from(
@@ -325,7 +354,7 @@ export async function buildExportArtifacts(
       p.target_id,
       p.category,
       p.source_type,
-      p.keyword ?? '',
+      p.keyword || (p.source_type === 'search' ? (keywordFromUrl(p.expected_url) ?? '') : ''),
       p.sort_mode,
       p.market,
       p.page_number,
@@ -616,6 +645,7 @@ export async function triggerExportDownload(
     reportDate?: string;
     startDate?: string;
     endDate?: string;
+    sessionId?: string;
     format?: 'zip' | 'csv' | 'json';
     singleFile?:
       | 'listings'
@@ -634,6 +664,7 @@ export async function triggerExportDownload(
     reportDate: options?.reportDate,
     startDate: options?.startDate,
     endDate: options?.endDate,
+    sessionId: options?.sessionId,
   });
   const format = options?.format ?? settings.auto_export_format;
 

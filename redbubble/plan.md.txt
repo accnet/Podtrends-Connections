@@ -1,0 +1,104 @@
+Xây dựng một Browser Extension tên Merch Collector, hỗ trợ Chrome, Firefox và Edge, phục vụ thu thập dữ liệu Redbubble Trending cho Merch Research.
+
+Sử dụng WXT, TypeScript, Tailwind CSS, IndexedDB và Manifest V3. Ưu tiên Vanilla TypeScript cho UI để giữ extension nhẹ và đơn giản.
+
+### Yêu cầu chức năng
+
+- Nhận diện trang Redbubble Trending đang mở.
+- Nhận diện market, category, sort type và page từ dữ liệu trang.
+- Đọc danh sách sản phẩm từ DOM của các trang được truy cập hợp lệ.
+- Trích xuất Work ID, title, artist, artist URL, product type, product URL, thumbnail URL, price, currency, page, position và rank nếu xác định được.
+- Hỗ trợ Capture Current Page và Multi-page Collection với giới hạn mặc định 20 trang.
+- Lưu checkpoint sau mỗi trang.
+- Hỗ trợ Pause, Resume, Finish và Export.
+- Không mất dữ liệu khi đóng popup, reload extension hoặc browser bị gián đoạn.
+- Hiển thị trạng thái từng trang trong collection session.
+- Không crawl trang chi tiết sản phẩm.
+- Không tải file ảnh, chỉ lưu image URL.
+- Không sử dụng Playwright để thu thập dữ liệu.
+- Không sử dụng API nội bộ không được phép.
+- Dừng khi gặp CAPTCHA, Cloudflare challenge, access denied hoặc rate limiting. Chỉ hỗ trợ tự động chuyển trang nếu nguồn cho phép.
+
+### CSV schema
+
+schema_version, snapshot_id, captured_at, country, category, sort_type, page, position, rank, work_id, title, artist, artist_url, product_type, product_url, image_url, price, currency.
+
+Mỗi dòng là một ranking observation. Không deduplicate theo Work ID khi export. Nếu capture lại cùng một trang trong cùng session, thay thế toàn bộ observation cũ của trang đó bằng transaction.
+
+Hỗ trợ UTF-8, CSV escaping và chống CSV formula injection.
+
+### Export
+
+Hỗ trợ hai chế độ:
+
+- Export CSV.
+- Export ZIP gồm products.csv và manifest.json.
+
+Manifest lưu snapshot ID, source, market, category, sort type, started_at, finished_at, target_pages, completed_pages, failed_pages, total_records, unique_works, status và extractor_version.
+
+### Architecture
+
+Sử dụng adapter pattern để có thể bổ sung marketplace khác trong tương lai.
+
+Tách các module:
+
+- Collector Adapter.
+- DOM Extractor.
+- Page Validator.
+- Session Manager.
+- IndexedDB Storage.
+- CSV Exporter.
+- ZIP Exporter.
+
+Không lưu trạng thái quan trọng chỉ trong background service worker.
+
+### UI/UX
+
+Thiết kế popup hoặc cửa sổ quản lý compact, gồm ba màn hình:
+
+Collector:
+- Current source.
+- Market, category, sort type.
+- Page limit.
+- Capture mode.
+- Session progress.
+- Products count.
+- Unique works.
+- Duplicate count.
+- Page status grid.
+- Activity logs.
+- Pause, Resume, Finish.
+- Export CSV và ZIP.
+
+History:
+- Danh sách session đã thu thập.
+- Thời gian, market, category, page count, record count và trạng thái.
+- Download CSV, ZIP.
+- Resume session chưa hoàn thành.
+- Delete session.
+
+Settings:
+- Default page limit.
+- Storage information.
+- Diagnostics.
+- Export settings.
+
+Phong cách modern minimal, font 13–14px, ít bo góc, không shadow và gradient. Ưu tiên visual hierarchy, trạng thái thu thập và khả năng sử dụng.
+
+### Execution
+
+Đọc codebase Merch Research và các tài liệu nghiên cứu Redbubble trước đó để xác định nơi đặt extension và data contract phù hợp.
+
+Kiểm tra quyền thu thập dữ liệu của nguồn trước khi thực nghiệm.
+
+Tự xây dựng plan, chia task và thực thi.
+
+Kiểm thử DOM extractor bằng fixture, kiểm thử IndexedDB, checkpoint, duplicate capture, partial session và CSV export.
+
+Build extension cho Chrome và Firefox, kiểm tra manifest, permissions, UI và khả năng cài đặt.
+
+Tạo README hướng dẫn cài đặt, sử dụng, export CSV và tích hợp dữ liệu vào Merch Research.
+
+Không triển khai Trend Engine bên trong extension. Extension chỉ chịu trách nhiệm thu thập, kiểm tra, lưu trữ và xuất dữ liệu.
+
+Báo cáo rõ các trường dữ liệu đã xác minh, chưa xác minh và những giới hạn của phiên bản hiện tại.

@@ -14,6 +14,16 @@ export type ContentScriptRequest =
       disallowFingerprint?: string;
     };
 
+/** Sync with Merch Research (src/sync/commands.ts). */
+export type SyncCommand =
+  | { type: 'MR_GET_STATE' }
+  | { type: 'MR_SAVE'; baseUrl: string; token: string }
+  | { type: 'MR_SET_AUTOMATIC'; automatic: boolean }
+  | { type: 'MR_TEST_CONNECTION' }
+  | { type: 'MR_SYNC_NOW'; snapshotIds: string[] | null }
+  | { type: 'MR_RETRY'; snapshotIds: string[] | null }
+  | { type: 'MR_SEND_TEST_SNAPSHOT' };
+
 export type BackgroundRequest =
   | { type: 'BG_GET_TAB_STATE'; tabId?: number }
   | {
@@ -46,6 +56,7 @@ export type BackgroundRequest =
     }
   | { type: 'BG_STOP_BATCH_TEST' }
   | { type: 'BG_GET_BATCH_STATE' }
+  | SyncCommand
   | {
       type: 'BG_CONTENT_PAGE_READY';
       url: string;

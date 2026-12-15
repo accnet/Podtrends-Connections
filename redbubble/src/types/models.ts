@@ -210,6 +210,8 @@ export interface CollectionSession {
   inferred_page_size?: number | null;
   quality_summary?: SnapshotQualitySummary;
   extractor_version: string;
+  /** Made by "Send test snapshot"; holds no Redbubble data. */
+  synthetic?: boolean;
   pages: Record<number, PageCheckpointState>;
 }
 
@@ -222,7 +224,8 @@ export type ActivityLogCategory =
   | 'quality'
   | 'scheduler'
   | 'export'
-  | 'storage';
+  | 'storage'
+  | 'sync';
 
 export interface ActivityLogEntry {
   id?: number;
@@ -335,4 +338,85 @@ export interface PageExtractionPayload {
   nextPageUrl: string | null;
   domDiagnostics?: ExtractionDomDiagnostics;
   capturedAt: string;
+}
+
+// --- Sync with Merch Research (src/sync) ---
+
+/** What went wrong and what a person can do. `details` holds ids, field names and counts, never record content. */
+export interface SyncProblem {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * pending: to be sent. sending, waiting: the sync has it. synced: the server has the whole snapshot.
+ * blocked: needs a person, "Retry" tries again. closed: the server does not want it.
+ */
+export type SyncStatus = 'pending' | 'sending' | 'waiting' | 'synced' | 'blocked' | 'closed';
+
+export interface SyncState {
+  snapshot_id: string;
+  status: SyncStatus;
+  pages: number;
+  observations: number;
+  batches: number;
+  batches_confirmed: number;
+  /** Sequence numbers that the server holds with content this installation did not send now. */
+  foreign_seqs: number[];
+  /** What Merch Research did with the snapshot. Null when it was known before this sync. */
+  result: 'imported' | 'duplicate' | 'checked' | null;
+  problem: SyncProblem | null;
+  updated_at: string;
+  synced_at: string | null;
+}
+
+export interface SyncBatch {
+  snapshot_id: string;
+  seq: number;
+  /** Null once the bytes are no longer needed. */
+  body: string | null;
+  sha256: string;
+  bytes: number;
+  page_nos: number[];
+  observations: number;
+  status: 'stored' | 'confirmed' | 'abandoned';
+  abandoned_reason: string | null;
+}
+
+/** The current or last run. It is stored, so an alarm or a browser start can continue it. */
+export interface SyncJob {
+  active: boolean;
+  trigger: 'manual' | 'automatic';
+  /** Null: every snapshot that waits. */
+  snapshot_ids: string[] | null;
+  started_at: string;
+  finished_at: string | null;
+  next_retry_at: string | null;
+  failures: number;
+  current_snapshot_id: string | null;
+  snapshots_synced: number;
+  observations_synced: number;
+  problem: SyncProblem | null;
+}
+
+/** What the last "hello" said. */
+export interface SyncConnection {
+  ok: boolean;
+  checked_at: string;
+  base_url: string;
+  data_class: 'synthetic' | 'live' | null;
+  manual_allowed: boolean;
+  automatic_allowed: boolean;
+  accept_after: string | null;
+  contract_version: string | null;
+  problem: SyncProblem | null;
+}
+
+export interface SyncSettings {
+  base_url: string;
+  token: string;
+  automatic: boolean;
+  /** Names this installation; Merch Research ties the connection to it. */
+  collector_id: string;
 }

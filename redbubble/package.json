@@ -1,6 +1,6 @@
 {
   "name": "merch-collector",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Browser Extension (Chrome, Edge, Firefox) for collecting Redbubble Trending observations for Merch Research",
   "private": true,
   "type": "module",
@@ -23,6 +23,8 @@
   },
   "devDependencies": {
     "@types/chrome": "^0.0.304",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "autoprefixer": "^10.4.20",
     "fake-indexeddb": "^6.0.0",
     "jsdom": "^26.0.0",

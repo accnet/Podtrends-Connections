@@ -6,6 +6,7 @@ import {
 } from './messaging';
 import {
   appendLog,
+  assertNotSealed,
   createSession,
   findAnyRunningSession,
   getActiveSession,
@@ -848,6 +849,7 @@ export async function resumeCollectionSession(
 ): Promise<ActionResponse<CollectionSession>> {
   const session = await getSession(snapshotId);
   if (!session) return { ok: false, error: 'Session not found.' };
+  await assertNotSealed(snapshotId);
 
   // Pause any other running session before resuming this one
   const otherRunning = await findAnyRunningSession();

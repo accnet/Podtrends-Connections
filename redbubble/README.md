@@ -1,8 +1,28 @@
-# Merch Collector v1.1 — Verifiable Redbubble Trending Snapshot Collector
+# Merch Collector v1.2 — Verifiable Redbubble Trending Snapshot Collector
 
 **Merch Collector** là Browser Extension nhẹ (~150 KB unpacked), hỗ trợ **Google Chrome**, **Microsoft Edge** và **Mozilla Firefox** (Manifest V3), phục vụ thu thập snapshot xếp hạng **Redbubble Trending** có kiểm chứng chất lượng cho hệ thống **Merch Research**.
 
-> **Phạm vi kiến trúc:** Extension chỉ đảm nhiệm **Thu thập DOM → Xác minh ngữ cảnh & Chất lượng (Page Quality Validator) → Lưu trữ Checkpoint (IndexedDB) → Lập lịch 24/7 → Xuất dữ liệu (`CSV` / `ZIP`)**. Extension **không** chứa Trend Engine, **không** deduplicate `work_id` hay đánh lại `rank` khi export, **không** crawl trang chi tiết sản phẩm, **không** tải file ảnh nhị phân, **không** dùng Playwright và **không** gọi API nội bộ trái phép.
+> **Phạm vi kiến trúc:** Extension chỉ đảm nhiệm **Thu thập DOM → Xác minh ngữ cảnh & Chất lượng (Page Quality Validator) → Lưu trữ Checkpoint (IndexedDB) → Lập lịch 24/7 → Xuất dữ liệu (`CSV` / `ZIP`) → Đồng bộ sang Merch Research (tùy chọn)**. Extension **không** chứa Trend Engine, **không** deduplicate `work_id` hay đánh lại `rank` khi export, **không** crawl trang chi tiết sản phẩm, **không** tải file ảnh nhị phân, **không** dùng Playwright và **không** gọi API nội bộ trái phép.
+
+---
+
+## 0. Điểm Mới Trong Phiên Bản v1.2: Đồng bộ với Merch Research
+
+Màn hình **Sync** gửi snapshot đã kết thúc sang Merch Research. Không có kết nối thì thu thập và xuất CSV/ZIP vẫn chạy như trước.
+
+1. Trong Merch Research, mở **Settings › Connections › Redbubble**, tạo kết nối rồi bấm **Copy configuration**.
+2. Trong extension, mở **Sync**, bấm **Paste configuration**, dán vào, rồi bấm **Test connection**. Trình duyệt hỏi quyền truy cập đúng một địa chỉ đó.
+3. Bấm **Sync Now**. Snapshot chỉ được ghi là đã gửi sau khi Merch Research xác nhận đã nhận đủ.
+
+- **Địa chỉ:** cùng máy (`http://localhost:8100`), cùng mạng LAN (`http://192.168.x.x:8100`) hoặc qua Internet. Ngoài mạng riêng thì bắt buộc `https://`.
+- **Tự động gửi** mặc định tắt. Khi bật, mỗi snapshot `completed` được gửi ngay sau khi quét xong, nếu Merch Research cho phép.
+- **Mất mạng hoặc tắt trình duyệt:** dữ liệu nằm lại trong IndexedDB, lần sau gửi tiếp phần còn thiếu. Gửi lặp không tạo bản ghi trùng.
+- **Kết nối thử (`synthetic`):** nút **Send test snapshot** gửi 60 sản phẩm giả để kiểm tra đường truyền. Merch Research kiểm tra rồi bỏ, không lưu.
+- **Không gửi:** tên artist, link trang artist và `raw_title`. Link sản phẩm được gửi nguyên, trong link có phần định danh shop.
+- Snapshot đã gửi thì không quét tiếp được nữa; bắt đầu snapshot mới. Dọn snapshot cũ theo `retention_max_snapshots` bỏ qua snapshot còn chờ gửi.
+- Merch Research từ chối snapshot cũ hơn thời hạn lưu của nó; extension đánh dấu những snapshot này là **NOT SENT** và giữ nguyên dữ liệu.
+
+Tài liệu giao thức: [docs/merch-research/INTEGRATION-GUIDE.md](docs/merch-research/INTEGRATION-GUIDE.md) và contract JSON cùng thư mục (bản gốc ở repo Merch Research). **Firefox cần bản 128 trở lên** vì extension xin quyền theo từng địa chỉ.
 
 ---
 

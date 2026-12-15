@@ -41,8 +41,9 @@ import {
   formatDateTime,
   formatShortTime,
 } from './utils';
+import { createSyncScreen } from './sync-screen';
 
-type ActiveScreenName = 'collector' | 'schedule' | 'history' | 'logs';
+type ActiveScreenName = 'collector' | 'schedule' | 'history' | 'sync' | 'logs';
 type LogFilterMode = 'all' | 'warnings_errors' | 'quality' | 'extraction' | 'scheduler';
 
 export interface MountAppOptions {
@@ -103,6 +104,8 @@ export function mountMerchCollectorApp(
   let isBusy = false;
   let confirmDeleteId: string | null = null;
 
+  const syncScreen = createSyncScreen({ root, setBanner, reload: loadAllData });
+
   const supportsSidePanel =
     options.mode === 'popup' &&
     typeof chrome !== 'undefined' &&
@@ -117,6 +120,7 @@ export function mountMerchCollectorApp(
       initialTab === 'collector' ||
       initialTab === 'schedule' ||
       initialTab === 'history' ||
+      initialTab === 'sync' ||
       initialTab === 'logs'
     ) {
       currentScreen = initialTab;
@@ -161,6 +165,8 @@ export function mountMerchCollectorApp(
         listSessions(),
         getStorageDiagnostics(),
       ]);
+    } else if (currentScreen === 'sync') {
+      await syncScreen.load();
     } else if (currentScreen === 'logs') {
       logs = await getSessionLogs(
         logScopeSessionOnly ? (currentSession?.snapshot_id ?? null) : null,
@@ -184,7 +190,7 @@ export function mountMerchCollectorApp(
       setTimeout(() => {
         if (bannerMessage?.text === text) {
           bannerMessage = null;
-          render();
+          if (!(currentScreen === 'sync' && syncScreen.isEditing())) render();
         }
       }, autoClearMs);
     }
@@ -241,7 +247,7 @@ export function mountMerchCollectorApp(
           <div class="flex items-center gap-2">
             <span class="inline-block h-2.5 w-2.5 rounded-sm bg-slate-900"></span>
             <h1 class="text-[14px] font-semibold tracking-tight text-slate-900">Merch Collector</h1>
-            <span class="border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-mono text-slate-600 rounded-sm">v1.1</span>
+            <span class="border border-slate-300 bg-white px-1.5 py-0.5 text-[11px] font-mono text-slate-600 rounded-sm">v${chrome.runtime.getManifest().version}</span>
           </div>
           <div class="flex items-center gap-1.5">
             <button
@@ -266,6 +272,7 @@ export function mountMerchCollectorApp(
           ${navBtn('collector', 'Collector')}
           ${navBtn('schedule', 'Schedule')}
           ${navBtn('history', 'History')}
+          ${navBtn('sync', 'Sync')}
           ${navBtn('logs', 'Logs')}
         </nav>
       </header>
@@ -966,7 +973,7 @@ export function mountMerchCollectorApp(
                         <div class="flex items-start justify-between gap-2">
                           <div>
                             <div class="font-semibold text-[13px] text-slate-900">
-                              ${escapeHtml(s.country)} · ${escapeHtml(s.category)} <span class="font-normal text-slate-500">[${escapeHtml(s.sort_type)}]</span>
+                              ${s.synthetic ? 'Test snapshot: ' : ''}${escapeHtml(s.country)} · ${escapeHtml(s.category)} <span class="font-normal text-slate-500">[${escapeHtml(s.sort_type)}]</span>
                             </div>
                             <div class="text-[11px] text-slate-500 font-mono">
                               ${escapeHtml(formatDateTime(s.started_at))} · ${escapeHtml(s.snapshot_id)}
@@ -1006,14 +1013,14 @@ export function mountMerchCollectorApp(
                               type="button"
                               data-action="export-csv"
                               data-snapshot-id="${escapeHtml(s.snapshot_id)}"
-                              ${s.total_records === 0 ? 'disabled' : ''}
+                              ${s.total_records === 0 || s.synthetic ? 'disabled' : ''}
                               class="border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-40 rounded-sm"
                             >CSV</button>
                             <button
                               type="button"
                               data-action="export-zip"
                               data-snapshot-id="${escapeHtml(s.snapshot_id)}"
-                              ${s.total_records === 0 ? 'disabled' : ''}
+                              ${s.total_records === 0 || s.synthetic ? 'disabled' : ''}
                               class="border border-slate-900 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-40 rounded-sm"
                             >ZIP</button>
                             <button
@@ -1184,7 +1191,9 @@ export function mountMerchCollectorApp(
           ? renderScheduleScreen()
           : currentScreen === 'history'
             ? renderHistoryScreen()
-            : renderLogsScreen();
+            : currentScreen === 'sync'
+              ? syncScreen.render()
+              : renderLogsScreen();
 
     root.innerHTML = `
       <div class="min-h-screen flex flex-col bg-white text-slate-900">
@@ -1195,8 +1204,14 @@ export function mountMerchCollectorApp(
     `;
   }
 
+  root.addEventListener('input', (e) => syncScreen.handleInput(e.target as HTMLElement));
+
   root.addEventListener('change', async (e) => {
     const target = e.target as HTMLElement;
+    if (target.id === 'mr-automatic') {
+      syncScreen.setAutomatic((target as HTMLInputElement).checked);
+      return;
+    }
     if (target.id === 'capture-mode-select') {
       selectedMode = (target as HTMLSelectElement).value as CaptureMode;
       render();
@@ -1219,6 +1234,12 @@ export function mountMerchCollectorApp(
 
   root.addEventListener('submit', async (e) => {
     const form = e.target as HTMLFormElement;
+    if (form.id === 'sync-connection-form') {
+      e.preventDefault();
+      await syncScreen.test();
+      return;
+    }
+
     if (form.id === 'batch-test-form') {
       e.preventDefault();
       const fd = new FormData(form);
@@ -1382,6 +1403,8 @@ export function mountMerchCollectorApp(
     const action = btn.getAttribute('data-action');
     const snapshotId = btn.getAttribute('data-snapshot-id') || '';
     const scheduleId = btn.getAttribute('data-schedule-id') || '';
+
+    if (syncScreen.handleAction(action, snapshotId)) return;
 
     if (action === 'dismiss-banner') {
       bannerMessage = null;
@@ -1595,9 +1618,13 @@ export function mountMerchCollectorApp(
     }
 
     if (action === 'confirm-delete-session' && snapshotId) {
-      await deleteSession(snapshotId);
       confirmDeleteId = null;
-      setBanner('info', `Deleted snapshot ${snapshotId}.`);
+      try {
+        await deleteSession(snapshotId);
+        setBanner('info', `Deleted snapshot ${snapshotId}.`);
+      } catch (err) {
+        setBanner('error', err instanceof Error ? err.message : String(err));
+      }
       await loadAllData();
       return;
     }
@@ -1699,7 +1726,7 @@ export function mountMerchCollectorApp(
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((msg: RuntimeEventMessage) => {
-      if (msg && msg.type === 'EVENT_SESSION_UPDATED') {
+      if (msg && msg.type === 'EVENT_SESSION_UPDATED' && !(currentScreen === 'sync' && syncScreen.isEditing())) {
         void loadAllData();
       }
     });

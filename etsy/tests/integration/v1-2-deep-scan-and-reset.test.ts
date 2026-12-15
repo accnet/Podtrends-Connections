@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { MerchResearchCollectorBackend } from '../../server/merch-research-adapter/mock-server';
 import { MockBrowserAdapter } from '../../src/adapters/browser-adapter';
 import { computeEffectiveMaxPages } from '../../src/engine/adaptive-discovery';
 import { ScanEngine } from '../../src/engine/scan-engine';
-import { BackendSyncClient } from '../../src/pipeline/sync-client';
+import { CollectorSyncClient } from '../../src/sync/sync-client';
 import { DB_VERSION, getDb, resetDatabaseForTesting } from '../../src/storage/db';
 import {
   RESET_JOURNAL_STORAGE_KEY,
@@ -29,6 +28,7 @@ import {
   buildMockEtsyPageHtml,
   buildStandardSearchFixtureHtml,
 } from '../fixtures/etsy-fixtures';
+import { BASE_URL, FakeMerchResearch, TOKEN } from '../support/fake-merch-research';
 
 describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (Section 20)', () => {
   beforeEach(async () => {
@@ -246,20 +246,11 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
 
   it('verifies Reset Settings, Clear Collection Data, and Factory Reset (active tasks, unsynced warning, open DB connection, backend preservation, cookie safety, crash journal recovery, and active safety lock preservation)', async () => {
     const adapter = new MockBrowserAdapter();
-    const backend = new MerchResearchCollectorBackend('tok_reset_test');
-    const syncClient = new BackendSyncClient(async (_input, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}'));
-      const out = await backend.handleRequest(
-        'POST',
-        '/api/collectors/etsy/ads/observations/batch',
-        { authorization: 'Bearer tok_reset_test' },
-        body
-      );
-      return new Response(JSON.stringify(out.json), { status: out.status });
-    });
+    const backend = new FakeMerchResearch();
+    const syncClient = new CollectorSyncClient({ fetch: backend.fetch, adapter });
     const engine = new ScanEngine(adapter);
     engine.setSimulationPageProvider((_url, task) =>
-      buildStandardSearchFixtureHtml(task.page_number, 7100000000, 16, 16, false)
+      buildStandardSearchFixtureHtml(task.page_number, 9_900_100_000_000, 16, 16, false)
     );
 
     // Simulate non-extension browser cookie & third-party localStorage key that MUST NEVER be deleted
@@ -276,8 +267,8 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
       schedule_mode: 'scheduled',
       backend_enabled: true,
       auto_sync_enabled: true,
-      backend_base_url: 'http://merch-research.local',
-      backend_api_token: 'tok_reset_test',
+      backend_base_url: BASE_URL,
+      backend_api_token: TOKEN,
     });
 
     const seeds = await ensureSeedScanTargets();
@@ -303,13 +294,13 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
     // Run 1 scan session (16 observations) and sync them to Merch Research Backend!
     await engine.startScan({ trigger: 'manual' });
     await engine.processQueueLoop();
-    const sync1 = await syncClient.syncPendingObservations();
-    expect(sync1.syncedObservations).toBe(16);
-    expect(backend.observationsByKey.size).toBe(16);
+    await syncClient.start('manual');
+    await syncClient.idle();
+    expect(backend.observations).toBe(16);
 
     // Run a 2nd scan session WITHOUT syncing so we also have 16 UNSYNCED local records!
     engine.setSimulationPageProvider((_url, task) =>
-      buildStandardSearchFixtureHtml(task.page_number, 7200000000, 16, 16, false)
+      buildStandardSearchFixtureHtml(task.page_number, 9_900_200_000_000, 16, 16, false)
     );
     await saveSettings({ auto_sync_enabled: false });
     await engine.startScan({ trigger: 'manual' });
@@ -340,7 +331,7 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
     expect(settingsAfterTierA.daily_unique_ads_target).toBe(5000); // Restored default
     expect(settingsAfterTierA.schedule_mode).toBe('manual'); // Restored default
     expect(settingsAfterTierA.collector_id).toBe(initialSettings.collector_id); // Preserved identity
-    expect(settingsAfterTierA.backend_api_token).toBe('tok_reset_test'); // Preserved credentials!
+    expect(settingsAfterTierA.backend_api_token).toBe(TOKEN); // Preserved credentials!
     expect((await getStorageDiagnostics()).counts.ad_observations).toBe(32); // Preserved collected data!
     expect((await getAllScanTargets()).some((t) => t.id === 'custom-dog-hoodie')).toBe(true);
 
@@ -369,7 +360,7 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
     expect(diagAfterB.counts.scan_runs).toBe(0);
     expect(diagAfterB.counts.scan_tasks).toBe(0);
     expect((await getSettings()).collector_name).toBe('Keep My Name After Clear Data');
-    expect((await getSettings()).backend_api_token).toBe('tok_reset_test');
+    expect((await getSettings()).backend_api_token).toBe(TOKEN);
     const targetsAfterB = await getAllScanTargets();
     expect(targetsAfterB.some((t) => t.id === 'custom-dog-hoodie')).toBe(true);
     expect(targetsAfterB.find((t) => t.id === 'clothing-tshirts')?.valid_pages).toBe(0); // Checkpoints cleared!
@@ -405,7 +396,7 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
 
     // Verify clean new-install state after Factory Reset:
     const postFactoryDb = await getDb();
-    expect(postFactoryDb.version).toBe(3);
+    expect(postFactoryDb.version).toBe(DB_VERSION);
     const postFactorySettings = await getSettings();
     expect(postFactorySettings.backend_enabled).toBe(false); // Local Only
     expect(postFactorySettings.backend_api_token).toBe(''); // Credentials wiped locally
@@ -427,7 +418,7 @@ describe('V1.2 Deep Scan (250 Pages), Checkpoints & 3-Tier Factory Reset Suite (
     expect(globalThis.sessionStorage.getItem('etsy_session_tab_cache')).toBeNull();
     expect(globalThis.localStorage.getItem('third_party_unrelated_key')).toBe('must_survive');
     expect(document.cookie).toContain('etsy_user_session=keep_alive_123');
-    expect(backend.observationsByKey.size).toBe(16); // Already-synced Merch Research backend data untouched!
+    expect(backend.observations).toBe(16); // Already-synced Merch Research backend data untouched!
 
     // Safety restriction MUST still be active and block collection until explicitly acknowledged!
     const postFactoryRuntime = await getRuntimeState();

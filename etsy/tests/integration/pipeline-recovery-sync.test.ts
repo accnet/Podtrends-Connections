@@ -1,6 +1,5 @@
 import JSZip from 'jszip';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { MerchResearchCollectorBackend } from '../../server/merch-research-adapter/mock-server';
 import { MockBrowserAdapter } from '../../src/adapters/browser-adapter';
 import { computeEffectiveMaxPages } from '../../src/engine/adaptive-discovery';
 import { ScanEngine } from '../../src/engine/scan-engine';
@@ -10,8 +9,7 @@ import {
   buildZipExportBytes,
   triggerExportDownload,
 } from '../../src/pipeline/exporter';
-import { BackendSyncClient } from '../../src/pipeline/sync-client';
-import { getDb, resetDatabaseForTesting } from '../../src/storage/db';
+import { resetDatabaseForTesting } from '../../src/storage/db';
 import {
   enqueueScanTasks,
   ensureSeedScanTargets,
@@ -30,6 +28,9 @@ import {
   buildCaptchaBlockFixtureHtml,
   buildStandardSearchFixtureHtml,
 } from '../fixtures/etsy-fixtures';
+import { CollectorSyncClient } from '../../src/sync/sync-client';
+import { getSyncJob } from '../../src/sync/sync-store';
+import { BASE_URL, FakeMerchResearch, TOKEN } from '../support/fake-merch-research';
 
 describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend Sync', () => {
   beforeEach(async () => {
@@ -38,19 +39,11 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
 
   it('runs multiple rounds (Relevancy + Most Recent), protects fixed Tracking targets & configured_max_pages, exports 7-file ZIP, and syncs idempotently to Backend', async () => {
     const mockAdapter = new MockBrowserAdapter();
-    const backend = new MerchResearchCollectorBackend('secret_collector_token_123');
-
-    // Pre-seed 1 fresh snapshot in backend to verify Bulk API v3 skip-fresh logic
-    backend.seedExistingSnapshot({
-      listing_id: '1400001001',
-      last_snapshot_at: new Date().toISOString(),
-      source: 'shop_tracking',
-    });
-
+    const backend = new FakeMerchResearch();
     const settings = await saveSettings({
       backend_enabled: true,
-      backend_base_url: 'http://merch-research.local',
-      backend_api_token: 'secret_collector_token_123',
+      backend_base_url: BASE_URL,
+      backend_api_token: TOKEN,
       daily_unique_ads_target: 5000,
       daily_page_budget: 25,
       adaptive_discovery_enabled: true,
@@ -59,7 +52,6 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
       default_most_recent_weight: 30,
       sort_allocation_mode: 'page_budget_split',
       adaptive_min_sample_pages: 4,
-      sync_batch_size: 20,
     });
 
     // Enable 1 Tracking target (fixed 2 pages) + 1 Discovery target (configured 3 pages -> reaches >=4 valid pages across 2 rounds)
@@ -91,7 +83,7 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
 
     const engine = new ScanEngine(mockAdapter);
     engine.setSimulationPageProvider((_url, task) => {
-      const baseSeed = task.category_id === 'clothing-tshirts' ? 1400000000 : 1500000000;
+      const baseSeed = task.category_id === 'clothing-tshirts' ? 9_900_100_000_000 : 9_900_200_000_000;
       const sortSeed = task.sort_mode === 'most_recent' ? 50000 : 0;
       const roundDiscoverySeed =
         task.category_id === 'acc-tote-bags' && task.round_number > 1 ? 200000 : 0;
@@ -148,52 +140,28 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
     expect(mockAdapter.downloads).toHaveLength(1);
 
     // === Offline Failure -> Recovery -> Idempotent Backend Sync ===
-    let isBackendOffline = true;
-    const customFetch: typeof fetch = async (input, init) => {
-      if (isBackendOffline) {
-        return new Response(JSON.stringify({ error: 'Service Unavailable' }), { status: 503 });
-      }
-      const urlObj = new URL(String(input));
-      const headersRecord: Record<string, string> = {};
-      if (init?.headers) {
-        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-          headersRecord[k] = v;
-        }
-      }
-      const body = init?.body ? JSON.parse(String(init.body)) : {};
-      const out = await backend.handleRequest(
-        init?.method ?? 'POST',
-        urlObj.pathname,
-        headersRecord,
-        body
-      );
-      return new Response(JSON.stringify(out.json), { status: out.status });
-    };
-
-    const syncClient = new BackendSyncClient(customFetch);
-
-    // Attempt 1 while offline -> 0 synced, all 160 remain protected in retry_scheduled/queued backlog
-    const offlineAttempt = await syncClient.syncPendingObservations();
-    expect(offlineAttempt.syncedObservations).toBe(0);
-    expect(offlineAttempt.failedBatches).toBe(1);
+    let now = Date.now();
+    const syncClient = new CollectorSyncClient({
+      fetch: backend.fetch,
+      adapter: mockAdapter,
+      now: () => now,
+      sleep: async () => undefined,
+    });
+    backend.fault = () => ({ status: 503, code: 'store_unavailable' });
+    await syncClient.start('manual');
+    await syncClient.idle();
+    expect(await getSyncJob()).toMatchObject({ active: true, sessions_synced: 0 });
     expect(await getPendingSyncCount()).toBe(160);
 
-    // Reset next_retry_at so retry runs immediately once backend comes back online
-    const db = await getDb();
-    const batches = await db.getAll('sync_queue');
-    for (const b of batches) {
-      await db.put('sync_queue', { ...b, next_retry_at: new Date(0).toISOString() });
-    }
-
-    isBackendOffline = false;
-    const onlineAttempt = await syncClient.syncPendingObservations();
-    expect(onlineAttempt.syncedObservations).toBe(160);
+    backend.fault = () => undefined;
+    now = Date.parse((await getSyncJob())!.next_retry_at!) + 1;
+    await syncClient.resumeIfNeeded();
+    await syncClient.idle();
+    expect(await getSyncJob()).toMatchObject({ active: false, sessions_synced: 2, observations_synced: 160, problem: null });
     expect(await getPendingSyncCount()).toBe(0);
-    expect(backend.observationsByKey.size).toBe(160);
-
-    backend.flushBulkRefreshQueue(false);
-    expect(backend.storedSnapshots.size).toBe(stats.daily_unique_ads - 1);
-    expect(backend.bulkApiCallCount).toBeGreaterThanOrEqual(2);
+    expect(backend.observations).toBe(160);
+    expect(backend.pages.size).toBe(10);
+    expect(new Set([...backend.pages.values()].flatMap((page) => page.ads.map((ad) => ad.listing_id))).size).toBe(stats.daily_unique_ads);
   });
 
   it('recovers orphaned running tasks after browser/service-worker crash, spawns lazy pages, and enforces persistent safety lock on CAPTCHA', async () => {

@@ -1,6 +1,5 @@
 import { openDB } from 'idb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { MerchResearchCollectorBackend } from '../../server/merch-research-adapter/mock-server';
 import { MockBrowserAdapter, TabClosedError, type TabInfo } from '../../src/adapters/browser-adapter';
 import { computeEffectiveMaxPages } from '../../src/engine/adaptive-discovery';
 import { evaluateCollectionFeasibility } from '../../src/engine/feasibility';
@@ -8,8 +7,7 @@ import { ScanEngine } from '../../src/engine/scan-engine';
 import { extractAdsFromDocument } from '../../src/extractor/page-extractor';
 import { ingestObservationsBatch } from '../../src/pipeline/deduplicator';
 import { buildExportArtifacts } from '../../src/pipeline/exporter';
-import { BackendSyncClient } from '../../src/pipeline/sync-client';
-import { DB_NAME, getDb, resetDatabaseForTesting } from '../../src/storage/db';
+import { DB_NAME, DB_VERSION, getDb, resetDatabaseForTesting } from '../../src/storage/db';
 import {
   appendLog,
   ensureSeedScanTargets,
@@ -673,7 +671,7 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
     expect(diagnosticsJson).toContain('[REDACTED]');
   });
 
-  it('Scenario 23 & 24: Local Only sync separation, Partial Batch Failure handling, and Sync Retry Idempotency', async () => {
+  it('Scenario 23: Local Only records do not count as pending sync until the backend is enabled (sending itself: tests/sync)', async () => {
     // 1. Collect in Local Only mode -> sync_status is `local_only`, pendingSyncCount === 0!
     await saveSettings({ backend_enabled: false });
     const localBatch = Array.from({ length: 10 }, (_, i) => ({
@@ -712,86 +710,10 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
       backend_enabled: true,
       backend_base_url: 'http://merch-research.local',
       backend_api_token: 'tok_v11',
-      sync_batch_size: 20,
     });
     expect(await getPendingSyncCount()).toBe(10);
     // Calling promoteLocalOnlyToReadyForSync again is idempotent (0 remaining local_only)
     expect(await promoteLocalOnlyToReadyForSync()).toBe(0);
-
-    // 3. Scenario 23: Simulate Partial Batch Failure where backend rejects 2 items and accepts 8 items!
-    const backend = new MerchResearchCollectorBackend('tok_v11');
-    let injectPartialRejection = true;
-    const mockFetch: typeof fetch = async (_input, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}'));
-      if (injectPartialRejection) {
-        const rejected = [
-          {
-            idempotency_key: 'sync_test:2',
-            listing_id: '4100000002',
-            reason: 'Simulated schema validation rejection',
-          },
-          {
-            idempotency_key: 'sync_test:7',
-            listing_id: '4100000007',
-            reason: 'Simulated blocked shop filter',
-          },
-        ];
-        const validObs = body.observations.filter(
-          (o: { idempotency_key: string }) =>
-            o.idempotency_key !== 'sync_test:2' && o.idempotency_key !== 'sync_test:7'
-        );
-        const out = await backend.handleRequest(
-          'POST',
-          '/api/collectors/etsy/ads/observations/batch',
-          { authorization: 'Bearer tok_v11' },
-          { ...body, observations: validObs }
-        );
-        const json = out.json as Record<string, unknown>;
-        return new Response(
-          JSON.stringify({
-            ...json,
-            rejected_count: 2,
-            rejected_items: rejected,
-          }),
-          { status: 200 }
-        );
-      }
-      const out = await backend.handleRequest(
-        'POST',
-        '/api/collectors/etsy/ads/observations/batch',
-        { authorization: 'Bearer tok_v11' },
-        body
-      );
-      return new Response(JSON.stringify(out.json), { status: out.status });
-    };
-
-    const client = new BackendSyncClient(mockFetch);
-    const partialRes = await client.syncPendingObservations();
-    expect(partialRes.syncedObservations).toBe(8);
-    expect(partialRes.rejectedObservations).toBe(2);
-
-    const breakdownAfterPartial = await getSyncBacklogBreakdown();
-    expect(breakdownAfterPartial.synced).toBe(8);
-    expect(breakdownAfterPartial.failed).toBe(2);
-
-    // 4. Scenario 24: Idempotent duplicate replay directly against backend -> 0 duplicates inserted!
-    injectPartialRejection = false;
-    const replayOut = await backend.handleRequest(
-      'POST',
-      '/api/collectors/etsy/ads/observations/batch',
-      { authorization: 'Bearer tok_v11' },
-      {
-        api_version: '1.1',
-        batch_id: 'replay_batch_01',
-        idempotency_key: 'replay_batch_01',
-        collector_id: 'col_sync',
-        sent_at: new Date().toISOString(),
-        observations: localBatch.slice(0, 5),
-      }
-    );
-    expect(replayOut.status).toBe(200);
-    expect((replayOut.json as { deduped_count: number }).deduped_count).toBe(4);
-    expect(backend.observationsByKey.size).toBe(9); // 8 earlier + 1 previously rejected sync_test:2 = 9 unique!
   });
 
   it('Scenario 25 & Feasibility Check: Non-destructive IndexedDB V1 -> V2 migration preserves all V1 data & backfills rollups + Feasibility projection matches pilot 264/65 formula', async () => {
@@ -986,9 +908,9 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
     }
     v1Db.close();
 
-    // Open V3 database via getDb() -> automatically upgrades V1 -> V2 -> V3 and backfills rollups & image/checkpoint metadata!
+    // Open the current database via getDb() -> automatically upgrades V1 -> V2 -> V3 and backfills rollups & image/checkpoint metadata!
     const v3Db = await getDb();
-    expect(v3Db.version).toBe(3);
+    expect(v3Db.version).toBe(DB_VERSION);
     expect(v3Db.objectStoreNames.contains('scan_jobs')).toBe(true);
     expect(v3Db.objectStoreNames.contains('daily_rollups')).toBe(true);
     expect(v3Db.objectStoreNames.contains('run_unique_index')).toBe(true);

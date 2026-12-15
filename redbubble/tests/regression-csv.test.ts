@@ -12,7 +12,7 @@ import {
   getSessionObservations,
   savePageCheckpoint,
 } from '../src/storage/repositories';
-import { escapeHtml } from '../src/ui/utils';
+import { escapeHtml } from './support/html';
 
 interface LegacyCsvRow {
   schema_version: string;

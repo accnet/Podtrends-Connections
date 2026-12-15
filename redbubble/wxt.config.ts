@@ -2,12 +2,13 @@ import { defineConfig } from 'wxt';
 
 export default defineConfig({
   manifestVersion: 3,
+  vite: () => ({ esbuild: { jsx: 'automatic' } }),
   manifest: ({ browser }) => {
     const baseManifest: Record<string, unknown> = {
       name: 'Merch Collector',
       description:
         'Collect verifiable Redbubble Trending ranking snapshots for Merch Research with quality validation, 24/7 scheduling, and CSV/ZIP export.',
-      version: '1.2.0',
+      version: '1.3.0',
       permissions:
         browser === 'firefox'
           ? ['storage', 'tabs', 'activeTab', 'alarms', 'downloads']

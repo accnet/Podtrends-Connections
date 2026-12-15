@@ -17,12 +17,13 @@ import {
   type TaskStatus,
 } from '../types/schemas';
 import { CORE_POD_SETTINGS, buildCorePodTargets } from '../categories/core-pod-preset';
-import { buildDefaultScanTargets } from '../categories/default-targets';
+import { buildDefaultScanTargets, defaultSortStrategies } from '../categories/default-targets';
 import { generateId, nowUtcIso } from '../utils/time';
 import { createEmptyDailyRollup, getDb } from './db';
 
 const SETTINGS_KV_KEY = 'collector_settings';
 const RUNTIME_STATE_KV_KEY = 'engine_runtime_state';
+const KEYWORD_SORT_KV_KEY = 'keyword_targets_newest_first';
 
 export function createDefaultSettings(): CollectorSettings {
   return CollectorSettingsSchema.parse({
@@ -198,15 +199,44 @@ export async function ensureSeedScanTargets(): Promise<ScanTarget[]> {
   const db = await getDb();
   const count = await db.count('scan_targets');
   if (count > 0) {
+    await switchKeywordTargetsToNewestOnce();
     return getAllScanTargets();
   }
   const seeds = buildDefaultScanTargets();
-  const tx = db.transaction('scan_targets', 'readwrite');
+  const tx = db.transaction(['scan_targets', 'kv_state'], 'readwrite');
   for (const target of seeds) {
-    await tx.store.put(target);
+    await tx.objectStore('scan_targets').put(target);
   }
+  await tx.objectStore('kv_state').put({ key: KEYWORD_SORT_KV_KEY, value: true, updated_at: nowUtcIso() });
   await tx.done;
   return seeds;
+}
+
+function usesOnlyRelevancy(target: ScanTarget): boolean {
+  const active = target.sort_strategies.filter((s) => s.enabled && s.weight > 0);
+  return active.length === 1 && active[0]!.mode === 'relevancy';
+}
+
+/**
+ * Keyword targets stored before 1.6.0 carry the old default, relevancy alone. They change once, so a person who later picks
+ * relevancy keeps it. A round in progress finishes with the sort it started with.
+ */
+async function switchKeywordTargetsToNewestOnce(): Promise<void> {
+  const db = await getDb();
+  if (await db.get('kv_state', KEYWORD_SORT_KV_KEY)) return;
+  if ((await getRuntimeState()).active_run_id) return;
+
+  const tx = db.transaction(['scan_targets', 'kv_state'], 'readwrite');
+  const store = tx.objectStore('scan_targets');
+  if (!(await tx.objectStore('kv_state').get(KEYWORD_SORT_KV_KEY))) {
+    for (const stored of await store.getAll()) {
+      const target = ScanTargetSchema.parse(stored);
+      if (target.source_type !== 'search' || !usesOnlyRelevancy(target)) continue;
+      await store.put({ ...target, sort_strategies: defaultSortStrategies('search'), next_page: target.start_page });
+    }
+    await tx.objectStore('kv_state').put({ key: KEYWORD_SORT_KV_KEY, value: true, updated_at: nowUtcIso() });
+  }
+  await tx.done;
 }
 
 export async function getAllScanTargets(): Promise<ScanTarget[]> {
@@ -220,6 +250,11 @@ export async function getAllScanTargets(): Promise<ScanTarget[]> {
         b.priority - a.priority ||
         a.name.localeCompare(b.name)
     );
+}
+
+function scanSource(target: ScanTarget): string {
+  const sorts = target.sort_strategies.filter((s) => s.enabled && s.weight > 0).map((s) => `${s.mode}:${s.weight}`);
+  return [target.category_url, ...sorts.sort()].join(' ');
 }
 
 export async function upsertScanTarget(target: ScanTargetInput): Promise<ScanTarget> {
@@ -254,6 +289,8 @@ export async function upsertScanTarget(target: ScanTargetInput): Promise<ScanTar
     max_pages: resolvedPages,
   };
   const validated = ScanTargetSchema.parse(normalizedInput);
+  // Page N of one sort or address says nothing about page N of another, so the checkpoint does not carry over.
+  if (existing && scanSource(existing) !== scanSource(validated)) validated.next_page = validated.start_page;
   await db.put('scan_targets', validated);
   return validated;
 }

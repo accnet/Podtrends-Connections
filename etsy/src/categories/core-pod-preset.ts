@@ -1,5 +1,5 @@
 import { ScanTargetSchema, type CollectorSettings, type ScanTarget } from '../types/schemas';
-import { buildDefaultScanTargets, createDefaultSortStrategies } from './default-targets';
+import { buildDefaultScanTargets, defaultSortStrategies } from './default-targets';
 
 interface CoreTarget {
   id: string;
@@ -70,7 +70,7 @@ export function buildCorePodTargets(current: ScanTarget[]): ScanTarget[] {
       configured_max_pages: spec.pages,
       season_start: spec.season?.start ?? null,
       season_end: spec.season?.end ?? null,
-      sort_strategies: createDefaultSortStrategies(100, 0),
+      sort_strategies: defaultSortStrategies('search'),
     });
   });
 

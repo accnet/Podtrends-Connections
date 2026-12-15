@@ -63,8 +63,8 @@ dist/
   chrome/                                         # Chrome / Chromium unpacked extension
   firefox/                                        # Firefox / Firefox ESR development build
   packages/
-    etsy-ads-collector-chrome-v1.5.0.zip
-    etsy-ads-collector-firefox-v1.5.0.zip
+    etsy-ads-collector-chrome-v1.6.0.zip
+    etsy-ads-collector-firefox-v1.6.0.zip
 ```
 
 ---

@@ -7,11 +7,7 @@ import {
   type TargetGroup,
 } from '../types/schemas';
 
-/**
- * Default Sort Strategies (Section 6):
- * Relevancy is the default active sort (`100%`).
- * Most Recent (`mostRecentWeight`) is optional and disabled by default unless explicitly enabled.
- */
+/** Sort strategies from two weights. Which weights a new target starts with is decided by `defaultSortWeights`. */
 export function createDefaultSortStrategies(
   relevancyWeight = 100,
   mostRecentWeight = 0
@@ -23,6 +19,21 @@ export function createDefaultSortStrategies(
     { mode: 'lowest_price', weight: 0, enabled: false },
     { mode: 'highest_price', weight: 0, enabled: false },
   ];
+}
+
+export interface SortWeights {
+  relevancy: number;
+  mostRecent: number;
+}
+
+/** A keyword search starts with the newest listings; a category page keeps Etsy's own order. */
+export function defaultSortWeights(sourceType: SourceType): SortWeights {
+  return sourceType === 'search' ? { relevancy: 0, mostRecent: 100 } : { relevancy: 100, mostRecent: 0 };
+}
+
+export function defaultSortStrategies(sourceType: SourceType): SortStrategyConfig[] {
+  const { relevancy, mostRecent } = defaultSortWeights(sourceType);
+  return createDefaultSortStrategies(relevancy, mostRecent);
 }
 
 export interface SeedDefinition {
@@ -47,7 +58,7 @@ export interface SeedDefinition {
  * Section 3 & 4: Curated 19 Core Print-on-Demand (POD) Targets across 4 Priority Groups.
  *
  * Design & Overlap Rules:
- * - Default `max_pages = 250`, `scan_mode = 'deep_scan'`, primary sort = `relevancy`.
+ * - Default `max_pages = 250`, `scan_mode = 'deep_scan'`, sort = newest first for keyword searches, `relevancy` for categories.
  * - 10 high-signal leaf POD targets are ENABLED by default so Deep Scan immediately focuses on core POD niches.
  * - 9 broad umbrella parents (`Clothing`, `Drinkware`, `Wall Art`) and secondary/seasonal targets
  *   (`Tank Tops`, `Pillows`, `Ornaments`, `Hats`, `Canvas Prints`, `Greeting Cards`) are DISABLED by default
@@ -439,7 +450,7 @@ export function buildDefaultScanTargets(): ScanTarget[] {
       enabled: enabled_by_default,
       start_page: 1,
       configured_max_pages: seed.max_pages,
-      sort_strategies: createDefaultSortStrategies(100, 0),
+      sort_strategies: defaultSortStrategies(seed.source_type),
     });
   });
 }

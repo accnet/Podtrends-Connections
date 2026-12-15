@@ -106,6 +106,13 @@ export function parseEtsyUrl(rawUrl: string): {
   };
 }
 
+/** The sort a pasted address asks for with `order=`, or null when it names none. */
+export function sortModeInUrl(rawUrl: string): SortMode | null {
+  if (!URL.canParse(rawUrl)) return null;
+  const order = new URL(rawUrl).searchParams.get('order')?.toLowerCase() ?? '';
+  return Object.hasOwn(REVERSE_SORT_MAP, order) ? REVERSE_SORT_MAP[order]! : null;
+}
+
 /**
  * Extracts numeric Etsy listing ID from a listing URL, e.g.
  * https://www.etsy.com/listing/1684920312/vintage-cat-tshirt?click_key=...

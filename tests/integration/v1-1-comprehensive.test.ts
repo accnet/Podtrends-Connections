@@ -431,7 +431,7 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
   });
 
   it('Scenario 15 & 16: Manual Pause/Resume and Manual Stop (OPERATOR_STOPPED + intentional tab close without false error)', async () => {
-    await enableSingleTarget('clothing-mens', { configured_max_pages: 3, max_pages: 3 });
+    await enableSingleTarget('clothing-sweatshirts', { configured_max_pages: 3, max_pages: 3 });
     const adapter = new MockBrowserAdapter();
     const engine = new ScanEngine(adapter);
     engine.setSimulationPageProvider((_url, task) =>
@@ -470,7 +470,7 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
       min_delay_between_pages_ms: 1000,
       max_delay_between_pages_ms: 1500,
     });
-    await enableSingleTarget('clothing-womens', { configured_max_pages: 1, max_pages: 1 });
+    await enableSingleTarget('clothing', { configured_max_pages: 1, max_pages: 1 });
 
     let navAttempts = 0;
     class FlakyTabAdapter extends MockBrowserAdapter {
@@ -489,9 +489,9 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
       override async sendTabMessage<_TReq, TRes>(): Promise<TRes> {
         const doc = parseDoc(buildStandardSearchFixtureHtml(1, 3400000000, 16, 16, false));
         const res = extractAdsFromDocument(doc, {
-          pageUrl: 'https://www.etsy.com/c/clothing/womens-clothing?page=1',
-          categoryId: 'clothing-womens',
-          categoryName: "Women's Clothing",
+          pageUrl: 'https://www.etsy.com/c/clothing?page=1',
+          categoryId: 'clothing',
+          categoryName: 'Clothing',
           market: 'US',
           runId: 'r_tab',
           taskId: 't_tab',
@@ -807,6 +807,8 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
         raw_observations: 512,
         raw_ads: 512,
         daily_unique_ads: 264,
+        daily_unique_with_image: 264,
+        image_coverage: 1,
         new_master_listings: 264,
         new_listings: 264,
         existing_master_listings: 0,
@@ -824,6 +826,7 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
         skipped_tasks: 1409,
         ads_per_valid_page: 512 / 65,
         ads_per_page: 512 / 65,
+        unique_ads_per_valid_page: 264 / 65,
         unique_yield_per_attempt: 264 / 65,
         hourly_observations: new Array<number>(24).fill(0),
         hourly_unique_ads: new Array<number>(24).fill(0),
@@ -983,14 +986,15 @@ describe('Etsy Ads Collector V1.1 — All 25 Mandatory Verification Scenarios (S
     }
     v1Db.close();
 
-    // Open V2 database via getDb() -> automatically upgrades V1 -> V2 and backfills rollups & metadata!
-    const v2Db = await getDb();
-    expect(v2Db.version).toBe(2);
-    expect(v2Db.objectStoreNames.contains('scan_jobs')).toBe(true);
-    expect(v2Db.objectStoreNames.contains('daily_rollups')).toBe(true);
-    expect(v2Db.objectStoreNames.contains('run_unique_index')).toBe(true);
+    // Open V3 database via getDb() -> automatically upgrades V1 -> V2 -> V3 and backfills rollups & image/checkpoint metadata!
+    const v3Db = await getDb();
+    expect(v3Db.version).toBe(3);
+    expect(v3Db.objectStoreNames.contains('scan_jobs')).toBe(true);
+    expect(v3Db.objectStoreNames.contains('daily_rollups')).toBe(true);
+    expect(v3Db.objectStoreNames.contains('run_unique_index')).toBe(true);
+    expect(v3Db.objectStoreNames.contains('page_scans')).toBe(true);
 
-    const backupMeta = await v2Db.get('kv_state', 'v1_migration_backup_meta');
+    const backupMeta = await v3Db.get('kv_state', 'v1_migration_backup_meta');
     expect(backupMeta).toBeTruthy();
 
     const migratedTarget = (await getAllScanTargets()).find((t) => t.id === 'clothing-tshirts')!;

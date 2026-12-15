@@ -4,16 +4,20 @@ import {
   extractListingIdFromUrl,
   parseEtsyUrl,
 } from '../../src/categories/url-builder';
-import { buildDefaultScanTargets } from '../../src/categories/default-targets';
+import {
+  buildDefaultScanTargets,
+  detectEnabledOverlapAdvisories,
+} from '../../src/categories/default-targets';
 import { resetDatabaseForTesting } from '../../src/storage/db';
 import {
   deleteScanTarget,
   ensureSeedScanTargets,
   importScanTargets,
+  restoreDefaultScanTargets,
   upsertScanTarget,
 } from '../../src/storage/repositories';
 
-describe('Etsy URL Builder, Sort Parser & Category Management', () => {
+describe('Etsy URL Builder, Sort Parser & Curated POD Category Management', () => {
   beforeEach(async () => {
     await resetDatabaseForTesting();
   });
@@ -41,7 +45,9 @@ describe('Etsy URL Builder, Sort Parser & Category Management', () => {
     });
 
     expect(
-      parseEtsyUrl(buildEtsyScanUrl('https://www.etsy.com/market/funny_cat_shirt', 'top_reviews', 4))
+      parseEtsyUrl(
+        buildEtsyScanUrl('https://www.etsy.com/market/funny_cat_shirt', 'top_reviews', 4)
+      )
     ).toMatchObject({
       sourceType: 'market',
       sortMode: 'top_reviews',
@@ -65,37 +71,52 @@ describe('Etsy URL Builder, Sort Parser & Category Management', () => {
     expect(extractListingIdFromUrl('https://www.etsy.com/shop/MyShop')).toBeNull();
   });
 
-  it('seeds all 21 priority POD scan targets across 5 parent categories and supports CRUD + import', async () => {
+  it('seeds all 19 curated POD scan targets across 4 priority groups (10 core leaf enabled at 250 pages, 9 umbrella/secondary disabled), detects overlap, and supports CRUD + restore', async () => {
     const seeds = await ensureSeedScanTargets();
-    expect(seeds).toHaveLength(21);
+    expect(seeds).toHaveLength(19);
 
     const groups = new Set(seeds.map((s) => s.parent_category));
     expect(groups).toEqual(
-      new Set([
-        'Clothing',
-        'Home & Living',
-        'Accessories',
-        'Art & Collectibles',
-        'Paper & Party Supplies',
-      ])
+      new Set(['Clothing', 'Home & Living', 'Accessories', 'Art & Other POD'])
     );
 
-    // Default sort weights: Relevancy 70%, Most Recent 30%
+    const enabledByDefault = seeds.filter((s) => s.enabled);
+    expect(enabledByDefault).toHaveLength(10);
+    expect(seeds.every((s) => s.configured_max_pages === 250)).toBe(true);
+    expect(seeds.every((s) => s.scan_mode === 'deep_scan')).toBe(true);
+
+    // Default sort weights: Relevancy 100%, Most Recent 0% (optional)
     const tshirts = seeds.find((s) => s.id === 'clothing-tshirts')!;
-    expect(tshirts.sort_strategies.find((st) => st.mode === 'relevancy')?.weight).toBe(70);
-    expect(tshirts.sort_strategies.find((st) => st.mode === 'most_recent')?.weight).toBe(30);
+    expect(tshirts.sort_strategies.find((st) => st.mode === 'relevancy')?.weight).toBe(100);
+    expect(tshirts.sort_strategies.find((st) => st.mode === 'most_recent')?.weight).toBe(0);
+
+    // No overlap advisories when umbrella parents are disabled by default
+    expect(detectEnabledOverlapAdvisories(seeds)).toHaveLength(0);
+
+    // Enabling umbrella parent `Clothing` alongside `T-shirts`, `Sweatshirts`, `Hoodies` triggers overlap advisory
+    const withUmbrellaEnabled = seeds.map((s) =>
+      s.id === 'clothing' ? { ...s, enabled: true } : s
+    );
+    const advisories = detectEnabledOverlapAdvisories(withUmbrellaEnabled);
+    expect(advisories).toHaveLength(1);
+    expect(advisories[0]?.parentId).toBe('clothing');
+    expect(advisories[0]?.enabledChildren).toContain('T-shirts');
 
     // Update & delete
-    await upsertScanTarget({ ...tshirts, max_pages: 12 });
+    await upsertScanTarget({ ...tshirts, max_pages: 12, configured_max_pages: 12 });
     const afterUpdate = await ensureSeedScanTargets();
-    expect(afterUpdate.find((s) => s.id === 'clothing-tshirts')?.max_pages).toBe(12);
+    expect(afterUpdate.find((s) => s.id === 'clothing-tshirts')?.configured_max_pages).toBe(12);
 
     await deleteScanTarget('paper-greeting-cards');
-    expect(await ensureSeedScanTargets()).toHaveLength(20);
+    expect(await ensureSeedScanTargets()).toHaveLength(18);
 
-    // Re-import full 21 targets
+    // Re-import / restore full 19 targets
     const res = await importScanTargets(buildDefaultScanTargets(), true);
-    expect(res.imported).toBe(21);
+    expect(res.imported).toBe(19);
     expect(res.errors).toHaveLength(0);
+
+    const restored = await restoreDefaultScanTargets();
+    expect(restored).toHaveLength(19);
+    expect(restored.find((s) => s.id === 'clothing-tshirts')?.configured_max_pages).toBe(250);
   });
 });

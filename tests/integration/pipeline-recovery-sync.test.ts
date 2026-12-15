@@ -53,6 +53,11 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
       backend_api_token: 'secret_collector_token_123',
       daily_unique_ads_target: 5000,
       daily_page_budget: 25,
+      adaptive_discovery_enabled: true,
+      enable_most_recent_sort: true,
+      default_relevancy_weight: 70,
+      default_most_recent_weight: 30,
+      sort_allocation_mode: 'page_budget_split',
       adaptive_min_sample_pages: 4,
       sync_batch_size: 20,
     });
@@ -127,9 +132,9 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
     expect(stats.raw_observations).toBe(160);
     expect(stats.daily_unique_ads).toBeGreaterThanOrEqual(112);
 
-    // === CSV / JSON / Diagnostics / ZIP Export Verification (7 files in V1.1) ===
+    // === CSV / JSON / Diagnostics / ZIP Export Verification (9 files in V1.2) ===
     const artifacts = await buildExportArtifacts(reportDate);
-    expect(Object.keys(artifacts.files)).toHaveLength(7);
+    expect(Object.keys(artifacts.files)).toHaveLength(9);
     const zipBytes = await buildZipExportBytes(artifacts);
     const zipBlob = await buildZipExportBlob(artifacts);
     expect(zipBlob.size).toBeGreaterThan(200);

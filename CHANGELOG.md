@@ -2,6 +2,43 @@
 
 All notable changes to the **Etsy Ads Collector** browser extension and Merch Research backend contract are documented in this file.
 
+## [1.2.0] — 2026-12-15
+
+### Summary
+Collection Optimization, Passive Card Image Extraction, IndexedDB v3 (`page_scans` store), Curated 19 POD Target Catalog, 250-Page Sequential Deep Scan Engine, and 3-Tier Safe Reset & Maintenance release (`feature/etsy-collector-deep-scan`). Prepares clean schema-versioned data (`SCHEMA_VERSION = 2`) for Merch Research Collector Connection handoff while preserving 100% backward compatibility with V1.0 and V1.1 local databases.
+
+### Added
+- **Curated 19 POD Default Scan Targets (`src/categories/default-targets.ts`)**:
+  - Replaced the previous 21 targets with 19 curated Print-on-Demand targets across 4 priority groups (`Clothing`: Clothing, T-shirts, Sweatshirts, Hoodies, Tank Tops; `Home & Living`: Mugs, Drinkware, Tumblers, Blankets, Pillows, Ornaments; `Accessories`: Tote Bags, Hats, Phone Cases; `Art & Other POD`: Posters, Canvas Prints, Wall Art, Stickers, Greeting Cards) plus `Custom Targets`.
+  - Enabled 10 high-signal non-overlapping leaf POD targets by default (`configured_max_pages = 250`, `scan_mode = 'deep_scan'`, `Relevancy 100%`) and kept 9 broad umbrella/secondary targets disabled by default.
+  - Added live **Parent-Child Ad Auction Overlap Detection** (`detectEnabledOverlapAdvisories`) warning operators whenever an umbrella category (`Clothing`, `Drinkware`, `Wall Art`) is enabled alongside its child targets.
+- **250-Page Sequential Deep Scan Strategy & Per-Target Checkpoints (`src/engine/scheduler.ts`, `src/engine/scan-engine.ts`)**:
+  - Added `'deep_scan'` as the default collection strategy: traverses each target sequentially across pages `1..250`, seeding only Job 1's initial page task and activating Target 2 only when Target 1 completes or hits pagination end.
+  - Eliminated upfront 250-page budget subtraction starvation so downstream targets run dynamically within `daily_page_budget`.
+  - Guaranteed `Adaptive Discovery` (`max_pages_cap = 25`) never truncates `deep_scan` or `tracking` targets.
+  - Added per-target checkpoint persistence (`current_page`, `last_successful_page`, `next_page`, `last_status`, `last_stop_reason`, `image_coverage`) with automatic resume across sessions and browser restarts.
+- **Passive Card Image URL & Price Metadata Extraction (`src/extractor/image-extractor.ts`, `src/extractor/strategies.ts`)**:
+  - Extracts verified product image URLs directly from confirmed ad cards (`<picture><source>`, `srcset`, `data-srcset`, `currentSrc`, `src`, lazy attributes, card-scoped JSON-LD) without visiting listing detail pages, downloading binaries, or fabricating unverified CDN URLs.
+  - Strictly excludes shop/user avatars (`/iusa_`, `/isla_`, `.v2-listing-card__shop`, `.shop-name`), Etsy logos, SVGs, placeholders, skeletons, `<= 32px` pixels, unsafe URL schemes (`data:`, `javascript:`, `blob:`, `file:`), and adjacent organic cards.
+  - Captures `price`, `original_price`, `currency`, `discount`, and tags records with `metadata_source: 'captured_card'` so official Etsy Bulk API v3 data on Merch Research is never overwritten by stale card text.
+  - Added `mergeListingImageMetadata()` in `src/pipeline/deduplicator.ts` ensuring valid `primary_image_url` values are never overwritten by `null` or placeholders.
+- **IndexedDB v3 (`page_scans` Store) & Non-Destructive V1/V2 → V3 Migration (`src/storage/db.ts`)**:
+  - Added first-class `page_scans` object store (`by_session_id`, `by_target_id`, `by_report_date`) recording `page_scan_id`, `session_id`, `target_id`, `category`, `keyword`, `sort_mode`, `market`, `page_number`, `scanned_at`, `result`, `outcome`, `ads_count`, and `organic_count` on every scanned page.
+  - Added `daily_unique_with_image`, `image_coverage`, and `unique_ads_per_valid_page` rollups.
+- **3-Tier Safe Reset & Maintenance (`src/storage/reset-manager.ts`, `Settings → 10. Advanced`)**:
+  - Implemented **A. Reset Settings** (plus independent **Restore Default Targets**), **B. Clear Collection Data**, and **C. Factory Reset**.
+  - Enforces a 14-step safe shutdown sequence: pre-flight deletion count preview, unsynced observation count warning, 1-click Backup ZIP export, explicit confirmation, scheduler alarm teardown, scan & sync worker quiescing, background scan tab closure, safe IndexedDB connection release (`onblocked` handling), crash-recovery journal (`etsy_ads_collector_reset_journal`), and strict preservation of active CAPTCHA / HTTP 403 / 429 safety locks (`safety_lock_active`).
+  - Never modifies browser cookies, Etsy login sessions, browser history, or already-synced Merch Research backend records.
+- **Export Schema v2 (`src/pipeline/exporter.ts`)**:
+  - Upgraded ZIP/CSV export to 9 files including `*_listings.csv` (with `primary_image_url`, JSON-serialized CSV-escaped `image_urls`, `image_count`, `image_observed_at`), `*_observations.csv`, `*_page_scans.csv`, `*_sessions.csv`, `*_manifest.json` (with `image_coverage` and `dataset_descriptions`), and token-redacted `*_diagnostics.json`.
+
+### Changed
+- **Operational Defaults**: Default sort is now `Relevancy (100%)` with `Most Recent` optional (`enable_most_recent_sort = false`). `Automatic Collection` (`schedule_mode = 'manual'`) and `Automatic Sync` (`auto_sync_enabled = false`) default to OFF.
+- **UI/UX Refinements**:
+  - `Scan Targets`: 5 POD groups (`Clothing`, `Home & Living`, `Accessories`, `Art & Other POD`, `Custom Targets`), `Set 250 Pages`, `Start Selected`, `Move Up`/`Move Down` scan-order controls, `Restore Default Targets`, `Current Page` checkpoint column, and `Image Coverage` column.
+  - `Collected Ads`: 11-column inspection table with safe lazy-loaded thumbnails (`loading="lazy"`), filters for `Session`, `Date`, `Missing Images`, and `Newly Discovered`, 1-click `Copy ID` / `Copy Image URL`, and a `Captured Listing Metadata` inspector modal.
+  - `Overview` & `Popup`: Active target page progress (`Page X / 250`) + session progress, `Image Coverage` KPI, `Expected Max Raw Ads` / `Remaining Budget` / `Remaining Target` strip, and minimal Popup actions (no Factory Reset in Popup).
+
 ## [1.1.0] — 2026-12-15
 
 ### Summary

@@ -1,0 +1,333 @@
+{
+  "extension_name": "Etsy Ads Collector",
+  "extension_version": "1.2.0",
+  "extractor_version": "1.2.0",
+  "payload_schema_version": 2,
+  "indexeddb_name": "etsy_ads_collector_db",
+  "indexeddb_version": 3,
+  "collector_type": "etsy_ads_browser_extension",
+  "git_branch": "feature/etsy-collector-deep-scan",
+  "browser_compatibility": {
+    "chrome": {
+      "manifest_version": 3,
+      "background_runtime": "service_worker",
+      "build_target": "dist/chrome",
+      "package_artifact": "dist/packages/etsy-ads-collector-chrome-v1.2.0.zip",
+      "build_verified": true
+    },
+    "chromium": {
+      "manifest_version": 3,
+      "background_runtime": "service_worker",
+      "build_target": "dist/chrome",
+      "build_verified": true
+    },
+    "firefox": {
+      "manifest_version": 2,
+      "background_runtime": "background_scripts",
+      "gecko_addon_id": "etsy-ads-collector@merchresearch.local",
+      "gecko_min_version": "109.0",
+      "build_target": "dist/firefox",
+      "package_artifact": "dist/packages/etsy-ads-collector-firefox-v1.2.0.zip",
+      "build_verified": true
+    },
+    "operating_systems": {
+      "linux": "Primary operating environment (WSL2 Ubuntu Node/Vitest/WXT build & scale benchmark verified)",
+      "windows": "Secondary operating environment (Windows 10/11 headless Chrome CDP UI & extension bundle verified)"
+    }
+  },
+  "curated_pod_targets": {
+    "total_default_targets": 19,
+    "default_enabled_leaf_targets": 10,
+    "default_disabled_umbrella_or_secondary_targets": 9,
+    "default_strategy": "deep_scan",
+    "default_configured_max_pages": 250,
+    "default_sort_mode": "relevancy",
+    "most_recent_sort_default_enabled": false,
+    "adaptive_discovery_default_enabled": false,
+    "groups": [
+      "Clothing",
+      "Home & Living",
+      "Accessories",
+      "Art & Other POD",
+      "Custom Targets"
+    ]
+  },
+  "database_stores": [
+    {
+      "store": "master_listings",
+      "primary_key": "listing_id",
+      "indexes": ["by_last_seen_at", "by_sync_status", "by_first_report_date"],
+      "description": "Deduplicated master advertised listings with verified passive card metadata and image URLs"
+    },
+    {
+      "store": "page_scans",
+      "primary_key": "page_scan_id",
+      "indexes": ["by_session_id", "by_target_id", "by_report_date"],
+      "description": "First-class page scan audit records with page identity verification, outcome, ads_count, and organic_count"
+    },
+    {
+      "store": "ad_observations",
+      "primary_key": "idempotency_key",
+      "indexes": ["by_report_date", "by_listing_id", "by_sync_status", "by_category_id", "by_run_id"],
+      "description": "Append-only advertised listing slot observations (never stores organic listings)"
+    },
+    {
+      "store": "daily_unique_listings",
+      "primary_key": "key",
+      "key_format": "${report_date}:${listing_id}",
+      "indexes": ["by_report_date", "by_listing_id"],
+      "description": "Exact distinct listing_id index per reporting day in reporting_timezone"
+    },
+    {
+      "store": "daily_rollups",
+      "primary_key": "report_date",
+      "indexes": [],
+      "description": "O(1) pre-aggregated daily metrics including daily_unique_with_image and hourly histograms"
+    },
+    {
+      "store": "run_unique_index",
+      "primary_key": "key",
+      "key_format": "${run_id}:${listing_id}",
+      "indexes": ["by_run_id"],
+      "description": "Per-session distinct listing index separating Session Unique Ads from Daily New Additions"
+    },
+    {
+      "store": "scan_targets",
+      "primary_key": "id",
+      "indexes": ["by_scan_mode", "by_priority"],
+      "description": "Configured POD and custom targets with 250-page checkpoints, overlap metadata, and image coverage"
+    },
+    {
+      "store": "scan_runs",
+      "primary_key": "run_id",
+      "indexes": ["by_report_date", "by_status"],
+      "description": "Collection session summaries (session_id aliases run_id)"
+    },
+    {
+      "store": "scan_jobs",
+      "primary_key": "job_id",
+      "indexes": ["by_run_id", "by_status"],
+      "description": "Sequential lazy parent jobs per target + sort_mode + session"
+    },
+    {
+      "store": "scan_tasks",
+      "primary_key": "task_id",
+      "indexes": ["by_status", "by_run_id", "by_dedupe_signature", "by_job_id"],
+      "description": "Lazy per-page execution tasks with PageDiagnostics and explicit SkipReason"
+    },
+    {
+      "store": "sync_queue",
+      "primary_key": "batch_id",
+      "indexes": ["by_status", "by_next_retry_at"],
+      "description": "Durable outbox batches for Merch Research Collector Connection uploads"
+    },
+    {
+      "store": "error_logs",
+      "primary_key": "id",
+      "auto_increment": true,
+      "indexes": ["by_level", "by_timestamp"],
+      "description": "Token-redacted operational, extraction, and safety event logs"
+    },
+    {
+      "store": "kv_state",
+      "primary_key": "key",
+      "indexes": [],
+      "description": "Singleton key-value store for collector_settings, engine_runtime_state, and migration metadata"
+    }
+  ],
+  "schemas": {
+    "session_schema": {
+      "run_id": "string (primary key, aliased as session_id in exports)",
+      "round_number": "integer >= 1",
+      "scan_mode": "'deep_scan' | 'discovery' | 'tracking' | 'mixed'",
+      "trigger": "'manual' | 'scheduled' | 'continuous' | 'recovery'",
+      "status": "'running' | 'paused' | 'safety_paused' | 'stopping' | 'completed' | 'partially_completed' | 'stopped' | 'failed'",
+      "completion_reason": "'COMPLETED_AS_PLANNED' | 'COMPLETED_DAILY_TARGET_REACHED' | 'COMPLETED_PAGE_BUDGET_REACHED' | 'COMPLETED_PAGINATION_END' | 'PARTIALLY_COMPLETED' | 'STOPPED_BY_OPERATOR' | 'STOPPED_ACCESS_RESTRICTED' | 'FAILED' | null",
+      "report_date": "YYYY-MM-DD (in reporting_timezone, default Asia/Ho_Chi_Minh)",
+      "started_at": "ISO-8601 UTC datetime",
+      "ended_at": "ISO-8601 UTC datetime | null",
+      "duration_ms": "number >= 0",
+      "planned_targets": "integer >= 0",
+      "completed_targets": "integer >= 0",
+      "planned_pages": "integer >= 0",
+      "attempted_pages": "integer >= 0",
+      "valid_pages": "integer >= 0",
+      "pages_with_ads": "integer >= 0",
+      "zero_ads_pages": "integer >= 0",
+      "skipped_pages": "integer >= 0",
+      "restricted_pages": "integer >= 0",
+      "error_pages": "integer >= 0",
+      "raw_ads_found": "integer >= 0",
+      "round_unique_ads": "integer >= 0",
+      "daily_new_additions": "integer >= 0",
+      "new_listings_found": "integer >= 0",
+      "images_captured_count": "integer >= 0",
+      "stop_reason": "string | null"
+    },
+    "listing_schema": {
+      "listing_id": "numeric string (primary key, never cast to number)",
+      "listing_url": "https URL",
+      "title": "string | null",
+      "shop_id": "string | null",
+      "shop_name": "string | null",
+      "price": "string | null",
+      "original_price": "string | null",
+      "currency": "string | null",
+      "discount": "string | null",
+      "price_text": "string | null",
+      "primary_image_url": "https/http verified product image URL | null",
+      "image_urls": "string[] (deduplicated verified card product image URLs, max 12)",
+      "image_width": "integer > 32 | null",
+      "image_height": "integer > 32 | null",
+      "image_source": "'srcset' | 'picture_source' | 'current_src' | 'img_src' | 'lazy_attr' | 'structured_data' | null",
+      "image_observed_at": "ISO-8601 UTC datetime | null",
+      "last_evidence": "'visible_ad_label' | 'screen_reader_ad_label' | 'aria_ad_badge' | 'data_ad_attribute' | 'logging_ad_url' | null",
+      "metadata_source": "'captured_card' | 'official_api'",
+      "first_seen_at": "ISO-8601 UTC datetime",
+      "last_seen_at": "ISO-8601 UTC datetime",
+      "first_report_date": "YYYY-MM-DD",
+      "last_report_date": "YYYY-MM-DD",
+      "first_session_id": "string | null",
+      "last_session_id": "string | null",
+      "observed_count": "integer >= 1",
+      "observed_days_count": "integer >= 1",
+      "categories": "string[]",
+      "category_names": "string[]",
+      "sort_modes": "SortMode[]",
+      "sync_status": "'local_only' | 'ready_to_sync' | 'queued' | 'uploading' | 'synced' | 'failed' | 'retry_scheduled'"
+    },
+    "image_schema": {
+      "primary_image_url": "string | null (highest-resolution verified product image URL observed on card)",
+      "image_urls": "string[] (deduplicated array; single-element array when card exposes one image)",
+      "image_width": "integer | null",
+      "image_height": "integer | null",
+      "image_source": "'srcset' | 'picture_source' | 'current_src' | 'img_src' | 'lazy_attr' | 'structured_data' | null",
+      "image_observed_at": "ISO-8601 UTC datetime | null",
+      "update_rules": [
+        "Never visit listing detail pages to fetch images",
+        "Never download image binaries into IndexedDB",
+        "Never mutate or fabricate unverified CDN URLs",
+        "Never overwrite an existing valid primary_image_url with null or a placeholder",
+        "Reject shop avatars (/iusa_, /isla_, .v2-listing-card__shop), SVGs, skeletons, <=32px tracking pixels, and unsafe schemes (data:, javascript:, blob:, file:)"
+      ]
+    },
+    "page_scan_schema": {
+      "page_scan_id": "string (${session_id}:${task_id})",
+      "session_id": "string",
+      "task_id": "string",
+      "target_id": "string",
+      "category": "string",
+      "source_type": "'category' | 'subcategory' | 'search' | 'market'",
+      "keyword": "string | null",
+      "sort_mode": "'relevancy' | 'most_recent' | 'top_reviews' | 'lowest_price' | 'highest_price'",
+      "market": "string (default 'US')",
+      "page_number": "integer (1..250)",
+      "detected_page": "integer | null",
+      "scanned_at": "ISO-8601 UTC datetime",
+      "report_date": "YYYY-MM-DD",
+      "result": "'ok' | 'zero_ads' | 'incomplete' | 'error' | 'invalid_page' | 'network_error' | 'restricted' | 'captcha'",
+      "outcome": "'SUCCESS_WITH_ADS' | 'SUCCESS_ZERO_ADS' | 'INVALID_PAGE' | 'INCOMPLETE_RENDER' | 'EXTRACTOR_ERROR' | 'NETWORK_ERROR' | 'ACCESS_RESTRICTED' | 'CAPTCHA_DETECTED'",
+      "ads_count": "integer >= 0",
+      "organic_count": "integer >= 0"
+    },
+    "observation_schema": {
+      "schema_version": 2,
+      "idempotency_key": "string (${run_id}:${task_id}:${listing_id}:${position})",
+      "observation_id": "string",
+      "page_scan_id": "string",
+      "session_id": "string",
+      "listing_id": "numeric string",
+      "listing_url": "https URL",
+      "source_type": "'category' | 'subcategory' | 'search' | 'market'",
+      "category_id": "string",
+      "category_name": "string",
+      "source_url": "string",
+      "sort_mode": "SortMode",
+      "page_number": "integer >= 1",
+      "position": "integer >= 1",
+      "ad_position": "integer >= 1",
+      "is_ad": true,
+      "ad_detection_evidence": "'visible_ad_label' | 'screen_reader_ad_label' | 'aria_ad_badge' | 'data_ad_attribute' | 'logging_ad_url'",
+      "evidence": "'visible_ad_label' | 'screen_reader_ad_label' | 'aria_ad_badge' | 'data_ad_attribute' | 'logging_ad_url'",
+      "observed_at": "ISO-8601 UTC datetime",
+      "report_date": "YYYY-MM-DD",
+      "report_hour": "integer 0..23",
+      "market": "string",
+      "run_id": "string",
+      "task_id": "string",
+      "collector_id": "string",
+      "extractor_version": "1.2.0",
+      "sync_status": "SyncStatus"
+    },
+    "export_manifest_schema": {
+      "schema_version": 2,
+      "extension_version": "1.2.0",
+      "extractor_version": "1.2.0",
+      "collector_type": "etsy_ads_browser_extension",
+      "collector_id": "string",
+      "collector_name": "string",
+      "market": "string",
+      "reporting_timezone": "string",
+      "report_date_range": { "start_date": "YYYY-MM-DD", "end_date": "YYYY-MM-DD" },
+      "session_ids": "string[]",
+      "latest_session_id": "string | null",
+      "exported_at": "ISO-8601 UTC datetime",
+      "image_coverage": {
+        "listings_with_image": "integer >= 0",
+        "total_unique_listings": "integer >= 0",
+        "coverage_ratio": "number 0..1",
+        "coverage_pct": "number 0..100"
+      },
+      "file_counts": {
+        "listings": "integer",
+        "observations": "integer",
+        "page_scans": "integer",
+        "sessions": "integer",
+        "runs": "integer",
+        "categories": "integer",
+        "errors": "integer"
+      },
+      "dataset_descriptions": "Record<string, string>"
+    }
+  },
+  "connection_capabilities": {
+    "default_mode": "local_only",
+    "default_sync_trigger_when_connected": "manual",
+    "automatic_collection_default": false,
+    "automatic_sync_default": false,
+    "stores_etsy_api_keys_in_extension": false,
+    "calls_etsy_bulk_api_from_extension": false,
+    "supported_sync_states": [
+      "local_only",
+      "ready_to_sync",
+      "queued",
+      "uploading",
+      "synced",
+      "retry_scheduled",
+      "failed"
+    ],
+    "draft_rest_endpoints": [
+      "POST /api/collectors/etsy/ads/observations/batch",
+      "POST /api/collectors/etsy/ads/runs/report",
+      "POST /api/collectors/etsy/ads/heartbeat"
+    ],
+    "offline_export_formats": ["zip", "csv", "json"],
+    "reset_tiers": ["reset_settings", "clear_collection_data", "factory_reset"]
+  },
+  "verified_functionality": [
+    "Curated 19 POD default targets across 4 groups (10 leaf targets enabled at 250 pages, 9 umbrella/secondary disabled + overlap detection)",
+    "Sequential 250-page Deep Scan simulation (4,000 raw observations, zero Adaptive Discovery truncation, per-page checkpoints & resume)",
+    "Ads-only multi-strategy card extraction across /search and /c/ DOM variants with 0% false positives on organic cards",
+    "Passive card image extraction across picture/source, srcset, currentSrc, src, and lazy attributes with strict avatar/placeholder/scheme filtering",
+    "Non-destructive image merge (never overwrites valid primary_image_url with null; protects official_api metadata)",
+    "IndexedDB v3 with page_scans store, O(1) daily rollups, and non-destructive V1 -> V2 -> V3 migration",
+    "9-file ZIP/CSV/JSON export v2 including JSON-serialized CSV-escaped image_urls and image_coverage manifest",
+    "3-tier safe Reset & Maintenance with 14-step worker/tab shutdown, crash journal recovery, backend preservation, and safety lock preservation",
+    "Cross-browser Chrome MV3 and Firefox MV2 production bundle builds"
+  ],
+  "pending_issues": [
+    "Official Merch Research production Collector Connection handshake/pairing contract (pairing code vs static bearer token and image array ingest endpoint fields) awaits final confirmation from Merch Research Architect; Manual Sync and Schema v2 ZIP/CSV export are production-ready.",
+    "Native Firefox GUI automated runner (web-ext / geckodriver) was not executed on this WSL2/Windows machine; Firefox MV2 manifest and production bundle build are verified.",
+    "Live collection against production etsy.com was intentionally not executed in automated tests per Section 21 compliance; all verification used realistic HTML fixtures and 1,000,000-observation synthetic datasets."
+  ]
+}

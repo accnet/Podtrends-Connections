@@ -11,15 +11,19 @@ import {
   pruneRetentionData,
   queryMasterListings,
 } from '../../src/storage/repositories';
-import type { AdObservation } from '../../src/types/schemas';
+import {
+  AdObservationSchema,
+  type AdObservation,
+  type AdObservationInput,
+} from '../../src/types/schemas';
 
-function makeObs(overrides: Partial<AdObservation>): AdObservation {
+function makeObs(overrides: Partial<AdObservationInput>): AdObservation {
   const runId = overrides.run_id ?? 'run_1';
   const taskId = overrides.task_id ?? 'task_1';
   const listingId = overrides.listing_id ?? '100000001';
   const position = overrides.position ?? 1;
 
-  return {
+  return AdObservationSchema.parse({
     schema_version: 1,
     idempotency_key: `${runId}:${taskId}:${listingId}:${position}`,
     listing_id: listingId,
@@ -48,7 +52,7 @@ function makeObs(overrides: Partial<AdObservation>): AdObservation {
     price_text: '$22.99',
     sync_status: 'pending',
     ...overrides,
-  };
+  });
 }
 
 describe('3-Level Deduplication, Retention Safety & Etsy Bulk API v3 Planner', () => {

@@ -30,7 +30,7 @@ async function waitForMatch(
   );
 }
 
-describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
+describe('UI Integration V1.2: Popup & 8-Tab Operational Dashboard', () => {
   let container: HTMLDivElement;
   let root: ReactDOM.Root;
 
@@ -58,7 +58,7 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
     document.documentElement.classList.remove('dark');
   });
 
-  it('renders Popup V1.1 telemetry (Local Only state, Feasibility warning), toggles Dark mode, starts a dry-run round, and stops cleanly', async () => {
+  it('renders Popup V1.2 telemetry (no Factory Reset in popup), toggles Dark mode, starts Deep Scan, and stops cleanly', async () => {
     await act(async () => {
       root.render(<PopupApp />);
     });
@@ -68,6 +68,7 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
     expect(container.textContent).toContain('Unique Ads Today');
     expect(container.textContent).toContain('Local Only');
     expect(container.textContent).toContain('Projected yield:');
+    expect(container.textContent).not.toContain('Factory Reset');
 
     // Toggle dark theme
     const themeBtn = container.querySelector(
@@ -86,9 +87,9 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
     }
     expect(document.documentElement.classList.contains('dark')).toBe(true);
 
-    // Click Start Collection Round in dry-run fixture mode
+    // Click Start Deep Scan in dry-run fixture mode
     const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Start Collection Round')
+      b.textContent?.includes('Start Deep Scan')
     )!;
     expect(startBtn).toBeTruthy();
 
@@ -96,7 +97,7 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
       startBtn.click();
     });
 
-    await waitForMatch(container, 'Round #1');
+    await waitForMatch(container, 'Session #1');
     await waitForMatch(container, /Raw:\s*[1-9]\d*/);
 
     // Stop scan via Popup button
@@ -109,12 +110,12 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
     await waitForMatch(container, /STOPPED|STOPPING/i);
   });
 
-  it('renders all 8 Dashboard V1.1 navigation tabs, grouped Scan Targets, persistent Settings draft, and Collected Ads', async () => {
+  it('renders all 8 Dashboard V1.2 tabs, 5 POD Scan Target groups, Reset & Maintenance settings, and Collected Ads thumbnails', async () => {
     await act(async () => {
       root.render(<DashboardApp />);
     });
 
-    await waitForMatch(container, 'Projected Daily Yield:');
+    await waitForMatch(container, 'Expected Max Raw:');
 
     const navLabels = [
       'Overview',
@@ -129,8 +130,9 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
     for (const label of navLabels) {
       expect(container.textContent).toContain(label);
     }
+    expect(container.textContent).toContain('Image Coverage');
 
-    // Switch to Scan Targets tab and verify 21 POD targets grouped by parent category
+    // Switch to Scan Targets tab and verify 19 POD targets across 5 groups (incl. Custom Targets)
     const targetsNav = Array.from(container.querySelectorAll('aside nav button')).find((b) =>
       b.textContent?.includes('Scan Targets')
     ) as HTMLButtonElement;
@@ -138,19 +140,42 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
       targetsNav.click();
     });
 
-    await waitForMatch(container, 'Showing 21 of 21 targets');
-    expect(container.textContent).toContain('T-shirts');
-    expect(container.textContent).toContain('Greeting Cards');
+    await waitForMatch(container, 'Showing 19 of 19 targets (10 enabled)');
+    expect(container.textContent).toContain('Clothing (5)');
+    expect(container.textContent).toContain('Home & Living (6)');
+    expect(container.textContent).toContain('Accessories (3)');
+    expect(container.textContent).toContain('Art & Other POD (5)');
+    expect(container.textContent).toContain('Custom Targets (0)');
+    expect(container.textContent).toContain('Tumblers');
 
-    // Run a dry-run round from Dashboard top bar and inspect Collected Ads tab
-    const startRoundBtn = Array.from(container.querySelectorAll('header button')).find((b) =>
-      b.textContent?.includes('Start Round')
+    // Switch to Settings -> 10. Advanced and verify Reset & Maintenance section
+    const settingsNav = Array.from(container.querySelectorAll('aside nav button')).find((b) =>
+      b.textContent?.includes('Settings')
     ) as HTMLButtonElement;
     await act(async () => {
-      startRoundBtn.click();
+      settingsNav.click();
+    });
+    await waitForMatch(container, '10. Advanced');
+    const advBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('10. Advanced')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      advBtn.click();
+    });
+    await waitForMatch(container, 'Reset & Maintenance');
+    expect(container.textContent).toContain('A. Reset Settings');
+    expect(container.textContent).toContain('B. Clear Collection Data');
+    expect(container.textContent).toContain('C. Factory Reset');
+
+    // Start a dry-run Deep Scan from Dashboard top bar and inspect Collected Ads thumbnails
+    const startBtn = Array.from(container.querySelectorAll('header button')).find((b) =>
+      b.textContent?.includes('Start Deep Scan')
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
     });
 
-    await waitForMatch(container, /Master IDs:\s*[1-9]\d*/);
+    await waitForMatch(container, /Master Listings:\s*[1-9]\d*/);
 
     const adsNav = Array.from(container.querySelectorAll('aside nav button')).find((b) =>
       b.textContent?.includes('Collected Ads')
@@ -160,5 +185,7 @@ describe('UI Integration V1.1: Popup & 8-Tab Operational Dashboard', () => {
     });
 
     await waitForMatch(container, /Sponsored Design #\d+/);
+    const lazyThumb = container.querySelector('table img[loading="lazy"]');
+    expect(lazyThumb).toBeTruthy();
   });
 });

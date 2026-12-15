@@ -47,7 +47,7 @@ describe('Etsy Ads Multi-Strategy Extractor V1.1 — Regression Suite', () => {
     expect(res.observations[0]?.report_hour).toBe(17);
     expect(res.observations[0]?.image_url).toContain('etsystatic.com');
     expect(res.diagnostics.outcome).toBe('SUCCESS_WITH_ADS');
-    expect(res.diagnostics.extractor_version).toBe('1.1.0');
+    expect(res.diagnostics.extractor_version).toBe('1.2.0');
   });
 
   it('supports visible, aria-hidden+sr, split-span, localized, ARIA, data-attr, and /aclick ad evidence', () => {

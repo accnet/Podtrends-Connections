@@ -7,6 +7,7 @@ import {
   type EngineRuntimeState,
   type LogLevel,
   type MasterListing,
+  type PageScanRecord,
   type ScanJob,
   type ScanRun,
   type ScanTarget,
@@ -37,7 +38,10 @@ export function createDefaultRuntimeState(): EngineRuntimeState {
     current_round: 0,
     current_job_id: null,
     current_task_id: null,
+    current_target_id: null,
     current_category_name: null,
+    current_page: 0,
+    current_target_max_pages: 0,
     scanner_tab_id: null,
     consecutive_errors: 0,
     safety_lock_active: false,
@@ -47,6 +51,7 @@ export function createDefaultRuntimeState(): EngineRuntimeState {
     last_heartbeat_at: null,
     last_sync_at: null,
     last_export_at: null,
+    last_reset_at: null,
     last_error: null,
     last_warning: null,
     updated_at: nowUtcIso(),
@@ -203,7 +208,12 @@ export async function getAllScanTargets(): Promise<ScanTarget[]> {
   const list = await db.getAll('scan_targets');
   return list
     .map((t) => ScanTargetSchema.parse(t))
-    .sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name));
+    .sort(
+      (a, b) =>
+        (a.sort_order ?? 100) - (b.sort_order ?? 100) ||
+        b.priority - a.priority ||
+        a.name.localeCompare(b.name)
+    );
 }
 
 export async function upsertScanTarget(target: ScanTargetInput): Promise<ScanTarget> {
@@ -219,16 +229,66 @@ export async function upsertScanTarget(target: ScanTargetInput): Promise<ScanTar
   ) {
     resolvedPages = target.max_pages;
   } else {
-    resolvedPages = target.configured_max_pages ?? target.max_pages ?? 5;
+    resolvedPages =
+      target.configured_max_pages ??
+      target.max_pages ??
+      existing?.configured_max_pages ??
+      existing?.max_pages ??
+      250;
   }
+  const sortOrder =
+    target.sort_order ??
+    existing?.sort_order ??
+    (await db.count('scan_targets')) + 1;
+
   const normalizedInput: ScanTargetInput = {
     ...target,
+    sort_order: sortOrder,
     configured_max_pages: resolvedPages,
     max_pages: resolvedPages,
   };
   const validated = ScanTargetSchema.parse(normalizedInput);
   await db.put('scan_targets', validated);
   return validated;
+}
+
+export async function restoreDefaultScanTargets(): Promise<ScanTarget[]> {
+  const db = await getDb();
+  const seeds = buildDefaultScanTargets();
+  const tx = db.transaction('scan_targets', 'readwrite');
+  await tx.store.clear();
+  for (const t of seeds) {
+    await tx.store.put(t);
+  }
+  await tx.done;
+  return seeds;
+}
+
+export async function reorderScanTarget(
+  targetId: string,
+  direction: 'up' | 'down'
+): Promise<ScanTarget[]> {
+  const all = await getAllScanTargets();
+  const idx = all.findIndex((t) => t.id === targetId);
+  if (idx < 0) return all;
+
+  const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+  if (swapIdx < 0 || swapIdx >= all.length) return all;
+
+  // Normalize sequential sort_order 1..N first so swapping is always crisp
+  const normalized = all.map((t, i) => ({ ...t, sort_order: i + 1 }));
+  const currentOrder = normalized[idx]!.sort_order;
+  normalized[idx]!.sort_order = normalized[swapIdx]!.sort_order;
+  normalized[swapIdx]!.sort_order = currentOrder;
+
+  const db = await getDb();
+  const tx = db.transaction('scan_targets', 'readwrite');
+  for (const t of normalized) {
+    await tx.store.put(t);
+  }
+  await tx.done;
+
+  return getAllScanTargets();
 }
 
 export async function bulkUpdateScanTargets(
@@ -345,22 +405,33 @@ export async function enqueueScanTasks(tasks: ScanTask[]): Promise<number> {
   return added;
 }
 
-export async function claimNextPendingTask(runId?: string | null): Promise<ScanTask | null> {
+export async function claimNextPendingTask(
+  runId?: string | null,
+  preferredJobId?: string | null
+): Promise<ScanTask | null> {
   const db = await getDb();
   const tx = db.transaction('scan_tasks', 'readwrite');
   const statusIdx = tx.store.index('by_status');
   let cursor = await statusIdx.openCursor('pending');
 
   let bestTask: ScanTask | null = null;
+  const isBetterCandidate = (cand: ScanTask, cur: ScanTask): boolean => {
+    const candPref = Boolean(preferredJobId && cand.job_id === preferredJobId);
+    const curPref = Boolean(preferredJobId && cur.job_id === preferredJobId);
+    if (candPref !== curPref) return candPref;
+
+    const candOrder = cand.sort_order ?? 100;
+    const curOrder = cur.sort_order ?? 100;
+    if (candOrder !== curOrder) return candOrder < curOrder;
+
+    if (cand.priority !== cur.priority) return cand.priority > cur.priority;
+    return cand.page_number < cur.page_number;
+  };
+
   while (cursor) {
     const candidate = cursor.value;
     if (!runId || candidate.run_id === runId) {
-      if (
-        !bestTask ||
-        candidate.priority > bestTask.priority ||
-        (candidate.priority === bestTask.priority &&
-          candidate.page_number < bestTask.page_number)
-      ) {
+      if (!bestTask || isBetterCandidate(candidate, bestTask)) {
         bestTask = candidate;
       }
     }
@@ -604,6 +675,38 @@ export async function getRunsForDate(reportDate: string): Promise<ScanRun[]> {
 }
 
 // ==========================================
+// Page Scans Repository (`page_scans`)
+// ==========================================
+
+export async function savePageScanRecord(record: PageScanRecord): Promise<void> {
+  const db = await getDb();
+  await db.put('page_scans', record);
+}
+
+export async function getPageScans(options?: {
+  sessionId?: string;
+  targetId?: string;
+  reportDate?: string;
+  limit?: number;
+}): Promise<PageScanRecord[]> {
+  const db = await getDb();
+  let list: PageScanRecord[];
+
+  if (options?.sessionId) {
+    list = await db.getAllFromIndex('page_scans', 'by_session_id', options.sessionId);
+  } else if (options?.targetId) {
+    list = await db.getAllFromIndex('page_scans', 'by_target_id', options.targetId);
+  } else if (options?.reportDate) {
+    list = await db.getAllFromIndex('page_scans', 'by_report_date', options.reportDate);
+  } else {
+    list = await db.getAll('page_scans');
+  }
+
+  list.sort((a, b) => b.scanned_at.localeCompare(a.scanned_at));
+  return options?.limit ? list.slice(0, options.limit) : list;
+}
+
+// ==========================================
 // O(1) Daily Statistics & High-Scale Cursor Queries
 // ==========================================
 
@@ -614,6 +717,8 @@ export async function getDailyStatsSummary(reportDate: string): Promise<DailySta
 
   const rawObs = rollup.raw_observations;
   const dailyUnique = rollup.daily_unique_ads;
+  const dailyUniqueWithImage = Math.min(dailyUnique, rollup.daily_unique_with_image ?? 0);
+  const imageCoverage = dailyUnique > 0 ? dailyUniqueWithImage / dailyUnique : 0;
   const newMaster = rollup.new_master_listings;
   const existingMaster = rollup.existing_master_listings;
   const duplicateObs = Math.max(0, rawObs - dailyUnique);
@@ -622,6 +727,7 @@ export async function getDailyStatsSummary(reportDate: string): Promise<DailySta
   const validPages = rollup.valid_pages;
   const attemptedPages = Math.max(rollup.attempted_pages, validPages);
   const adsPerValidPage = validPages > 0 ? rawObs / validPages : 0;
+  const uniqueAdsPerValidPage = validPages > 0 ? dailyUnique / validPages : 0;
   const uniqueYieldPerAttempt = attemptedPages > 0 ? dailyUnique / attemptedPages : 0;
 
   return {
@@ -629,6 +735,8 @@ export async function getDailyStatsSummary(reportDate: string): Promise<DailySta
     raw_ads: rawObs,
     raw_observations: rawObs,
     daily_unique_ads: dailyUnique,
+    daily_unique_with_image: dailyUniqueWithImage,
+    image_coverage: imageCoverage,
     new_listings: newMaster,
     new_master_listings: newMaster,
     existing_listings: existingMaster,
@@ -646,6 +754,7 @@ export async function getDailyStatsSummary(reportDate: string): Promise<DailySta
     skipped_tasks: rollup.skipped_tasks,
     ads_per_page: adsPerValidPage,
     ads_per_valid_page: adsPerValidPage,
+    unique_ads_per_valid_page: uniqueAdsPerValidPage,
     unique_yield_per_attempt: uniqueYieldPerAttempt,
     hourly_observations: rollup.hourly_observations,
     hourly_unique_ads: rollup.hourly_unique_ads,
@@ -653,15 +762,18 @@ export async function getDailyStatsSummary(reportDate: string): Promise<DailySta
 }
 
 /**
- * High-performance cursor-based Master Listings query supporting 40,000 - 100,000+ records
- * without calling `getAll('master_listings')`.
+ * High-performance Master Listings query supporting 40,000 - 100,000+ records
+ * with Category, Session, Date, Missing Images, Newly Discovered, and Sync filters.
  */
 export async function queryMasterListings(params?: {
   search?: string;
   categoryId?: string;
+  sessionId?: string;
+  reportDate?: string;
+  missingImagesOnly?: boolean;
   sortMode?: string;
   syncStatus?: string;
-  listingState?: 'all' | 'new_today' | 'multi_day';
+  listingState?: 'all' | 'new_today' | 'multi_day' | 'newly_discovered';
   todayReportDate?: string;
   offset?: number;
   limit?: number;
@@ -673,20 +785,31 @@ export async function queryMasterListings(params?: {
   const hasFilters = Boolean(
     q ||
       params?.categoryId ||
+      params?.sessionId ||
+      params?.reportDate ||
+      params?.missingImagesOnly ||
       params?.sortMode ||
       params?.syncStatus ||
       (params?.listingState && params.listingState !== 'all')
   );
 
   // Fast path: Direct numeric Listing ID lookup is O(1)
-  if (q && /^\d{6,15}$/.test(q) && !params?.categoryId && !params?.sortMode && !params?.syncStatus) {
+  if (
+    q &&
+    /^\d{6,15}$/.test(q) &&
+    !params?.categoryId &&
+    !params?.sessionId &&
+    !params?.reportDate &&
+    !params?.missingImagesOnly &&
+    !params?.sortMode &&
+    !params?.syncStatus
+  ) {
     const exact = await db.get('master_listings', q);
     if (exact) {
       return { items: offset === 0 ? [exact] : [], total: 1 };
     }
   }
 
-  // Unfiltered path: O(1) count + O(offset + limit) reverse index cursor!
   if (!hasFilters) {
     const total = await db.count('master_listings');
     const items: MasterListing[] = [];
@@ -706,10 +829,42 @@ export async function queryMasterListings(params?: {
     return { items, total };
   }
 
-  // Filtered / Search path: Uses the most selective secondary index first, or bounded 5,000-row key-range chunks
-  // (avoids 100,000 individual cursor IPC roundtrips AND avoids allocating 100,000 rows at once!)
+  // If filtering by sessionId, gather distinct listing_ids observed in that session via `by_run_id` index
+  let sessionListingIds: Set<string> | null = null;
+  if (params?.sessionId) {
+    const sessionEntries = await db.getAllFromIndex(
+      'run_unique_index',
+      'by_run_id',
+      params.sessionId
+    );
+    if (sessionEntries.length > 0) {
+      sessionListingIds = new Set(sessionEntries.map((e) => e.listing_id));
+    } else {
+      const obsInSession = await db.getAllFromIndex(
+        'ad_observations',
+        'by_run_id',
+        params.sessionId
+      );
+      sessionListingIds = new Set(obsInSession.map((o) => o.listing_id));
+    }
+  }
+
   const matchesFilter = (item: MasterListing): boolean => {
+    if (sessionListingIds && !sessionListingIds.has(item.listing_id)) {
+      return false;
+    }
     if (params?.categoryId && !item.categories.includes(params.categoryId)) {
+      return false;
+    }
+    if (params?.reportDate) {
+      if (
+        item.first_report_date !== params.reportDate &&
+        item.last_report_date !== params.reportDate
+      ) {
+        return false;
+      }
+    }
+    if (params?.missingImagesOnly && Boolean(item.primary_image_url)) {
       return false;
     }
     if (params?.sortMode && !item.sort_modes.includes(params.sortMode as never)) {
@@ -718,7 +873,11 @@ export async function queryMasterListings(params?: {
     if (params?.syncStatus && item.sync_status !== params.syncStatus) {
       return false;
     }
-    if (params?.listingState === 'new_today' && params.todayReportDate) {
+    if (
+      (params?.listingState === 'new_today' ||
+        params?.listingState === 'newly_discovered') &&
+      params.todayReportDate
+    ) {
       if (item.first_report_date !== params.todayReportDate) return false;
     }
     if (params?.listingState === 'multi_day') {
@@ -951,6 +1110,7 @@ export interface StorageDiagnostics {
     scan_jobs: number;
     scan_tasks: number;
     scan_runs: number;
+    page_scans: number;
     ad_observations: number;
     master_listings: number;
     daily_unique_listings: number;
@@ -958,6 +1118,7 @@ export interface StorageDiagnostics {
     error_logs: number;
     pending_sync_observations: number;
     local_only_observations: number;
+    unsynced_observations: number;
   };
   estimatedUsageBytes: number | null;
   estimatedQuotaBytes: number | null;
@@ -970,6 +1131,7 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
     scan_jobs,
     scan_tasks,
     scan_runs,
+    page_scans,
     ad_observations,
     master_listings,
     daily_unique_listings,
@@ -982,6 +1144,7 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
     db.count('scan_jobs'),
     db.count('scan_tasks'),
     db.count('scan_runs'),
+    db.count('page_scans'),
     db.count('ad_observations'),
     db.count('master_listings'),
     db.count('daily_unique_listings'),
@@ -1003,12 +1166,21 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
     }
   }
 
+  const unsyncedObservations =
+    backlog.local_only +
+    backlog.ready_to_sync +
+    backlog.queued +
+    backlog.uploading +
+    backlog.failed +
+    backlog.retry_scheduled;
+
   return {
     counts: {
       scan_targets,
       scan_jobs,
       scan_tasks,
       scan_runs,
+      page_scans,
       ad_observations,
       master_listings,
       daily_unique_listings,
@@ -1016,6 +1188,7 @@ export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
       error_logs,
       pending_sync_observations,
       local_only_observations: backlog.local_only,
+      unsynced_observations: unsyncedObservations,
     },
     estimatedUsageBytes,
     estimatedQuotaBytes,

@@ -4,6 +4,10 @@ import type { ScanEngine } from '../engine/scan-engine';
 import { triggerExportDownload } from '../pipeline/exporter';
 import type { BackendSyncClient } from '../pipeline/sync-client';
 import {
+  executeSafeReset,
+  getResetPreviewSummary,
+} from '../storage/reset-manager';
+import {
   bulkUpdateScanTargets,
   clearLogs,
   deleteScanTarget,
@@ -11,6 +15,7 @@ import {
   getAllScanTargets,
   getDailyStatsSummary,
   getJobsForRun,
+  getPageScans,
   getPendingSyncCount,
   getRecentLogs,
   getRecentScanRuns,
@@ -25,6 +30,8 @@ import {
   importScanTargets,
   pruneRetentionData,
   queryMasterListings,
+  reorderScanTarget,
+  restoreDefaultScanTargets,
   saveSettings,
   upsertScanTarget,
 } from '../storage/repositories';
@@ -108,6 +115,7 @@ export function createCommandDispatcher(
           const res = await engine.startScan({
             trigger: 'manual',
             modeFilter: cmd.modeFilter ?? 'all',
+            targetIds: cmd.targetIds,
           });
           if (!res.ok) return { ok: false, error: res.message };
           return { ok: true, data: res };
@@ -144,6 +152,15 @@ export function createCommandDispatcher(
           return { ok: true, data: { updated: count } };
         }
 
+        case 'RESTORE_DEFAULT_TARGETS':
+          return { ok: true, data: await restoreDefaultScanTargets() };
+
+        case 'REORDER_TARGET':
+          return {
+            ok: true,
+            data: await reorderScanTarget(cmd.id, cmd.direction),
+          };
+
         case 'DELETE_TARGET':
           await deleteScanTarget(cmd.id);
           return { ok: true, data: { deleted: cmd.id } };
@@ -155,10 +172,11 @@ export function createCommandDispatcher(
           };
 
         case 'GET_TARGET_DIAGNOSTICS': {
-          const [targets, settings, allTasks, logs] = await Promise.all([
+          const [targets, settings, allTasks, pageScans, logs] = await Promise.all([
             getAllScanTargets(),
             getSettings(),
             getScanTasks({ limit: 400 }),
+            getPageScans({ targetId: cmd.targetId, limit: 30 }),
             getRecentLogs({ targetId: cmd.targetId, limit: 30 }),
           ]);
           const target = targets.find((t) => t.id === cmd.targetId) ?? null;
@@ -171,6 +189,7 @@ export function createCommandDispatcher(
               ? computeEffectiveMaxPages(target, settings)
               : 0,
             recentTasks,
+            recentPageScans: pageScans,
             recentLogs: logs,
           };
           return { ok: true, data: snap };
@@ -196,6 +215,9 @@ export function createCommandDispatcher(
             data: await queryMasterListings({
               search: cmd.search,
               categoryId: cmd.categoryId,
+              sessionId: cmd.sessionId,
+              reportDate: cmd.reportDate,
+              missingImagesOnly: cmd.missingImagesOnly,
               sortMode: cmd.sortMode,
               syncStatus: cmd.syncStatus,
               listingState: cmd.listingState,
@@ -210,10 +232,11 @@ export function createCommandDispatcher(
           return { ok: true, data: await getRecentScanRuns(cmd.limit ?? 100) };
 
         case 'GET_RUN_DETAILS': {
-          const [run, jobs, tasks, logs] = await Promise.all([
+          const [run, jobs, tasks, pageScans, logs] = await Promise.all([
             getScanRun(cmd.runId),
             getJobsForRun(cmd.runId),
             getScanTasks({ runId: cmd.runId, limit: 500 }),
+            getPageScans({ sessionId: cmd.runId, limit: 500 }),
             getRecentLogs({ limit: 200 }),
           ]);
           const runLogs = logs.filter((l) => l.run_id === cmd.runId);
@@ -221,6 +244,7 @@ export function createCommandDispatcher(
             run: run ?? null,
             jobs,
             tasks,
+            pageScans,
             logs: runLogs,
           };
           return { ok: true, data: detail };
@@ -284,8 +308,11 @@ export function createCommandDispatcher(
         case 'GET_SETTINGS':
           return { ok: true, data: await getSettings() };
 
-        case 'SAVE_SETTINGS':
-          return { ok: true, data: await saveSettings(cmd.settings) };
+        case 'SAVE_SETTINGS': {
+          const saved = await saveSettings(cmd.settings);
+          await engine.ensureMaintenanceAlarmsOnly();
+          return { ok: true, data: saved };
+        }
 
         case 'RUN_RETENTION_CLEANUP': {
           const settings = await getSettings();
@@ -295,6 +322,22 @@ export function createCommandDispatcher(
             settings.protect_unsynced_data
           );
           return { ok: true, data: pruned };
+        }
+
+        case 'GET_RESET_PREVIEW':
+          return {
+            ok: true,
+            data: await getResetPreviewSummary(cmd.tier),
+          };
+
+        case 'EXECUTE_RESET': {
+          const result = await executeSafeReset({
+            tier: cmd.tier,
+            confirmed: cmd.confirmed,
+            engine,
+            syncClient,
+          });
+          return { ok: true, data: result };
         }
       }
     } catch (err: unknown) {

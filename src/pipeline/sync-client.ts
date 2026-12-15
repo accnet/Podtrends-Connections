@@ -33,8 +33,26 @@ export type FetchLike = typeof fetch;
  */
 export class BackendSyncClient {
   private isSyncing = false;
+  private isPausedForReset = false;
+  private activeSyncPromise: Promise<{
+    syncedObservations: number;
+    rejectedObservations: number;
+    batchesProcessed: number;
+    failedBatches: number;
+  }> | null = null;
 
   constructor(private readonly fetchFn: FetchLike = globalThis.fetch.bind(globalThis)) {}
+
+  async quiesceForReset(): Promise<void> {
+    this.isPausedForReset = true;
+    if (this.activeSyncPromise) {
+      await this.activeSyncPromise.catch(() => undefined);
+    }
+  }
+
+  resumeAfterReset(): void {
+    this.isPausedForReset = false;
+  }
 
   private buildHeaders(token: string, collectorId: string, idempotencyKey?: string): HeadersInit {
     const headers: Record<string, string> = {
@@ -57,7 +75,7 @@ export class BackendSyncClient {
     batchesProcessed: number;
     failedBatches: number;
   }> {
-    if (this.isSyncing) {
+    if (this.isSyncing || this.isPausedForReset) {
       return {
         syncedObservations: 0,
         rejectedObservations: 0,
@@ -65,6 +83,19 @@ export class BackendSyncClient {
         failedBatches: 0,
       };
     }
+
+    this.activeSyncPromise = this.runSyncPendingInternal().finally(() => {
+      this.activeSyncPromise = null;
+    });
+    return this.activeSyncPromise;
+  }
+
+  private async runSyncPendingInternal(): Promise<{
+    syncedObservations: number;
+    rejectedObservations: number;
+    batchesProcessed: number;
+    failedBatches: number;
+  }> {
 
     const settings = await getSettings();
     if (!settings.backend_enabled || !settings.backend_base_url.trim()) {

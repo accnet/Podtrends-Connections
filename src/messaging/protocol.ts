@@ -3,6 +3,11 @@ import type {
   SyncBacklogBreakdown,
 } from '../storage/repositories';
 import type {
+  ResetExecutionResult,
+  ResetPreviewSummary,
+  ResetTier,
+} from '../storage/reset-manager';
+import type {
   CollectorLogEntry,
   CollectorSettings,
   DailyStatsSummary,
@@ -10,6 +15,7 @@ import type {
   FeasibilityAssessment,
   LogLevel,
   MasterListing,
+  PageScanRecord,
   ScanJob,
   ScanMode,
   ScanRun,
@@ -24,7 +30,8 @@ export type RuntimeCommand =
   | { type: 'GET_OVERVIEW_SNAPSHOT' }
   | {
       type: 'START_SCAN';
-      modeFilter?: 'all' | 'discovery' | 'tracking';
+      modeFilter?: 'all' | ScanMode;
+      targetIds?: string[];
     }
   | { type: 'PAUSE_SCAN' }
   | { type: 'RESUME_SCAN'; acknowledgeSafety?: boolean }
@@ -42,6 +49,8 @@ export type RuntimeCommand =
         scan_mode?: ScanMode;
       };
     }
+  | { type: 'RESTORE_DEFAULT_TARGETS' }
+  | { type: 'REORDER_TARGET'; id: string; direction: 'up' | 'down' }
   | { type: 'DELETE_TARGET'; id: string }
   | { type: 'IMPORT_TARGETS'; targets: unknown[]; replaceExisting?: boolean }
   | { type: 'GET_TARGET_DIAGNOSTICS'; targetId: string }
@@ -57,9 +66,12 @@ export type RuntimeCommand =
       type: 'QUERY_LISTINGS';
       search?: string;
       categoryId?: string;
+      sessionId?: string;
+      reportDate?: string;
+      missingImagesOnly?: boolean;
       sortMode?: string;
       syncStatus?: string;
-      listingState?: 'all' | 'new_today' | 'multi_day';
+      listingState?: 'all' | 'new_today' | 'multi_day' | 'newly_discovered';
       offset?: number;
       limit?: number;
     }
@@ -76,6 +88,8 @@ export type RuntimeCommand =
       singleFile?:
         | 'listings'
         | 'observations'
+        | 'page_scans'
+        | 'sessions'
         | 'runs'
         | 'categories'
         | 'errors'
@@ -93,7 +107,9 @@ export type RuntimeCommand =
   | { type: 'CLEAR_LOGS' }
   | { type: 'GET_SETTINGS' }
   | { type: 'SAVE_SETTINGS'; settings: Partial<CollectorSettings> }
-  | { type: 'RUN_RETENTION_CLEANUP' };
+  | { type: 'RUN_RETENTION_CLEANUP' }
+  | { type: 'GET_RESET_PREVIEW'; tier: ResetTier }
+  | { type: 'EXECUTE_RESET'; tier: ResetTier; confirmed: boolean };
 
 export interface OverviewSnapshot {
   runtime: EngineRuntimeState;
@@ -122,6 +138,7 @@ export interface RunDetailsSnapshot {
   run: ScanRun | null;
   jobs: ScanJob[];
   tasks: ScanTask[];
+  pageScans: PageScanRecord[];
   logs: CollectorLogEntry[];
 }
 
@@ -129,6 +146,7 @@ export interface TargetDiagnosticsSnapshot {
   target: ScanTarget | null;
   effectiveMaxPages: number;
   recentTasks: ScanTask[];
+  recentPageScans: PageScanRecord[];
   recentLogs: CollectorLogEntry[];
 }
 
@@ -136,6 +154,8 @@ export interface ListingsQueryResult {
   items: MasterListing[];
   total: number;
 }
+
+export type { ResetExecutionResult, ResetPreviewSummary, ResetTier };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }

@@ -1,5 +1,6 @@
 import { extractListingIdFromUrl, normalizeListingUrl } from '../categories/url-builder';
-import type { AdDetectionEvidence } from '../types/schemas';
+import type { AdDetectionEvidence, ImageSource } from '../types/schemas';
+import { extractImagesFromAdCard } from './image-extractor';
 
 export type CardClassification = 'ad' | 'organic' | 'unknown';
 
@@ -13,8 +14,18 @@ export interface ExtractedCardResult {
   title: string | null;
   shop_id: string | null;
   shop_name: string | null;
+  price: string | null;
+  original_price: string | null;
+  currency: string | null;
+  discount: string | null;
   price_text: string | null;
+  primary_image_url: string | null;
   image_url: string | null;
+  image_urls: string[];
+  image_width: number | null;
+  image_height: number | null;
+  image_source: ImageSource | null;
+  image_observed_at: string | null;
 }
 
 const TITLE_SELECTORS = [
@@ -249,12 +260,26 @@ function extractCardListingIdAndUrl(card: Element): {
   return { listingId, listingUrl, primaryHref };
 }
 
+function inferCurrencyCode(symbolOrCode: string): string {
+  const s = symbolOrCode.trim().toUpperCase();
+  if (s === '$' || s === 'US$' || s === 'USD') return 'USD';
+  if (s === '€' || s === 'EUR') return 'EUR';
+  if (s === '£' || s === 'GBP') return 'GBP';
+  if (s === 'CA$' || s === 'CAD') return 'CAD';
+  if (s === 'AU$' || s === 'AUD') return 'AUD';
+  if (/^[A-Z]{3}$/.test(s)) return s;
+  return 'USD';
+}
+
 function extractOptionalMetadata(card: Element): {
   title: string | null;
   shop_id: string | null;
   shop_name: string | null;
+  price: string | null;
+  original_price: string | null;
+  currency: string | null;
+  discount: string | null;
   price_text: string | null;
-  image_url: string | null;
 } {
   const titleEl =
     card.querySelector(TITLE_SELECTORS) ??
@@ -285,29 +310,112 @@ function extractOptionalMetadata(card: Element): {
     }
   }
 
-  const priceValue = card.querySelector('.currency-value')?.textContent?.trim();
-  const currencySymbol = card.querySelector('.currency-symbol')?.textContent?.trim() ?? '$';
-  const priceText = priceValue ? `${currencySymbol}${priceValue}` : null;
+  // Extract active sale price vs strikethrough original price (Section 10)
+  const allCurrencyValues = Array.from(card.querySelectorAll('.currency-value'));
+  let activePriceEl: Element | null = null;
+  let originalPriceEl: Element | null = null;
 
-  // Passive image thumbnail URL if already present in DOM (never fetched externally)
-  const imgEl = card.querySelector<HTMLImageElement>('img[src], img[data-src]');
-  const rawImg = imgEl?.getAttribute('src') || imgEl?.getAttribute('data-src') || null;
-  const imageUrl = rawImg && /^https?:\/\//i.test(rawImg) ? rawImg : null;
+  for (const el of allCurrencyValues) {
+    const isStrike = Boolean(
+      el.closest(
+        '.wt-text-strikethrough, del, s, .search-collage-promotion-price, [data-original-price]'
+      )
+    );
+    if (isStrike) {
+      if (!originalPriceEl) originalPriceEl = el;
+    } else if (!activePriceEl) {
+      activePriceEl = el;
+    }
+  }
+
+  const price = activePriceEl?.textContent?.replace(/,/g, '').trim() || null;
+  const fallbackStrikeText =
+    card
+      .querySelector('.wt-text-strikethrough, del, s, .search-collage-promotion-price')
+      ?.textContent?.replace(/,/g, '')
+      .match(/\d+(?:\.\d{1,2})?/)?.[0] ?? null;
+  const originalPrice =
+    originalPriceEl?.textContent?.replace(/,/g, '').trim() ||
+    card.querySelector('[data-original-price]')?.getAttribute('data-original-price')?.trim() ||
+    fallbackStrikeText ||
+    null;
+
+  const rawSymbol =
+    card.querySelector('[data-currency]')?.getAttribute('data-currency') ??
+    card.querySelector('.currency-symbol')?.textContent?.trim() ??
+    (price ? '$' : '');
+  const currency = price ? inferCurrencyCode(rawSymbol) : null;
+  const displaySymbol = rawSymbol && rawSymbol.length <= 4 ? rawSymbol : '$';
+  const priceText = price ? `${displaySymbol}${price}` : null;
+
+  // Discount badge / label e.g. "(25% off)" or "30% off"
+  let discount: string | null = null;
+  const cardCaptionText = (card.textContent ?? '').replace(/\s+/g, ' ');
+  const discountMatch = cardCaptionText.match(/\b(\d{1,2}%\s*off)\b/i);
+  if (discountMatch?.[1]) {
+    discount = discountMatch[1].trim();
+  }
 
   return {
     title,
     shop_id: shopId,
     shop_name: shopName,
+    price,
+    original_price: originalPrice,
+    currency,
+    discount,
     price_text: priceText,
-    image_url: imageUrl,
+  };
+}
+
+const EMPTY_IMAGES = {
+  primary_image_url: null,
+  image_url: null,
+  image_urls: [] as string[],
+  image_width: null,
+  image_height: null,
+  image_source: null,
+  image_observed_at: null,
+};
+
+function buildAdResult(
+  card: Element,
+  listingId: string,
+  listingUrl: string,
+  position: number,
+  evidence: AdDetectionEvidence,
+  meta: ReturnType<typeof extractOptionalMetadata>,
+  observedAtIso: string
+): ExtractedCardResult {
+  const imgs = extractImagesFromAdCard(card, observedAtIso);
+  return {
+    listing_id: listingId,
+    listing_url: listingUrl,
+    position,
+    classification: 'ad',
+    evidence,
+    ambiguity_reason: null,
+    ...meta,
+    primary_image_url: imgs.primary_image_url,
+    image_url: imgs.primary_image_url,
+    image_urls: imgs.image_urls,
+    image_width: imgs.image_width,
+    image_height: imgs.image_height,
+    image_source: imgs.image_source,
+    image_observed_at: imgs.image_observed_at,
   };
 }
 
 /**
  * Evaluates a single listing card using ordered evidence strategies.
  * Never infers ad status from card position. Returns `unknown` if markers are hidden/unverified.
+ * Extracts rich product image URLs ONLY when the card is confirmed as an ad!
  */
-export function evaluateListingCard(card: Element, position: number): ExtractedCardResult {
+export function evaluateListingCard(
+  card: Element,
+  position: number,
+  observedAtIso = new Date().toISOString()
+): ExtractedCardResult {
   const { listingId, listingUrl, primaryHref } = extractCardListingIdAndUrl(card);
   const meta = extractOptionalMetadata(card);
 
@@ -320,6 +428,7 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
       evidence: null,
       ambiguity_reason: 'missing_valid_listing_id',
       ...meta,
+      ...EMPTY_IMAGES,
     };
   }
 
@@ -351,15 +460,15 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
     if (!visibleText || visibleText.length > 90) continue;
 
     if (EXPLICIT_VISIBLE_AD_PATTERNS.some((re) => re.test(visibleText))) {
-      return {
-        listing_id: listingId,
-        listing_url: listingUrl,
+      return buildAdResult(
+        card,
+        listingId,
+        listingUrl,
         position,
-        classification: 'ad',
-        evidence: 'visible_ad_label',
-        ambiguity_reason: null,
-        ...meta,
-      };
+        'visible_ad_label',
+        meta,
+        observedAtIso
+      );
     }
   }
 
@@ -374,15 +483,15 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
 
     if (EXPLICIT_SCREEN_READER_AD_PATTERNS.some((re) => re.test(srText))) {
       if (!isElementHiddenFromLayout(sr, card)) {
-        return {
-          listing_id: listingId,
-          listing_url: listingUrl,
+        return buildAdResult(
+          card,
+          listingId,
+          listingUrl,
           position,
-          classification: 'ad',
-          evidence: 'screen_reader_ad_label',
-          ambiguity_reason: null,
-          ...meta,
-        };
+          'screen_reader_ad_label',
+          meta,
+          observedAtIso
+        );
       } else {
         sawHiddenAdBadge = true;
       }
@@ -399,15 +508,15 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
       EXPLICIT_SCREEN_READER_AD_PATTERNS.some((re) => re.test(ariaText))
     ) {
       if (!isElementHiddenFromLayout(el, card)) {
-        return {
-          listing_id: listingId,
-          listing_url: listingUrl,
+        return buildAdResult(
+          card,
+          listingId,
+          listingUrl,
           position,
-          classification: 'ad',
-          evidence: 'aria_ad_badge',
-          ambiguity_reason: null,
-          ...meta,
-        };
+          'aria_ad_badge',
+          meta,
+          observedAtIso
+        );
       } else {
         sawHiddenAdBadge = true;
       }
@@ -422,30 +531,30 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
     (card.querySelector('[data-ad-impression]') ? 'true' : null);
 
   if (dataIsAd === 'true' || dataIsAd === '1') {
-    return {
-      listing_id: listingId,
-      listing_url: listingUrl,
+    return buildAdResult(
+      card,
+      listingId,
+      listingUrl,
       position,
-      classification: 'ad',
-      evidence: 'data_ad_attribute',
-      ambiguity_reason: null,
-      ...meta,
-    };
+      'data_ad_attribute',
+      meta,
+      observedAtIso
+    );
   }
 
   // Strategy 5: Ad click / logging URL (`/aclick?...` with explicit ad param)
   if (primaryHref && /\/aclick\?/i.test(primaryHref)) {
     const hasExplicitAdParam = /[?&](is_ad=1|is_ad=true|ad_click=1|plkey=)/i.test(primaryHref);
     if (hasExplicitAdParam) {
-      return {
-        listing_id: listingId,
-        listing_url: listingUrl,
+      return buildAdResult(
+        card,
+        listingId,
+        listingUrl,
         position,
-        classification: 'ad',
-        evidence: 'logging_ad_url',
-        ambiguity_reason: null,
-        ...meta,
-      };
+        'logging_ad_url',
+        meta,
+        observedAtIso
+      );
     }
     return {
       listing_id: listingId,
@@ -455,6 +564,7 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
       evidence: null,
       ambiguity_reason: 'unverified_aclick_redirect',
       ...meta,
+      ...EMPTY_IMAGES,
     };
   }
 
@@ -467,6 +577,7 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
       evidence: null,
       ambiguity_reason: 'hidden_ad_badge_without_visible_evidence',
       ...meta,
+      ...EMPTY_IMAGES,
     };
   }
 
@@ -478,5 +589,6 @@ export function evaluateListingCard(card: Element, position: number): ExtractedC
     evidence: null,
     ambiguity_reason: null,
     ...meta,
+    ...EMPTY_IMAGES,
   };
 }

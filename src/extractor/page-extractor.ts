@@ -2,10 +2,13 @@ import { parseEtsyUrl } from '../categories/url-builder';
 import {
   AdObservationSchema,
   EXTRACTOR_VERSION,
+  PageScanRecordSchema,
   SCHEMA_VERSION,
   type AdObservation,
   type ExtractionOutcome,
   type PageDiagnostics,
+  type PageScanRecord,
+  type PageScanResultCode,
   type SortMode,
   type SourceType,
   type SyncStatus,
@@ -20,8 +23,8 @@ import {
 } from './strategies';
 
 export interface ExtractionContext {
-  pageUrl: string; // Expected target URL
-  actualUrl?: string; // Actual loaded tab URL (detects redirects)
+  pageUrl: string;
+  actualUrl?: string;
   categoryId: string;
   categoryName: string;
   sourceType?: SourceType;
@@ -30,8 +33,9 @@ export interface ExtractionContext {
   previousPageSignature?: string | null;
   defaultSyncStatus?: SyncStatus;
   market: string;
-  runId: string;
+  runId: string; // Also acts as `session_id`
   taskId: string;
+  pageScanId?: string;
   collectorId: string;
   reportingTimezone: string;
   observedAt?: string;
@@ -40,6 +44,7 @@ export interface ExtractionContext {
 export interface PageExtractionResult {
   extractor_version: string;
   outcome: ExtractionOutcome;
+  page_scan: PageScanRecord;
   safety: SafetyCheckResult;
   diagnostics: PageDiagnostics;
   total_cards: number;
@@ -53,9 +58,31 @@ export interface PageExtractionResult {
   duration_ms: number;
 }
 
+export function mapOutcomeToPageScanResult(outcome: ExtractionOutcome): PageScanResultCode {
+  switch (outcome) {
+    case 'SUCCESS_WITH_ADS':
+      return 'ok';
+    case 'SUCCESS_ZERO_ADS':
+      return 'zero_ads';
+    case 'INCOMPLETE_RENDER':
+      return 'incomplete';
+    case 'INVALID_PAGE':
+      return 'invalid_page';
+    case 'NETWORK_ERROR':
+      return 'network_error';
+    case 'ACCESS_RESTRICTED':
+      return 'restricted';
+    case 'CAPTCHA_DETECTED':
+      return 'captcha';
+    case 'EXTRACTOR_ERROR':
+    default:
+      return 'error';
+  }
+}
+
 /**
- * Extracts verified advertised listings from an Etsy Search, Category, Subcategory, or Market Document
- * with full Page Identity verification and explicit ExtractionOutcome classification.
+ * Extracts verified advertised listings, product card Image URLs, and a stable PageScanRecord
+ * from an Etsy Search, Category, Subcategory, or Market Document.
  */
 export function extractAdsFromDocument(
   doc: Document,
@@ -66,6 +93,15 @@ export function extractAdsFromDocument(
   const actualUrl = ctx.actualUrl ?? ctx.pageUrl;
   const parsedExpected = parseEtsyUrl(expectedUrl);
   const expectedPage = ctx.pageNumber ?? parsedExpected.pageNumber;
+  const sourceType = ctx.sourceType ?? parsedExpected.sourceType;
+  const sortMode = ctx.sortMode ?? parsedExpected.sortMode;
+  const keyword = sourceType === 'search' ? parsedExpected.slugOrQuery : null;
+  const observedAt = ctx.observedAt ?? nowUtcIso();
+  const { reportDate, reportHour } = getReportDateAndHour(
+    observedAt,
+    ctx.reportingTimezone
+  );
+  const pageScanId = ctx.pageScanId ?? `${ctx.runId}:${ctx.taskId}`;
 
   try {
     const safety = detectPageSafetySignal(doc);
@@ -74,6 +110,7 @@ export function extractAdsFromDocument(
       const outcome: ExtractionOutcome = safety.isCaptcha
         ? 'CAPTCHA_DETECTED'
         : 'ACCESS_RESTRICTED';
+      const durationMs = Math.max(0, performance.now() - t0);
 
       const diagnostics: PageDiagnostics = {
         expected_url: expectedUrl,
@@ -95,9 +132,37 @@ export function extractAdsFromDocument(
         error_reason: safety.message,
       };
 
+      const pageScan = PageScanRecordSchema.parse({
+        page_scan_id: pageScanId,
+        session_id: ctx.runId,
+        task_id: ctx.taskId,
+        target_id: ctx.categoryId,
+        category: ctx.categoryName,
+        source_type: sourceType,
+        keyword,
+        sort_mode: sortMode,
+        market: ctx.market,
+        page_number: expectedPage,
+        detected_page: null,
+        expected_url: expectedUrl,
+        actual_url: actualUrl,
+        scanned_at: observedAt,
+        report_date: reportDate,
+        result: mapOutcomeToPageScanResult(outcome),
+        outcome,
+        ads_count: 0,
+        organic_count: 0,
+        unknown_count: 0,
+        has_next_page: false,
+        duration_ms: durationMs,
+        extractor_version: EXTRACTOR_VERSION,
+        error_reason: safety.message,
+      });
+
       return {
         extractor_version: EXTRACTOR_VERSION,
         outcome,
+        page_scan: pageScan,
         safety,
         diagnostics,
         total_cards: 0,
@@ -108,19 +173,11 @@ export function extractAdsFromDocument(
         is_empty_results: false,
         observations: [],
         cards: [],
-        duration_ms: Math.max(0, performance.now() - t0),
+        duration_ms: durationMs,
       };
     }
 
-    const sourceType = ctx.sourceType ?? parsedExpected.sourceType;
-    const sortMode = ctx.sortMode ?? parsedExpected.sortMode;
-    const observedAt = ctx.observedAt ?? nowUtcIso();
     const syncStatus: SyncStatus = ctx.defaultSyncStatus ?? 'local_only';
-    const { reportDate, reportHour } = getReportDateAndHour(
-      observedAt,
-      ctx.reportingTimezone
-    );
-
     const cardElements = findListingCardElements(doc);
     const cards: ExtractedCardResult[] = [];
     const candidateObservations: AdObservation[] = [];
@@ -133,7 +190,7 @@ export function extractAdsFromDocument(
 
     cardElements.forEach((el, index) => {
       const position = index + 1;
-      const evaluated = evaluateListingCard(el, position);
+      const evaluated = evaluateListingCard(el, position, observedAt);
       cards.push(evaluated);
 
       if (evaluated.classification === 'ad' && evaluated.listing_id && evaluated.evidence) {
@@ -147,6 +204,9 @@ export function extractAdsFromDocument(
         const obs = AdObservationSchema.parse({
           schema_version: SCHEMA_VERSION,
           idempotency_key: idempotencyKey,
+          observation_id: idempotencyKey,
+          page_scan_id: pageScanId,
+          session_id: ctx.runId,
           listing_id: evaluated.listing_id,
           listing_url: evaluated.listing_url!,
           source_type: sourceType,
@@ -159,6 +219,7 @@ export function extractAdsFromDocument(
           ad_position: adPosition,
           is_ad: true,
           ad_detection_evidence: evaluated.evidence,
+          evidence: evaluated.evidence,
           observed_at: observedAt,
           report_date: reportDate,
           report_hour: reportHour,
@@ -171,7 +232,7 @@ export function extractAdsFromDocument(
           shop_id: evaluated.shop_id,
           shop_name: evaluated.shop_name,
           price_text: evaluated.price_text,
-          image_url: evaluated.image_url,
+          image_url: evaluated.primary_image_url,
           sync_status: syncStatus,
         });
 
@@ -203,18 +264,15 @@ export function extractAdsFromDocument(
       previousPageSignature: ctx.previousPageSignature,
     });
 
-    // Determine explicit ExtractionOutcome
     let outcome: ExtractionOutcome;
     let errorReason: string | null = null;
     let committedObservations: AdObservation[] = [];
 
     if (!pagination.pageIdentityVerified) {
-      // CRITICAL P0 RULE: Never commit observations if page identity failed (e.g. redirected to page 1 or stale repeated DOM!)
       outcome = 'INVALID_PAGE';
       errorReason = pagination.mismatchReason ?? 'Page identity verification failed';
       committedObservations = [];
     } else if (cardElements.length === 0 && !isEmptyResults) {
-      // DOM had 0 listing cards AND no explicit empty-results banner -> incomplete render / skeleton
       outcome = 'INCOMPLETE_RENDER';
       errorReason = 'No listing cards or empty-results marker found in rendered DOM';
       committedObservations = [];
@@ -225,6 +283,8 @@ export function extractAdsFromDocument(
       outcome = 'SUCCESS_ZERO_ADS';
       committedObservations = [];
     }
+
+    const durationMs = Math.max(0, performance.now() - t0);
 
     const diagnostics: PageDiagnostics = {
       expected_url: expectedUrl,
@@ -246,9 +306,37 @@ export function extractAdsFromDocument(
       error_reason: errorReason,
     };
 
+    const pageScan = PageScanRecordSchema.parse({
+      page_scan_id: pageScanId,
+      session_id: ctx.runId,
+      task_id: ctx.taskId,
+      target_id: ctx.categoryId,
+      category: ctx.categoryName,
+      source_type: sourceType,
+      keyword,
+      sort_mode: sortMode,
+      market: ctx.market,
+      page_number: expectedPage,
+      detected_page: pagination.detectedPage,
+      expected_url: expectedUrl,
+      actual_url: actualUrl,
+      scanned_at: observedAt,
+      report_date: reportDate,
+      result: mapOutcomeToPageScanResult(outcome),
+      outcome,
+      ads_count: committedObservations.length,
+      organic_count: organicCount,
+      unknown_count: unknownCount,
+      has_next_page: pagination.hasNextPage,
+      duration_ms: durationMs,
+      extractor_version: EXTRACTOR_VERSION,
+      error_reason: errorReason,
+    });
+
     return {
       extractor_version: EXTRACTOR_VERSION,
       outcome,
+      page_scan: pageScan,
       safety,
       diagnostics,
       total_cards: cardElements.length,
@@ -259,10 +347,12 @@ export function extractAdsFromDocument(
       is_empty_results: isEmptyResults,
       observations: committedObservations,
       cards,
-      duration_ms: Math.max(0, performance.now() - t0),
+      duration_ms: durationMs,
     };
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    const durationMs = Math.max(0, performance.now() - t0);
+
     const diagnostics: PageDiagnostics = {
       expected_url: expectedUrl,
       actual_url: actualUrl,
@@ -283,10 +373,43 @@ export function extractAdsFromDocument(
       error_reason: errMsg,
     };
 
+    const pageScan = PageScanRecordSchema.parse({
+      page_scan_id: pageScanId,
+      session_id: ctx.runId,
+      task_id: ctx.taskId,
+      target_id: ctx.categoryId,
+      category: ctx.categoryName,
+      source_type: sourceType,
+      keyword,
+      sort_mode: sortMode,
+      market: ctx.market,
+      page_number: expectedPage,
+      detected_page: null,
+      expected_url: expectedUrl,
+      actual_url: actualUrl,
+      scanned_at: observedAt,
+      report_date: reportDate,
+      result: 'error',
+      outcome: 'EXTRACTOR_ERROR',
+      ads_count: 0,
+      organic_count: 0,
+      unknown_count: 0,
+      has_next_page: false,
+      duration_ms: durationMs,
+      extractor_version: EXTRACTOR_VERSION,
+      error_reason: errMsg,
+    });
+
     return {
       extractor_version: EXTRACTOR_VERSION,
       outcome: 'EXTRACTOR_ERROR',
-      safety: { blocked: false, isCaptcha: false, code: null, message: null },
+      page_scan: pageScan,
+      safety: {
+        blocked: false,
+        isCaptcha: false,
+        code: null,
+        message: null,
+      },
       diagnostics,
       total_cards: 0,
       ads_count: 0,
@@ -296,7 +419,7 @@ export function extractAdsFromDocument(
       is_empty_results: false,
       observations: [],
       cards: [],
-      duration_ms: Math.max(0, performance.now() - t0),
+      duration_ms: durationMs,
     };
   }
 }

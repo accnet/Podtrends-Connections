@@ -88,11 +88,14 @@ export interface BrowserAdapter {
   createAlarm(name: string, options: CreateAlarmOptions): Promise<void>;
   clearAlarm(name: string): Promise<boolean>;
   getAllAlarms(): Promise<AlarmInfo[]>;
+  clearAllAlarms(): Promise<void>;
   onAlarm(handler: (alarm: AlarmInfo) => void | Promise<void>): () => void;
 
-  // Lightweight KV Storage
+  // Lightweight Extension-Owned KV Storage
   getLocalStorage<T>(key: string): Promise<T | undefined>;
   setLocalStorage<T>(key: string, value: T): Promise<void>;
+  removeLocalStorage(key: string): Promise<void>;
+  clearExtensionLocalStorage(): Promise<void>;
 
   // Downloads API
   downloadFile(options: DownloadOptions): Promise<number>;
@@ -425,6 +428,10 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
     }));
   }
 
+  async clearAllAlarms(): Promise<void> {
+    await this.api.alarms.clearAll();
+  }
+
   onAlarm(handler: (alarm: AlarmInfo) => void | Promise<void>): () => void {
     const listener = (alarm: chrome.alarms.Alarm) => {
       void handler({
@@ -444,6 +451,20 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
 
   async setLocalStorage<T>(key: string, value: T): Promise<void> {
     await this.api.storage.local.set({ [key]: value });
+  }
+
+  async removeLocalStorage(key: string): Promise<void> {
+    await this.api.storage.local.remove(key);
+  }
+
+  async clearExtensionLocalStorage(): Promise<void> {
+    await this.api.storage.local.clear();
+    const storageAny = this.api.storage as unknown as {
+      session?: { clear: () => Promise<void> };
+    };
+    if (storageAny.session?.clear) {
+      await storageAny.session.clear().catch(() => undefined);
+    }
   }
 
   async downloadFile(options: DownloadOptions): Promise<number> {
@@ -635,6 +656,10 @@ export class MockBrowserAdapter implements BrowserAdapter {
     return Array.from(this.alarms.values());
   }
 
+  async clearAllAlarms(): Promise<void> {
+    this.alarms.clear();
+  }
+
   onAlarm(handler: (alarm: AlarmInfo) => void | Promise<void>): () => void {
     this.alarmHandlers.add(handler);
     return () => this.alarmHandlers.delete(handler);
@@ -646,6 +671,14 @@ export class MockBrowserAdapter implements BrowserAdapter {
 
   async setLocalStorage<T>(key: string, value: T): Promise<void> {
     this.kv.set(key, value);
+  }
+
+  async removeLocalStorage(key: string): Promise<void> {
+    this.kv.delete(key);
+  }
+
+  async clearExtensionLocalStorage(): Promise<void> {
+    this.kv.clear();
   }
 
   async downloadFile(options: DownloadOptions): Promise<number> {

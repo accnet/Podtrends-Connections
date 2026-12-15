@@ -16,10 +16,12 @@ import {
   saveRuntimeState,
 } from '../storage/repositories';
 import {
+  EXTENSION_VERSION,
   EXTRACTOR_VERSION,
   SCHEMA_VERSION,
   type AdObservation,
   type DailyUniqueListing,
+  type PageScanRecord,
   type ScanRun,
 } from '../types/schemas';
 import { getTodayReportDate, nowUtcIso } from '../utils/time';
@@ -71,9 +73,10 @@ function enumerateDateRange(start: string, end: string): string[] {
 }
 
 /**
- * Generates Section 15 CSV, JSON Manifest & Sanitized Operational Diagnostics artifacts
- * for either a single `reportDate` or a `startDate..endDate` date range.
- * Strictly preserves `listing_id` as a string across all outputs.
+ * Section 19: Generates CSV, JSON Manifest & Sanitized Operational Diagnostics artifacts
+ * with full Image Metadata (`primary_image_url`, JSON-serialized `image_urls`, `image_count`, `image_observed_at`),
+ * `page_scans.csv`, and `sessions.csv`, compatible with Merch Research Collector Connection.
+ * Strictly preserves `listing_id` as a string and strips all tokens/credentials.
  */
 export async function buildExportArtifacts(
   options?: string | BuildExportOptions,
@@ -101,30 +104,47 @@ export async function buildExportArtifacts(
 
   const dailyUniques: DailyUniqueListing[] = [];
   const observations: AdObservation[] = [];
+  const pageScans: PageScanRecord[] = [];
   const runs: ScanRun[] = [];
 
   for (const d of dates) {
-    const [du, ob, rn] = await Promise.all([
+    const [du, ob, ps, rn] = await Promise.all([
       db.getAllFromIndex('daily_unique_listings', 'by_report_date', d),
       db.getAllFromIndex('ad_observations', 'by_report_date', d),
+      db.getAllFromIndex('page_scans', 'by_report_date', d),
       db.getAllFromIndex('scan_runs', 'by_report_date', d),
     ]);
     dailyUniques.push(...du);
     observations.push(...ob);
+    pageScans.push(...ps);
     runs.push(...rn);
   }
 
-  // Only fetch master_listings referenced by dailyUniques (avoids loading entire 100k table!)
-  const uniqueIdsNeeded = Array.from(new Set(dailyUniques.map((u) => String(u.listing_id))));
+  // Deduplicate unique listing IDs across multi-day ranges for clean image coverage calculation
+  const distinctExportListingIds = Array.from(
+    new Set(dailyUniques.map((u) => String(u.listing_id)))
+  );
   const masterMap = new Map<string, Awaited<ReturnType<typeof db.get<'master_listings'>>>>();
-  if (uniqueIdsNeeded.length > 0) {
+  if (distinctExportListingIds.length > 0) {
     const masterTx = db.transaction('master_listings', 'readonly');
-    for (const lid of uniqueIdsNeeded) {
+    for (const lid of distinctExportListingIds) {
       const m = await masterTx.store.get(lid);
       if (m) masterMap.set(lid, m);
     }
     await masterTx.done;
   }
+
+  let listingsWithValidImage = 0;
+  for (const lid of distinctExportListingIds) {
+    const m = masterMap.get(lid);
+    if (m?.primary_image_url || m?.image_url) {
+      listingsWithValidImage += 1;
+    }
+  }
+  const exportImageCoverageRatio =
+    distinctExportListingIds.length > 0
+      ? Number((listingsWithValidImage / distinctExportListingIds.length).toFixed(4))
+      : 0;
 
   const [targets, logs, dailyStats, runtime, storage, syncBacklog, recentTasks] =
     await Promise.all([
@@ -139,7 +159,7 @@ export async function buildExportArtifacts(
 
   const feasibility = evaluateCollectionFeasibility(settings, dailyStats, targets);
 
-  // 1. Daily unique listings CSV (`listing_id` strictly formatted as string)
+  // 1. Listings CSV (`listings.csv` — includes image metadata & JSON-serialized `image_urls`)
   const listingsCsv = toCsv(
     [
       'report_date',
@@ -156,12 +176,29 @@ export async function buildExportArtifacts(
       'listing_url',
       'title',
       'shop_name',
+      'shop_id',
+      'price',
+      'original_price',
+      'currency',
+      'discount',
       'price_text',
+      'primary_image_url',
+      'image_urls',
+      'image_count',
+      'image_observed_at',
+      'metadata_source',
       'sync_status',
     ],
     dailyUniques.map((u) => {
       const lid = String(u.listing_id);
       const master = masterMap.get(lid);
+      const primaryImg = master?.primary_image_url ?? master?.image_url ?? '';
+      const imgUrls =
+        master?.image_urls && master.image_urls.length > 0
+          ? master.image_urls
+          : primaryImg
+            ? [primaryImg]
+            : [];
       return [
         u.report_date,
         lid,
@@ -177,17 +214,30 @@ export async function buildExportArtifacts(
         master?.listing_url ?? `https://www.etsy.com/listing/${lid}`,
         master?.title ?? '',
         master?.shop_name ?? '',
+        master?.shop_id ?? '',
+        master?.price ?? '',
+        master?.original_price ?? '',
+        master?.currency ?? '',
+        master?.discount ?? '',
         master?.price_text ?? '',
+        primaryImg,
+        JSON.stringify(imgUrls),
+        imgUrls.length,
+        master?.image_observed_at ?? '',
+        master?.metadata_source ?? 'captured_card',
         master?.sync_status ?? (settings.backend_enabled ? 'ready_to_sync' : 'local_only'),
       ];
     })
   );
 
-  // 2. Ad observations CSV
+  // 2. Ad Observations CSV (`observations.csv`)
   const observationsCsv = toCsv(
     [
       'schema_version',
+      'observation_id',
       'idempotency_key',
+      'page_scan_id',
+      'session_id',
       'listing_id',
       'listing_url',
       'source_type',
@@ -199,6 +249,7 @@ export async function buildExportArtifacts(
       'position',
       'ad_position',
       'is_ad',
+      'evidence',
       'ad_detection_evidence',
       'observed_at',
       'report_date',
@@ -211,7 +262,10 @@ export async function buildExportArtifacts(
     ],
     observations.map((o) => [
       o.schema_version,
+      o.observation_id ?? o.idempotency_key,
       o.idempotency_key,
+      o.page_scan_id ?? `${o.run_id}:${o.task_id}`,
+      o.session_id ?? o.run_id,
       String(o.listing_id),
       o.listing_url,
       o.source_type,
@@ -223,6 +277,7 @@ export async function buildExportArtifacts(
       o.position,
       o.ad_position,
       o.is_ad,
+      o.evidence ?? o.ad_detection_evidence,
       o.ad_detection_evidence,
       o.observed_at,
       o.report_date,
@@ -235,11 +290,69 @@ export async function buildExportArtifacts(
     ])
   );
 
-  // 3. Scan runs CSV (unambiguous Round Unique vs Daily New Additions)
-  const runsCsv = toCsv(
+  // 3. Page Scans CSV (`page_scans.csv`)
+  const pageScansCsv = toCsv(
     [
+      'page_scan_id',
+      'session_id',
+      'task_id',
+      'target_id',
+      'category',
+      'source_type',
+      'keyword',
+      'sort_mode',
+      'market',
+      'page_number',
+      'detected_page',
+      'expected_url',
+      'actual_url',
+      'scanned_at',
+      'report_date',
+      'result',
+      'outcome',
+      'ads_count',
+      'organic_count',
+      'unknown_count',
+      'has_next_page',
+      'duration_ms',
+      'extractor_version',
+      'error_reason',
+    ],
+    pageScans.map((p) => [
+      p.page_scan_id,
+      p.session_id,
+      p.task_id,
+      p.target_id,
+      p.category,
+      p.source_type,
+      p.keyword ?? '',
+      p.sort_mode,
+      p.market,
+      p.page_number,
+      p.detected_page ?? '',
+      p.expected_url,
+      p.actual_url,
+      p.scanned_at,
+      p.report_date,
+      p.result,
+      p.outcome,
+      p.ads_count,
+      p.organic_count,
+      p.unknown_count,
+      p.has_next_page,
+      Math.round(p.duration_ms),
+      p.extractor_version,
+      p.error_reason ?? '',
+    ])
+  );
+
+  // 4. Sessions / Runs CSV (`sessions.csv` & backward-compatible `runs.csv`)
+  const sessionsCsv = toCsv(
+    [
+      'session_id',
       'run_id',
       'round_number',
+      'scheduled_round_index',
       'scan_mode',
       'trigger',
       'status',
@@ -248,22 +361,32 @@ export async function buildExportArtifacts(
       'started_at',
       'ended_at',
       'duration_ms',
+      'planned_targets',
+      'completed_targets',
       'planned_pages',
       'attempted_pages',
       'valid_pages',
+      'pages_with_ads',
+      'zero_ads_pages',
       'skipped_pages',
       'restricted_pages',
       'error_pages',
       'raw_ads_found',
+      'session_unique_ads',
       'round_unique_ads',
       'daily_new_additions',
-      'new_master_listings',
+      'new_listings_found',
+      'existing_listings_found',
       'duplicate_ads_found',
+      'images_captured_count',
       'stop_reason',
+      'sync_status',
     ],
     runs.map((r) => [
       r.run_id,
+      r.run_id,
       r.round_number,
+      r.scheduled_round_index ?? '',
       r.scan_mode,
       r.trigger,
       r.status,
@@ -271,46 +394,58 @@ export async function buildExportArtifacts(
       r.report_date,
       r.started_at,
       r.ended_at ?? '',
-      r.duration_ms ?? 0,
-      r.planned_pages ?? 0,
-      r.attempted_pages ?? r.pages_scanned,
-      r.valid_pages ?? r.pages_scanned,
-      r.skipped_pages ?? 0,
-      r.restricted_pages ?? 0,
-      r.error_pages ?? 0,
+      Math.round(r.duration_ms),
+      r.planned_targets,
+      r.completed_targets,
+      r.planned_pages,
+      r.attempted_pages,
+      r.valid_pages,
+      r.pages_with_ads,
+      r.zero_ads_pages,
+      r.skipped_pages,
+      r.restricted_pages,
+      r.error_pages,
       r.raw_ads_found,
-      r.round_unique_ads ?? r.unique_ads_found,
-      r.daily_new_additions ?? r.unique_ads_found,
+      r.round_unique_ads,
+      r.round_unique_ads,
+      r.daily_new_additions,
       r.new_listings_found,
+      r.existing_listings_found,
       r.duplicate_ads_found,
+      r.images_captured_count ?? 0,
       r.stop_reason ?? '',
+      r.sync_status,
     ])
   );
 
-  // 4. Category statistics CSV
+  // 5. Categories / Scan Targets CSV
   const categoriesCsv = toCsv(
     [
-      'category_id',
+      'id',
       'name',
       'parent_category',
+      'sort_order',
       'source_type',
       'scan_mode',
       'enabled',
       'priority',
       'configured_max_pages',
       'effective_max_pages',
+      'current_page',
+      'last_successful_page',
+      'next_page',
+      'last_status',
       'attempted_pages',
       'valid_pages',
       'raw_ads_collected',
       'unique_ads_collected',
       'new_listings_collected',
+      'listings_with_image_count',
+      'image_coverage',
       'duplicate_rate',
       'discovery_rate',
       'unique_ads_per_page',
-      'new_listings_per_page',
       'target_health',
-      'target_health_score',
-      'discovery_score',
       'last_outcome',
       'last_scanned_at',
     ],
@@ -318,30 +453,34 @@ export async function buildExportArtifacts(
       t.id,
       t.name,
       t.parent_category,
+      t.sort_order,
       t.source_type,
       t.scan_mode,
       t.enabled,
       t.priority,
       t.configured_max_pages,
       computeEffectiveMaxPages(t, settings),
+      t.current_page,
+      t.last_successful_page,
+      t.next_page,
+      t.last_status,
       t.attempted_pages,
       t.valid_pages,
       t.raw_ads_collected,
       t.unique_ads_collected,
       t.new_listings_collected,
+      t.listings_with_image_count,
+      t.image_coverage,
       t.duplicate_rate,
       t.discovery_rate,
       t.unique_ads_per_page,
-      t.new_listings_per_page,
       t.target_health,
-      t.target_health_score,
-      t.discovery_score,
       t.last_outcome ?? '',
       t.last_scanned_at ?? '',
     ])
   );
 
-  // 5. Error & operational logs CSV
+  // 6. Error & operational logs CSV
   const errorsCsv = toCsv(
     ['timestamp', 'level', 'scope', 'code', 'round_number', 'target_id', 'message'],
     logs.map((l) => [
@@ -355,14 +494,16 @@ export async function buildExportArtifacts(
     ])
   );
 
-  // 6. Sanitized Diagnostics JSON (never leaks backend_api_token)
+  // 7. Sanitized Diagnostics JSON (never leaks backend_api_token or credentials!)
   const sanitizedSettings = {
     ...settings,
     backend_api_token: settings.backend_api_token ? '[CONFIGURED_REDACTED]' : '',
   };
 
+  const exportedAt = nowUtcIso();
   const diagnostics = {
-    generated_at: nowUtcIso(),
+    generated_at: exportedAt,
+    extension_version: EXTENSION_VERSION,
     extractor_version: EXTRACTOR_VERSION,
     schema_version: SCHEMA_VERSION,
     date_range: { start: dates[0], end: dates[dates.length - 1], days: dates.length },
@@ -377,32 +518,71 @@ export async function buildExportArtifacts(
     recent_logs: logs.slice(0, 100),
   };
 
-  // 7. Manifest JSON
+  const sessionIds = runs.map((r) => r.run_id);
+  const latestSessionId = runs[runs.length - 1]?.run_id ?? runtime.active_run_id ?? null;
+
+  // 8. Manifest JSON (Section 19 — Collector Connection compatible, ZERO secrets!)
   const manifest = {
     schema_version: SCHEMA_VERSION,
+    extension_version: EXTENSION_VERSION,
     extractor_version: EXTRACTOR_VERSION,
-    generated_at: nowUtcIso(),
-    report_date: reportDateLabel,
-    dates_included: dates,
-    reporting_timezone: settings.reporting_timezone,
+    collector_type: 'etsy_ads_browser_extension',
     collector_id: settings.collector_id,
     collector_name: settings.collector_name,
+    session_id: latestSessionId,
+    session_ids: sessionIds,
+    export_timestamp: exportedAt,
+    generated_at: exportedAt,
+    report_date: reportDateLabel,
+    dates_included: dates,
     market: settings.market,
-    summary: dailyStats,
-    feasibility,
+    reporting_timezone: settings.reporting_timezone,
+    image_coverage: {
+      listings_with_image: listingsWithValidImage,
+      total_unique_listings: distinctExportListingIds.length,
+      coverage_ratio: exportImageCoverageRatio,
+      coverage_pct: Number((exportImageCoverageRatio * 100).toFixed(2)),
+    },
+    record_counts: {
+      listings: dailyUniques.length,
+      distinct_listings: distinctExportListingIds.length,
+      observations: observations.length,
+      page_scans: pageScans.length,
+      sessions: runs.length,
+      categories: targets.length,
+      logs: logs.length,
+    },
     file_counts: {
       listings: dailyUniques.length,
       observations: observations.length,
+      page_scans: pageScans.length,
+      sessions: runs.length,
       runs: runs.length,
       categories: targets.length,
       logs: logs.length,
     },
+    dataset_descriptions: {
+      listings_csv:
+        'Daily unique advertised Etsy listings with captured card metadata, primary_image_url, JSON-serialized image_urls, and image_count.',
+      observations_csv:
+        'Raw verified ad slot impressions linked via observation_id, page_scan_id, and session_id.',
+      page_scans_csv:
+        'Page-level scan outcomes, organic vs ad card counts, pagination verification, and latency.',
+      sessions_csv:
+        'Collection session / round summaries with coverage, distinct session unique ads, daily new additions, and completion reasons.',
+      categories_csv:
+        'Configured POD scan targets with 250-page Deep Scan progress, checkpoints, and per-target image coverage.',
+    },
+    summary: dailyStats,
+    feasibility,
   };
 
   const files: Record<string, string> = {
     [`${prefix}_listings.csv`]: listingsCsv,
     [`${prefix}_observations.csv`]: observationsCsv,
-    [`${prefix}_runs.csv`]: runsCsv,
+    [`${prefix}_page_scans.csv`]: pageScansCsv,
+    [`${prefix}_sessions.csv`]: sessionsCsv,
+    [`${prefix}_runs.csv`]: sessionsCsv,
     [`${prefix}_categories.csv`]: categoriesCsv,
     [`${prefix}_errors.csv`]: errorsCsv,
     [`${prefix}_manifest.json`]: JSON.stringify(manifest, null, 2),
@@ -440,6 +620,8 @@ export async function triggerExportDownload(
     singleFile?:
       | 'listings'
       | 'observations'
+      | 'page_scans'
+      | 'sessions'
       | 'runs'
       | 'categories'
       | 'errors'

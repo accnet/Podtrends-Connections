@@ -1,5 +1,18 @@
 import React, { useMemo, useState } from 'react';
-import { RotateCcw, Save, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Download,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  ResetExecutionResult,
+  ResetPreviewSummary,
+  ResetTier,
+} from '../../messaging/protocol';
 import type { StorageDiagnostics } from '../../storage/repositories';
 import {
   CollectorSettingsSchema,
@@ -43,12 +56,24 @@ const SETTINGS_GROUPS: Array<{ id: SettingsGroupKey; label: string }> = [
   { id: 'advanced', label: '10. Advanced' },
 ];
 
-/**
- * Section 17 Settings Refactor:
- * - Split into 10 dedicated sub-navigation groups so operator isn't lost in a long form.
- * - Draft state is held in parent `DashboardApp` or preserved across group switches without resetting!
- * - Shows `Unsaved changes` indicator, inline validation, and Discard option.
- */
+const RESET_TIER_LABELS: Record<ResetTier, { title: string; subtitle: string }> = {
+  reset_settings: {
+    title: 'A. Reset Settings',
+    subtitle:
+      'Restores default collection strategy, daily target, page budget, sort modes, scheduling, and UI preferences while keeping collected data, sessions, targets, and backend credentials.',
+  },
+  clear_collection_data: {
+    title: 'B. Clear Collection Data',
+    subtitle:
+      'Deletes local listings, ad observations, page scans, daily statistics, sessions, scan queue, checkpoints, adaptive history, and sync outbox while preserving settings, targets, and backend credentials.',
+  },
+  factory_reset: {
+    title: 'C. Factory Reset',
+    subtitle:
+      'Restores extension to a clean installation state: deletes all IndexedDB stores, extension storage, custom targets, sessions, observations, image metadata, logs, sync queue, backend connection, and alarms, then reseeds 19 default POD targets.',
+  },
+};
+
 export function SettingsPanel({
   draft,
   savedBaseline,
@@ -67,6 +92,12 @@ export function SettingsPanel({
   const [activeGroup, setActiveGroup] = useState<SettingsGroupKey>('general');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Reset & Maintenance Pre-Flight Modal State (Sections 17 & 18)
+  const [resetPreview, setResetPreview] = useState<ResetPreviewSummary | null>(null);
+  const [resetConfirmed, setResetConfirmed] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [restoreTargetsConfirm, setRestoreTargetsConfirm] = useState(false);
 
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(savedBaseline),
@@ -138,6 +169,72 @@ export function SettingsPanel({
     setNotice(
       `Pruned ${res.deletedObservations} old synced observations, ${res.deletedTasks} terminal tasks, ${res.deletedLogs} logs.`
     );
+    await onSaved(savedBaseline);
+  };
+
+  const openResetModal = async (tier: ResetTier) => {
+    setResetBusy(true);
+    setResetConfirmed(false);
+    try {
+      const preview = await sendCollectorCommand<ResetPreviewSummary>({
+        type: 'GET_RESET_PREVIEW',
+        tier,
+      });
+      setResetPreview(preview);
+    } catch (err: unknown) {
+      setNotice(`Preview error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleExportBackupZip = async () => {
+    setResetBusy(true);
+    try {
+      const res = await sendCollectorCommand<{ filename: string }>({
+        type: 'TRIGGER_EXPORT',
+        format: 'zip',
+      });
+      setNotice(`Exported backup bundle: ${res.filename}`);
+    } catch (err: unknown) {
+      setNotice(`Backup export error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleExecuteReset = async () => {
+    if (!resetPreview || !resetConfirmed) return;
+    setResetBusy(true);
+    try {
+      const res = await sendCollectorCommand<ResetExecutionResult>({
+        type: 'EXECUTE_RESET',
+        tier: resetPreview.tier,
+        confirmed: true,
+      });
+      const freshSettings = await sendCollectorCommand<CollectorSettings>({
+        type: 'GET_SETTINGS',
+      });
+      applyThemePreference(freshSettings.theme);
+      setResetPreview(null);
+      setResetConfirmed(false);
+      setNotice(
+        `${RESET_TIER_LABELS[res.tier].title} completed at ${res.completed_at}${
+          res.preserved_safety_lock ? ' (active safety restriction preserved)' : ''
+        }.`
+      );
+      await onSaved(freshSettings);
+    } catch (err: unknown) {
+      setNotice(`Reset error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleRestoreDefaultTargets = async () => {
+    await sendCollectorCommand({ type: 'RESTORE_DEFAULT_TARGETS' });
+    setRestoreTargetsConfirm(false);
+    setNotice('Restored curated 19 POD default targets.');
     await onSaved(savedBaseline);
   };
 
@@ -257,10 +354,42 @@ export function SettingsPanel({
 
           {activeGroup === 'collection' && (
             <>
-              <h3 className="text-sm font-semibold">Collection Targets & Page Budget</h3>
+              <h3 className="text-sm font-semibold">Collection Strategy & Daily Budget</h3>
               <p className="text-slate-500">
-                Collection stops politely as soon as either Daily Unique Ads Target or Daily Page Budget is reached.
+                Deep Scan sequentially traverses each enabled target across pages 1–250 without Adaptive Discovery truncation.
               </p>
+
+              <div className="grid grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label className="block font-medium mb-1">Collection Strategy</label>
+                  <select
+                    value={draft.collection_strategy}
+                    onChange={(e) =>
+                      update(
+                        'collection_strategy',
+                        e.target.value as CollectorSettings['collection_strategy']
+                      )
+                    }
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  >
+                    <option value="deep_scan">Deep Scan — Sequential 1–250 Pages (Default)</option>
+                    <option value="discovery">Discovery Scan — Optional Adaptive</option>
+                    <option value="tracking">Tracking Scan — Optional Fixed Panel</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1">Default Max Pages / Target (1-250)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={250}
+                    value={draft.default_max_pages_per_target}
+                    onChange={(e) => update('default_max_pages_per_target', Number(e.target.value))}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                </div>
+              </div>
+
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {(['1000', '5000', '10000', '20000', '40000', 'custom'] as DailyTargetPreset[]).map(
                   (p) => (
@@ -279,6 +408,7 @@ export function SettingsPanel({
                   )
                 )}
               </div>
+
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <div>
                   <label className="block font-medium mb-1">Daily Unique Ads Target</label>
@@ -307,14 +437,60 @@ export function SettingsPanel({
                   />
                 </div>
               </div>
-              <label className="flex items-center gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  checked={draft.stop_on_target_reached}
-                  onChange={(e) => update('stop_on_target_reached', e.target.checked)}
-                />
-                <span>Stop scanning automatically once daily unique target is met</span>
-              </label>
+
+              <div className="space-y-1.5 pt-1">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.resume_unfinished_targets}
+                    onChange={(e) => update('resume_unfinished_targets', e.target.checked)}
+                  />
+                  <span>Resume unfinished target checkpoints across sessions</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.stop_on_target_reached}
+                    onChange={(e) => update('stop_on_target_reached', e.target.checked)}
+                  />
+                  <span>Stop scanning automatically once daily unique target is met</span>
+                </label>
+              </div>
+
+              {/* Section 13 Budget & Projection Summary */}
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2 p-2.5 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40">
+                <div>
+                  <div className="text-[10px] text-slate-500">Expected Max Raw</div>
+                  <div className="font-semibold tabular-nums">
+                    {feasibility.expected_max_raw_ads.toLocaleString()}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Unique / Valid Pg</div>
+                  <div className="font-semibold tabular-nums">
+                    {feasibility.actual_unique_ads_per_valid_page}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Projected Yield</div>
+                  <div className="font-semibold tabular-nums">
+                    ~{feasibility.projected_daily_unique_ads.toLocaleString()}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Rem. Page Budget</div>
+                  <div className="font-semibold tabular-nums">
+                    {feasibility.remaining_budget_pages.toLocaleString()}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Rem. Unique Target</div>
+                  <div className="font-semibold tabular-nums">
+                    {feasibility.remaining_unique_target.toLocaleString()}
+                  </div>
+                </div>
+              </div>
+
               {feasibility.warning_message && (
                 <div className="p-2.5 rounded border border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
                   <b>Feasibility Notice:</b> {feasibility.warning_message}
@@ -325,11 +501,41 @@ export function SettingsPanel({
 
           {activeGroup === 'targets' && (
             <>
-              <h3 className="text-sm font-semibold">Sort Mix & Adaptive Discovery</h3>
+              <h3 className="text-sm font-semibold">Sort Strategy & Optional Adaptive Discovery</h3>
               <p className="text-slate-500">
-                Fixed Tracking targets keep their exact Configured Max Pages; Adaptive Discovery only bounds Discovery targets.
+                Relevancy (100%) is the default sort mode. Most Recent and Adaptive Discovery are optional and never override Deep Scan 250-page targets.
               </p>
-              <div className="grid grid-cols-3 gap-3 pt-1">
+
+              <div className="space-y-1.5 pt-1">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.enable_most_recent_sort}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      onDraftChange({
+                        ...draft,
+                        enable_most_recent_sort: checked,
+                        default_relevancy_weight: checked ? 70 : 100,
+                        default_most_recent_weight: checked ? 30 : 0,
+                      });
+                    }}
+                  />
+                  <span>Enable Most Recent sort mode (optional secondary sort)</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.adaptive_discovery_enabled}
+                    onChange={(e) => update('adaptive_discovery_enabled', e.target.checked)}
+                  />
+                  <span>
+                    Enable Adaptive Discovery for Discovery targets only (Deep Scan & Tracking remain fixed)
+                  </span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 pt-2">
                 <div>
                   <label className="block font-medium mb-1">Relevancy Weight (%)</label>
                   <input
@@ -343,13 +549,14 @@ export function SettingsPanel({
                   <label className="block font-medium mb-1">Most Recent Weight (%)</label>
                   <input
                     type="number"
+                    disabled={!draft.enable_most_recent_sort}
                     value={draft.default_most_recent_weight}
                     onChange={(e) => update('default_most_recent_weight', Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent disabled:opacity-40"
                   />
                 </div>
                 <div>
-                  <label className="block font-medium mb-1">Sort Mix Semantics</label>
+                  <label className="block font-medium mb-1">Sort Allocation Mode</label>
                   <select
                     value={draft.sort_allocation_mode}
                     onChange={(e) =>
@@ -360,19 +567,20 @@ export function SettingsPanel({
                     }
                     className="w-full px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                   >
-                    <option value="page_budget_split">Split Target Pages (70/30)</option>
-                    <option value="round_rotation">Rotate Across Rounds</option>
+                    <option value="round_rotation">Rotate Across Sessions</option>
+                    <option value="page_budget_split">Split Target Page Budget</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block font-medium mb-1">Adaptive Max Pages Cap</label>
+                  <label className="block font-medium mb-1">Discovery Max Pages Cap</label>
                   <input
                     type="number"
                     min={1}
                     max={250}
+                    disabled={!draft.adaptive_discovery_enabled}
                     value={draft.max_pages_cap}
                     onChange={(e) => update('max_pages_cap', Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent disabled:opacity-40"
                   />
                 </div>
                 <div>
@@ -381,37 +589,12 @@ export function SettingsPanel({
                     type="number"
                     min={2}
                     max={50}
+                    disabled={!draft.adaptive_discovery_enabled}
                     value={draft.adaptive_min_sample_pages}
                     onChange={(e) => update('adaptive_min_sample_pages', Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent disabled:opacity-40"
                   />
                 </div>
-              </div>
-              <div className="space-y-1.5 pt-2">
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={draft.adaptive_discovery_enabled}
-                    onChange={(e) => update('adaptive_discovery_enabled', e.target.checked)}
-                  />
-                  <span>Enable Adaptive Discovery for Discovery targets (Tracking targets remain fixed)</span>
-                </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={draft.enable_top_reviews}
-                    onChange={(e) => update('enable_top_reviews', e.target.checked)}
-                  />
-                  <span>Include Top Customer Reviews sort in Discovery pool</span>
-                </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={draft.enable_lowest_price}
-                    onChange={(e) => update('enable_lowest_price', e.target.checked)}
-                  />
-                  <span>Include Lowest Price sort in Discovery pool</span>
-                </label>
               </div>
             </>
           )}
@@ -420,7 +603,7 @@ export function SettingsPanel({
             <>
               <h3 className="text-sm font-semibold">Scheduling & Round Limits</h3>
               <p className="text-slate-500">
-                Uses persistent WebExtensions Alarms. Manual runs are tracked separately from scheduled daily rounds unless checked below.
+                Automatic Collection defaults to Manual Only (`manual`). Enable Scheduled Multi-Rounds only when ready for unattended alarms.
               </p>
               <div className="grid grid-cols-3 gap-3 pt-1">
                 <div>
@@ -432,7 +615,7 @@ export function SettingsPanel({
                     }
                     className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                   >
-                    <option value="manual">Manual Only</option>
+                    <option value="manual">Manual Only (Default)</option>
                     <option value="scheduled">Scheduled Multi-Rounds</option>
                     <option value="continuous">Continuous Within Budget</option>
                   </select>
@@ -535,11 +718,12 @@ export function SettingsPanel({
 
           {activeGroup === 'storage' && (
             <>
-              <h3 className="text-sm font-semibold">IndexedDB Storage & Retention</h3>
+              <h3 className="text-sm font-semibold">IndexedDB v3 Storage & Retention</h3>
               <p className="text-slate-500">
-                Observations: {storage.counts.ad_observations.toLocaleString()} · Master Listings:{' '}
-                {storage.counts.master_listings.toLocaleString()} · Jobs:{' '}
-                {storage.counts.scan_jobs.toLocaleString()}
+                Listings: {storage.counts.master_listings.toLocaleString()} · Observations:{' '}
+                {storage.counts.ad_observations.toLocaleString()} · Page Scans:{' '}
+                {storage.counts.page_scans.toLocaleString()} · Sessions:{' '}
+                {storage.counts.scan_runs.toLocaleString()}
               </p>
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <div>
@@ -585,18 +769,31 @@ export function SettingsPanel({
 
           {activeGroup === 'backend' && (
             <>
-              <h3 className="text-sm font-semibold">Merch Research Backend Integration</h3>
+              <h3 className="text-sm font-semibold">Merch Research Collector Connection</h3>
               <p className="text-slate-500">
-                When disabled, collector runs in Local Only mode (`local_only` state). Etsy API keys remain strictly on backend.
+                Manual Sync is the default mode even when connected. Etsy Bulk API v3 keys stay strictly on Merch Research backend.
               </p>
-              <label className="flex items-center gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  checked={draft.backend_enabled}
-                  onChange={(e) => update('backend_enabled', e.target.checked)}
-                />
-                <span>Enable Merch Research Backend Sync</span>
-              </label>
+              <div className="space-y-1.5 pt-1">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.backend_enabled}
+                    onChange={(e) => update('backend_enabled', e.target.checked)}
+                  />
+                  <span>Enable Merch Research Backend Connection</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    disabled={!draft.backend_enabled}
+                    checked={draft.auto_sync_enabled}
+                    onChange={(e) => update('auto_sync_enabled', e.target.checked)}
+                  />
+                  <span>
+                    Enable Automatic Background Sync (when unchecked, Manual Sync is used)
+                  </span>
+                </label>
+              </div>
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <div>
                   <label className="block font-medium mb-1">Backend Base URL</label>
@@ -612,7 +809,7 @@ export function SettingsPanel({
                     type="password"
                     value={draft.backend_api_token}
                     onChange={(e) => update('backend_api_token', e.target.value)}
-                    placeholder="Redacted in logs & diagnostics"
+                    placeholder="Never included in exports or logs"
                     className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono"
                   />
                 </div>
@@ -644,9 +841,9 @@ export function SettingsPanel({
 
           {activeGroup === 'export' && (
             <>
-              <h3 className="text-sm font-semibold">CSV / JSON / ZIP Export</h3>
+              <h3 className="text-sm font-semibold">CSV / JSON / ZIP Export (Schema v2)</h3>
               <p className="text-slate-500">
-                Exports preserve numeric listing IDs as strings and include sanitized diagnostics.
+                Exports include listings (with JSON-serialized image_urls), observations, page_scans, sessions, and manifest.json with zero secrets.
               </p>
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <div>
@@ -669,7 +866,7 @@ export function SettingsPanel({
                     }
                     className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                   >
-                    <option value="zip">ZIP Bundle (CSV + Manifest + Diagnostics)</option>
+                    <option value="zip">ZIP Bundle (Listings, Observations, Page Scans, Sessions, Manifest)</option>
                     <option value="csv">Listings CSV Only</option>
                     <option value="json">Full JSON</option>
                   </select>
@@ -681,7 +878,7 @@ export function SettingsPanel({
                   checked={draft.auto_export_enabled}
                   onChange={(e) => update('auto_export_enabled', e.target.checked)}
                 />
-                <span>Automatically download export bundle at end of each completed round</span>
+                <span>Automatically download export bundle at end of each completed session</span>
               </label>
               <label className="flex items-center gap-2">
                 <input
@@ -744,31 +941,234 @@ export function SettingsPanel({
           )}
 
           {activeGroup === 'advanced' && (
-            <>
-              <h3 className="text-sm font-semibold">Advanced & Offline Simulation</h3>
-              <p className="text-slate-500">
-                Use HTML Fixture Simulation Mode to verify end-to-end pipeline & UI behavior offline without contacting etsy.com.
-              </p>
-              <label className="flex items-center gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  checked={draft.simulation_fixture_mode}
-                  onChange={(e) => update('simulation_fixture_mode', e.target.checked)}
-                />
-                <span>Enable Safe HTML Fixture Simulation Mode (offline dry-run)</span>
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={draft.debug_logging}
-                  onChange={(e) => update('debug_logging', e.target.checked)}
-                />
-                <span>Enable verbose diagnostic logging</span>
-              </label>
-            </>
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <h3 className="text-sm font-semibold">Advanced & Offline Simulation</h3>
+                <p className="text-slate-500">
+                  Use HTML Fixture Simulation Mode to verify end-to-end Deep Scan & UI behavior offline without contacting etsy.com.
+                </p>
+                <label className="flex items-center gap-2 pt-1">
+                  <input
+                    type="checkbox"
+                    checked={draft.simulation_fixture_mode}
+                    onChange={(e) => update('simulation_fixture_mode', e.target.checked)}
+                  />
+                  <span>Enable Safe HTML Fixture Simulation Mode (offline dry-run)</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.debug_logging}
+                    onChange={(e) => update('debug_logging', e.target.checked)}
+                  />
+                  <span>Enable verbose diagnostic logging</span>
+                </label>
+              </div>
+
+              {/* Section 17 & 18: Reset & Maintenance */}
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div>
+                  <h3 className="text-sm font-semibold">Reset & Maintenance</h3>
+                  <p className="text-slate-500">
+                    Three isolated reset tiers for testing and maintenance. Browser cookies, Etsy account sessions, and already-synced Merch Research server records are never modified.
+                  </p>
+                </div>
+
+                {/* Tier A: Reset Settings + Restore Default Targets */}
+                <div className="p-3 rounded border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="max-w-xl">
+                    <div className="font-semibold">{RESET_TIER_LABELS.reset_settings.title}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {RESET_TIER_LABELS.reset_settings.subtitle}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {!restoreTargetsConfirm ? (
+                      <button
+                        type="button"
+                        onClick={() => setRestoreTargetsConfirm(true)}
+                        className="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 font-medium"
+                      >
+                        Restore Default Targets
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleRestoreDefaultTargets()}
+                        className="px-2.5 py-1.5 rounded bg-amber-600 text-white font-medium"
+                      >
+                        Confirm Restore Targets
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={resetBusy}
+                      onClick={() => void openResetModal('reset_settings')}
+                      className="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      Reset Settings...
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tier B: Clear Collection Data */}
+                <div className="p-3 rounded border border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 flex flex-wrap items-center justify-between gap-2">
+                  <div className="max-w-xl">
+                    <div className="font-semibold text-amber-900 dark:text-amber-200">
+                      {RESET_TIER_LABELS.clear_collection_data.title}
+                    </div>
+                    <div className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                      {RESET_TIER_LABELS.clear_collection_data.subtitle}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={() => void openResetModal('clear_collection_data')}
+                    className="px-3 py-1.5 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 font-medium"
+                  >
+                    Clear Collection Data...
+                  </button>
+                </div>
+
+                {/* Tier C: Factory Reset */}
+                <div className="p-3 rounded border border-rose-200 dark:border-rose-900/70 bg-rose-50/50 dark:bg-rose-950/25 flex flex-wrap items-center justify-between gap-2">
+                  <div className="max-w-xl">
+                    <div className="font-semibold text-rose-900 dark:text-rose-200">
+                      {RESET_TIER_LABELS.factory_reset.title}
+                    </div>
+                    <div className="text-[11px] text-rose-800/80 dark:text-rose-300/80">
+                      {RESET_TIER_LABELS.factory_reset.subtitle}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={() => void openResetModal('factory_reset')}
+                    className="px-3 py-1.5 rounded bg-rose-600 text-white font-medium hover:bg-rose-500"
+                  >
+                    Factory Reset...
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </div>
       </div>
+
+      {/* Safe 14-Step Reset Pre-Flight Confirmation Modal (Section 18) */}
+      {resetPreview && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+              <h3 className="text-sm font-semibold">
+                Confirm {RESET_TIER_LABELS[resetPreview.tier].title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setResetPreview(null)}
+                className="p-1 rounded border border-slate-200 dark:border-slate-700"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <p className="text-slate-600 dark:text-slate-300">
+              {RESET_TIER_LABELS[resetPreview.tier].subtitle}
+            </p>
+
+            {/* Unsynced Warning */}
+            {resetPreview.unsynced_records_count > 0 && resetPreview.tier !== 'reset_settings' && (
+              <div className="p-2.5 rounded border border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100 flex items-start gap-2">
+                <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                <div>
+                  <b>Unsynced Data Warning:</b>{' '}
+                  {resetPreview.unsynced_records_count.toLocaleString()} local observation(s) have
+                  not been synced to Merch Research. Export a backup ZIP below before proceeding.
+                </div>
+              </div>
+            )}
+
+            {/* Safety Lock Preservation Notice */}
+            {resetPreview.safety_lock_will_be_preserved && (
+              <div className="p-2.5 rounded border border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-100 flex items-start gap-2">
+                <ShieldAlert size={15} className="shrink-0 mt-0.5 text-rose-600" />
+                <div>
+                  <b>Active Safety Restriction Preserved:</b> An active access restriction / CAPTCHA
+                  lock is currently engaged and will remain active after reset until Etsy access is
+                  verified.
+                </div>
+              </div>
+            )}
+
+            {/* Deletion Breakdown */}
+            <div className="p-2.5 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 space-y-1">
+              <div className="font-semibold">Application-Owned Local Records to Remove:</div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] tabular-nums">
+                <div>Listings: <b>{resetPreview.will_delete.listings.toLocaleString()}</b></div>
+                <div>Observations: <b>{resetPreview.will_delete.observations.toLocaleString()}</b></div>
+                <div>Page Scans: <b>{resetPreview.will_delete.page_scans.toLocaleString()}</b></div>
+                <div>Sessions: <b>{resetPreview.will_delete.sessions.toLocaleString()}</b></div>
+                <div>Queue Tasks/Jobs: <b>{resetPreview.will_delete.tasks_and_jobs.toLocaleString()}</b></div>
+                <div>Sync Outbox: <b>{resetPreview.will_delete.sync_batches.toLocaleString()}</b></div>
+                <div>Custom Targets: <b>{resetPreview.will_delete.custom_targets}</b></div>
+                <div>
+                  Credentials:{' '}
+                  <b>{resetPreview.will_delete.credentials ? 'Cleared' : 'Preserved'}</b>
+                </div>
+              </div>
+              <div className="text-[10px] text-slate-500 pt-1">
+                Never touches browser cookies, Etsy login sessions, browser history, or synced Merch Research server data.
+              </div>
+            </div>
+
+            {/* Backup Export Action */}
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={() => void handleExportBackupZip()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 font-medium"
+              >
+                <Download size={12} /> Export Backup ZIP First
+              </button>
+              {resetPreview.has_active_scan_or_tasks && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Active runners & scan tab will be stopped safely
+                </span>
+              )}
+            </div>
+
+            <label className="flex items-center gap-2 pt-1 cursor-pointer font-medium">
+              <input
+                type="checkbox"
+                checked={resetConfirmed}
+                onChange={(e) => setResetConfirmed(e.target.checked)}
+              />
+              <span>I understand this local reset action cannot be undone</span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={() => setResetPreview(null)}
+                className="px-3 py-1.5 rounded border border-slate-200 dark:border-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resetBusy || !resetConfirmed}
+                onClick={() => void handleExecuteReset()}
+                className="px-3.5 py-1.5 rounded bg-rose-600 text-white font-medium disabled:opacity-40"
+              >
+                {resetBusy ? 'Executing Safe Reset...' : 'Confirm & Execute Reset'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </form>
   );
 }

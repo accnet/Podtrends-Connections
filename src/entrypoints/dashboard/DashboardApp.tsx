@@ -4,10 +4,13 @@ import {
   AlertTriangle,
   Archive,
   Clock,
+  Copy,
   Database,
   Download,
   ExternalLink,
+  Eye,
   FileText,
+  Image as ImageIcon,
   Layers,
   ListChecks,
   Moon,
@@ -23,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { computeEffectiveMaxPages } from '../../engine/adaptive-discovery';
+import { isSafeProductImageUrl } from '../../extractor/image-extractor';
 import type {
   ListingsQueryResult,
   LogsListResult,
@@ -31,11 +35,13 @@ import type {
   SyncStateSnapshot,
   TasksListResult,
 } from '../../messaging/protocol';
-import type {
-  CollectorSettings,
-  LogLevel,
-  ScanRun,
-  TaskStatus,
+import {
+  EXTENSION_VERSION,
+  type CollectorSettings,
+  type LogLevel,
+  type MasterListing,
+  type ScanRun,
+  type TaskStatus,
 } from '../../types/schemas';
 import {
   HourlyBarChart,
@@ -87,14 +93,19 @@ export function DashboardApp() {
   const [queuePage, setQueuePage] = useState(0);
   const QUEUE_PAGE_SIZE = 50;
 
-  // Collected Ads state
+  // Collected Ads state (Section 16 filters & pagination)
   const [listingsRes, setListingsRes] = useState<ListingsQueryResult>({ items: [], total: 0 });
   const [adSearch, setAdSearch] = useState('');
   const [adCategoryFilter, setAdCategoryFilter] = useState('');
-  const [adSortFilter, setAdSortFilter] = useState('');
+  const [adSessionFilter, setAdSessionFilter] = useState('');
+  const [adDateFilter, setAdDateFilter] = useState('');
+  const [adMissingImagesOnly, setAdMissingImagesOnly] = useState(false);
   const [adSyncFilter, setAdSyncFilter] = useState('');
-  const [adStateFilter, setAdStateFilter] = useState<'all' | 'new_today' | 'multi_day'>('all');
+  const [adStateFilter, setAdStateFilter] = useState<
+    'all' | 'newly_discovered' | 'multi_day'
+  >('all');
   const [adPage, setAdPage] = useState(0);
+  const [inspectedListing, setInspectedListing] = useState<MasterListing | null>(null);
   const AD_PAGE_SIZE = 30;
 
   // Scan History & Run Details modal
@@ -128,7 +139,6 @@ export function DashboardApp() {
         setSettingsDraft(data.settings);
         return data.settings;
       }
-      // Only update draft automatically if operator has no unsaved edits
       setSettingsDraft((prevDraft) => {
         if (!prevDraft || JSON.stringify(prevDraft) === JSON.stringify(prevBase)) {
           return data.settings;
@@ -161,7 +171,9 @@ export function DashboardApp() {
           type: 'QUERY_LISTINGS',
           search: adSearch || undefined,
           categoryId: adCategoryFilter || undefined,
-          sortMode: adSortFilter || undefined,
+          sessionId: adSessionFilter || undefined,
+          reportDate: adDateFilter || undefined,
+          missingImagesOnly: adMissingImagesOnly || undefined,
           syncStatus: adSyncFilter || undefined,
           listingState: adStateFilter,
           offset: adPage * AD_PAGE_SIZE,
@@ -197,9 +209,11 @@ export function DashboardApp() {
   }, [
     activeTab,
     adCategoryFilter,
+    adDateFilter,
+    adMissingImagesOnly,
     adPage,
     adSearch,
-    adSortFilter,
+    adSessionFilter,
     adStateFilter,
     adSyncFilter,
     loadOverview,
@@ -221,6 +235,7 @@ export function DashboardApp() {
   const runEngineControl = async (
     action:
       | 'start'
+      | 'start_deep_scan'
       | 'start_tracking'
       | 'start_discovery'
       | 'pause'
@@ -233,6 +248,8 @@ export function DashboardApp() {
     try {
       if (action === 'start') {
         await sendCollectorCommand({ type: 'START_SCAN', modeFilter: 'all' });
+      } else if (action === 'start_deep_scan') {
+        await sendCollectorCommand({ type: 'START_SCAN', modeFilter: 'deep_scan' });
       } else if (action === 'start_tracking') {
         await sendCollectorCommand({ type: 'START_SCAN', modeFilter: 'tracking' });
       } else if (action === 'start_discovery') {
@@ -256,6 +273,16 @@ export function DashboardApp() {
     }
   };
 
+  const dismissFirstRunBanner = async () => {
+    const saved = await sendCollectorCommand<CollectorSettings>({
+      type: 'SAVE_SETTINGS',
+      settings: { first_run_pending: false },
+    });
+    setSettingsBaseline(saved);
+    setSettingsDraft((prev) => (prev ? { ...prev, first_run_pending: false } : saved));
+    await loadOverview();
+  };
+
   const toggleTheme = async () => {
     if (!overview) return;
     const nextTheme = overview.settings.theme === 'dark' ? 'light' : 'dark';
@@ -273,6 +300,8 @@ export function DashboardApp() {
     singleFile?:
       | 'listings'
       | 'observations'
+      | 'page_scans'
+      | 'sessions'
       | 'runs'
       | 'categories'
       | 'errors'
@@ -307,6 +336,15 @@ export function DashboardApp() {
       await loadActiveTabData();
     } catch (err: unknown) {
       setBannerMsg(`Sync error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const copyToClipboard = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setBannerMsg(`Copied ${label} to clipboard`);
+    } catch {
+      setBannerMsg(`${label}: ${text}`);
     }
   };
 
@@ -346,14 +384,11 @@ export function DashboardApp() {
     runtime.status === 'safety_paused' ||
     runtime.status === 'paused_safety';
   const effectiveEngineStatus = isSafetyLocked ? 'safety_paused' : runtime.status;
+  const activeTargetMaxPages =
+    runtime.current_target_max_pages || settings.default_max_pages_per_target || 250;
 
-  const healthyCount = targets.filter((t) => t.enabled && t.target_health === 'healthy').length;
-  const degradedOrFailingCount = targets.filter(
-    (t) =>
-      t.enabled &&
-      (t.target_health === 'degraded' ||
-        t.target_health === 'failing' ||
-        t.target_health === 'restricted')
+  const completedJobsInSession = activeJobs.filter(
+    (j) => j.status === 'completed' || j.status === 'skipped'
   ).length;
 
   const hasUnsavedSettings =
@@ -369,7 +404,7 @@ export function DashboardApp() {
           <div className="p-3.5 border-b border-slate-200 dark:border-slate-800">
             <div className="text-sm font-semibold tracking-tight">Etsy Ads Collector</div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Merch Research · v1.1.0
+              Merch Research · v{EXTENSION_VERSION}
             </div>
             <div className="mt-2">
               <StatusBadge status={effectiveEngineStatus} />
@@ -404,10 +439,10 @@ export function DashboardApp() {
         </div>
 
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
-          <div>Market: {settings.market}</div>
-          <div>TZ: {settings.reporting_timezone}</div>
-          <div>Master IDs: {storage.counts.master_listings.toLocaleString()}</div>
-          <div>Mode: {settings.backend_enabled ? 'Backend Sync' : 'Local Only'}</div>
+          <div>Strategy: {settings.collection_strategy.replace('_', ' ')}</div>
+          <div>Market: {settings.market} ({settings.reporting_timezone})</div>
+          <div>Master Listings: {storage.counts.master_listings.toLocaleString()}</div>
+          <div>Mode: {settings.backend_enabled ? 'Backend Connected' : 'Local Only'}</div>
         </div>
       </aside>
 
@@ -421,7 +456,8 @@ export function DashboardApp() {
             </h2>
             {runtime.current_category_name && (
               <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                · Scanning: {runtime.current_category_name}
+                · Active: {runtime.current_category_name} (p.{runtime.current_page}/
+                {activeTargetMaxPages})
               </span>
             )}
             {settings.simulation_fixture_mode && (
@@ -434,22 +470,13 @@ export function DashboardApp() {
           <div className="flex items-center gap-1.5">
             {!isSafetyLocked &&
               (effectiveEngineStatus === 'idle' || effectiveEngineStatus === 'stopped') && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void runEngineControl('start')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded bg-slate-900 text-white dark:bg-emerald-600"
-                  >
-                    <Play size={12} /> Start Round
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void runEngineControl('start_tracking')}
-                    className="px-2 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-700"
-                  >
-                    Tracking Only
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={() => void runEngineControl('start')}
+                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium rounded bg-slate-900 text-white dark:bg-emerald-600"
+                >
+                  <Play size={12} /> Start Deep Scan
+                </button>
               )}
 
             {!isSafetyLocked && effectiveEngineStatus === 'running' && (
@@ -548,7 +575,37 @@ export function DashboardApp() {
                 onClick={() => void runEngineControl('resume_safety')}
                 className="px-2.5 py-1 rounded bg-rose-600 text-white font-medium disabled:opacity-40"
               >
-                Unlock & Start Round
+                Unlock & Start
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* First-Run Experience Banner (Section 17C) */}
+        {settings.first_run_pending && (
+          <div className="mx-5 mt-3 p-3 rounded border border-emerald-200 bg-emerald-50/80 text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="font-semibold">
+                Ready for POD Deep Scan Collection (19 Curated Targets · 250-Page Depth · Local Only)
+              </div>
+              <div className="text-[11px] opacity-90 mt-0.5">
+                10 core non-overlapping POD leaf targets are enabled by default with Relevancy sort. Automatic Collection and Automatic Sync are turned OFF until you configure them.
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab('targets')}
+                className="px-2.5 py-1 rounded border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 font-medium"
+              >
+                Review POD Targets
+              </button>
+              <button
+                type="button"
+                onClick={() => void dismissFirstRunBanner()}
+                className="px-2.5 py-1 rounded bg-emerald-700 text-white font-medium"
+              >
+                Got It
               </button>
             </div>
           </div>
@@ -566,36 +623,60 @@ export function DashboardApp() {
 
         <main className="p-5 space-y-4 flex-1 overflow-y-auto">
           {/* ==============================================================
-              1. OVERVIEW (8 Structured Operational Blocks)
+              1. OVERVIEW (Section 13 & 15)
              ============================================================== */}
           {activeTab === 'overview' && (
             <>
-              {/* Block 1 & 2: Global Status + Daily Target & Page Budget */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+              {/* Block 1: Session Status, Active Target Progress & Overall Session Progress */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
                 <div className="text-xs space-y-1 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 pb-2 md:pb-0 md:pr-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-500">Collector State</span>
+                    <span className="text-slate-500">Session State</span>
                     <StatusBadge status={effectiveEngineStatus} />
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-500">Schedule</span>
-                    <span className="font-medium capitalize">
-                      {settings.schedule_mode} ({settings.rounds_per_day} rounds/day)
+                    <span className="text-slate-500">Current Target</span>
+                    <span className="font-semibold truncate max-w-[130px]">
+                      {runtime.current_category_name ?? 'Idle'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-500">Pipeline Mode</span>
+                    <span className="text-slate-500">Current Page</span>
+                    <span className="font-medium tabular-nums">
+                      {runtime.current_page} / {activeTargetMaxPages}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Sync Mode</span>
                     <span className="font-medium">
                       {settings.backend_enabled
-                        ? `Sync (${pendingSyncCount} backlog)`
-                        : `Local Only (${syncBacklog.local_only.toLocaleString()} stored)`}
+                        ? `${pendingSyncCount} pending`
+                        : `Local (${syncBacklog.local_only.toLocaleString()})`}
                     </span>
                   </div>
                 </div>
 
+                <div className="flex flex-col justify-center space-y-2">
+                  <ProgressBar
+                    label={
+                      runtime.current_category_name
+                        ? `Target: ${runtime.current_category_name}`
+                        : 'Active Target Page Depth'
+                    }
+                    current={runtime.current_page}
+                    target={activeTargetMaxPages}
+                  />
+                  {activeJobs.length > 0 && (
+                    <div className="text-[10px] text-slate-500">
+                      Session targets completed: <b>{completedJobsInSession}</b> /{' '}
+                      {activeJobs.length}
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex flex-col justify-center">
                   <ProgressBar
-                    label={`Daily Unique Target (${dailyStats.report_date})`}
+                    label={`Daily Unique Ads (${dailyStats.report_date})`}
                     current={dailyStats.daily_unique_ads}
                     target={settings.daily_unique_ads_target}
                   />
@@ -610,7 +691,7 @@ export function DashboardApp() {
                 </div>
               </div>
 
-              {/* Block 3: Projected Daily Yield & Feasibility Warning */}
+              {/* Block 2: Daily Budget & Yield Projection Strip (Section 13) */}
               <div
                 className={`py-2.5 px-3.5 rounded border text-xs flex flex-wrap items-center justify-between gap-2 ${
                   feasibility.warning_message
@@ -618,19 +699,25 @@ export function DashboardApp() {
                     : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
                 }`}
               >
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
                   {feasibility.warning_message && (
                     <AlertTriangle size={14} className="shrink-0 text-amber-600" />
                   )}
                   <span>
-                    <b>Projected Daily Yield:</b>{' '}
-                    ~{feasibility.projected_daily_unique_ads.toLocaleString()} unique ads/day (
-                    measured <b>{feasibility.measured_unique_yield_per_page}</b> unique/valid page ·
-                    sample: {feasibility.sample_valid_pages} pg · confidence:{' '}
-                    <span className="uppercase font-medium">
-                      {feasibility.confidence.replace('_', ' ')}
-                    </span>
-                    )
+                    <b>Expected Max Raw:</b> {feasibility.expected_max_raw_ads.toLocaleString()}
+                  </span>
+                  <span>
+                    <b>Unique / Valid Pg:</b> {feasibility.actual_unique_ads_per_valid_page}
+                  </span>
+                  <span>
+                    <b>Projected Yield:</b> ~
+                    {feasibility.projected_daily_unique_ads.toLocaleString()} unique/day
+                  </span>
+                  <span>
+                    <b>Remaining Budget:</b> {feasibility.remaining_budget_pages.toLocaleString()} pg
+                  </span>
+                  <span>
+                    <b>Remaining Target:</b> {feasibility.remaining_unique_target.toLocaleString()}
                   </span>
                 </div>
                 {feasibility.warning_message && (
@@ -638,8 +725,8 @@ export function DashboardApp() {
                 )}
               </div>
 
-              {/* Block 4: Core KPIs (Compact Height) */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+              {/* Block 3: Core KPIs (Section 15 — Daily Unique, Raw, Pages Completed, Dup Rate, Image Coverage, Pending Sync, New, Errors) */}
+              <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-2.5">
                 <KpiCard
                   label="Daily Unique Ads"
                   value={dailyStats.daily_unique_ads.toLocaleString()}
@@ -648,42 +735,51 @@ export function DashboardApp() {
                 <KpiCard
                   label="Raw Observations"
                   value={dailyStats.raw_observations.toLocaleString()}
-                  subtext={`Duplicates today: ${dailyStats.duplicate_observations.toLocaleString()}`}
+                  subtext={`Duplicates: ${dailyStats.duplicate_observations.toLocaleString()}`}
                 />
                 <KpiCard
-                  label="New Master Listings"
-                  value={dailyStats.new_master_listings.toLocaleString()}
-                  subtext={`Existing master: ${dailyStats.existing_master_listings.toLocaleString()}`}
-                  tone="emerald"
-                />
-                <KpiCard
-                  label="Duplicate Rate"
-                  value={`${(dailyStats.duplicate_rate * 100).toFixed(1)}%`}
-                  subtext={`Unique yield/attempt: ${dailyStats.unique_yield_per_attempt.toFixed(2)}`}
-                />
-              </div>
-
-              {/* Block 5 & 6: Page Outcomes + Collector Health */}
-              <div className="grid grid-cols-2 md:grid-cols-6 gap-2.5">
-                <KpiCard
-                  label="Valid Pages"
+                  label="Pages Completed"
                   value={dailyStats.valid_pages.toLocaleString()}
                   subtext={`Attempted: ${dailyStats.attempted_pages.toLocaleString()}`}
                 />
                 <KpiCard
-                  label="Pages With Ads"
-                  value={dailyStats.pages_with_ads.toLocaleString()}
-                  subtext={`Zero-ads valid: ${dailyStats.zero_ads_pages.toLocaleString()}`}
+                  label="Duplicate Rate"
+                  value={`${(dailyStats.duplicate_rate * 100).toFixed(1)}%`}
+                  subtext={`${dailyStats.unique_ads_per_valid_page.toFixed(2)} uniq/valid pg`}
                 />
                 <KpiCard
-                  label="Ads / Valid Page"
-                  value={dailyStats.ads_per_valid_page.toFixed(2)}
-                  subtext="Excludes failed/restricted"
+                  label="Image Coverage"
+                  value={
+                    dailyStats.daily_unique_ads > 0
+                      ? `${(dailyStats.image_coverage * 100).toFixed(1)}%`
+                      : '—'
+                  }
+                  subtext={`${dailyStats.daily_unique_with_image.toLocaleString()} w/ primary img`}
+                  tone="emerald"
+                />
+                <KpiCard
+                  label="New Listings"
+                  value={dailyStats.new_master_listings.toLocaleString()}
+                  subtext={`Master DB: ${storage.counts.master_listings.toLocaleString()}`}
+                  tone="emerald"
+                />
+                <KpiCard
+                  label="Pending Sync"
+                  value={
+                    settings.backend_enabled
+                      ? pendingSyncCount.toLocaleString()
+                      : 'Local'
+                  }
+                  subtext={
+                    settings.backend_enabled
+                      ? `${syncBacklog.synced.toLocaleString()} synced`
+                      : `${syncBacklog.local_only.toLocaleString()} local_only`
+                  }
                 />
                 <KpiCard
                   label="Errors / Restricted"
                   value={`${dailyStats.extraction_errors} / ${dailyStats.restricted_pages}`}
-                  subtext={`Skipped tasks: ${dailyStats.skipped_tasks}`}
+                  subtext={`Zero-ad valid: ${dailyStats.zero_ads_pages}`}
                   tone={
                     dailyStats.restricted_pages > 0
                       ? 'rose'
@@ -692,20 +788,9 @@ export function DashboardApp() {
                         : 'default'
                   }
                 />
-                <KpiCard
-                  label="Target Health"
-                  value={`${healthyCount} healthy`}
-                  subtext={`${degradedOrFailingCount} degraded/restricted`}
-                  tone={degradedOrFailingCount > 0 ? 'amber' : 'emerald'}
-                />
-                <KpiCard
-                  label="IndexedDB Records"
-                  value={storage.counts.master_listings.toLocaleString()}
-                  subtext={`${storage.counts.ad_observations.toLocaleString()} total obs`}
-                />
               </div>
 
-              {/* Charts Row: Round Performance + Compact Hourly Chart */}
+              {/* Charts Row */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 <RoundPerformanceChart runs={recentRuns} />
                 <HourlyBarChart
@@ -714,7 +799,7 @@ export function DashboardApp() {
                 />
               </div>
 
-              {/* Block 8: Issues Requiring Attention (separates active issues vs historical events) */}
+              {/* Issues Requiring Attention */}
               {recentIssues.length > 0 && (
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded overflow-hidden">
                   <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
@@ -731,7 +816,10 @@ export function DashboardApp() {
                   </div>
                   <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                     {recentIssues.slice(0, 4).map((iss, idx) => (
-                      <div key={iss.id ?? idx} className="px-3.5 py-2 flex items-center justify-between gap-2">
+                      <div
+                        key={iss.id ?? idx}
+                        className="px-3.5 py-2 flex items-center justify-between gap-2"
+                      >
                         <div className="flex items-center gap-2 min-w-0">
                           <StatusBadge status={iss.level} />
                           <span className="font-mono text-[11px] text-slate-500">{iss.code}</span>
@@ -746,12 +834,12 @@ export function DashboardApp() {
                 </div>
               )}
 
-              {/* Block 7: Category Performance Table */}
+              {/* POD Target Performance Summary Table (Section 12) */}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded overflow-hidden">
                 <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                  <h3 className="text-xs font-semibold">Category Performance</h3>
+                  <h3 className="text-xs font-semibold">POD Target Performance & Checkpoints</h3>
                   <span className="text-[11px] text-slate-500">
-                    {targets.filter((t) => t.enabled).length} enabled targets
+                    {targets.filter((t) => t.enabled).length} of {targets.length} enabled
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -759,49 +847,54 @@ export function DashboardApp() {
                     <thead className="bg-slate-50 dark:bg-slate-800/70 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
                       <tr>
                         <th className="py-2 px-3 font-medium">Target</th>
-                        <th className="py-2 px-3 font-medium">Source / Mode</th>
-                        <th className="py-2 px-3 font-medium text-right">Cfg / Eff Pg</th>
-                        <th className="py-2 px-3 font-medium text-right">Valid Pg</th>
+                        <th className="py-2 px-3 font-medium">Source / Strategy</th>
+                        <th className="py-2 px-3 font-medium text-right">Page Progress</th>
+                        <th className="py-2 px-3 font-medium text-right">Pages Completed</th>
                         <th className="py-2 px-3 font-medium text-right">Raw Ads</th>
                         <th className="py-2 px-3 font-medium text-right">Unique Ads</th>
-                        <th className="py-2 px-3 font-medium text-right">New</th>
-                        <th className="py-2 px-3 font-medium">Health</th>
-                        <th className="py-2 px-3 font-medium text-right">Discovery</th>
+                        <th className="py-2 px-3 font-medium text-right">Dup Rate</th>
+                        <th className="py-2 px-3 font-medium text-right">Image Cov</th>
+                        <th className="py-2 px-3 font-medium">Status</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {targets.slice(0, 14).map((t) => (
-                        <tr key={t.id}>
-                          <td className="py-1.5 px-3 font-medium">
-                            {t.name}{' '}
-                            <span className="text-slate-400 font-normal">
-                              ({t.parent_category})
-                            </span>
-                          </td>
-                          <td className="py-1.5 px-3 text-[11px] text-slate-500">
-                            {t.source_type} · {t.scan_mode}
-                          </td>
-                          <td className="py-1.5 px-3 text-right tabular-nums">
-                            {t.configured_max_pages} / {computeEffectiveMaxPages(t, settings)}
-                          </td>
-                          <td className="py-1.5 px-3 text-right tabular-nums">{t.valid_pages}</td>
-                          <td className="py-1.5 px-3 text-right tabular-nums">
-                            {t.raw_ads_collected}
-                          </td>
-                          <td className="py-1.5 px-3 text-right tabular-nums font-medium">
-                            {t.unique_ads_collected}
-                          </td>
-                          <td className="py-1.5 px-3 text-right tabular-nums text-emerald-700 dark:text-emerald-400">
-                            {t.new_listings_collected}
-                          </td>
-                          <td className="py-1.5 px-3">
-                            <StatusBadge status={t.target_health} />
-                          </td>
-                          <td className="py-1.5 px-3 text-right tabular-nums">
-                            {t.discovery_score}
-                          </td>
-                        </tr>
-                      ))}
+                      {targets
+                        .filter((t) => t.enabled || t.valid_pages > 0)
+                        .slice(0, 19)
+                        .map((t) => (
+                          <tr key={t.id}>
+                            <td className="py-1.5 px-3 font-medium">
+                              #{t.sort_order} {t.name}{' '}
+                              <span className="text-slate-400 font-normal">
+                                ({t.parent_category})
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-3 text-[11px] text-slate-500">
+                              {t.source_type} · {t.scan_mode}
+                            </td>
+                            <td className="py-1.5 px-3 text-right tabular-nums">
+                              {t.current_page} / {computeEffectiveMaxPages(t, settings)}
+                            </td>
+                            <td className="py-1.5 px-3 text-right tabular-nums">{t.valid_pages}</td>
+                            <td className="py-1.5 px-3 text-right tabular-nums">
+                              {t.raw_ads_collected}
+                            </td>
+                            <td className="py-1.5 px-3 text-right tabular-nums font-medium">
+                              {t.unique_ads_collected}
+                            </td>
+                            <td className="py-1.5 px-3 text-right tabular-nums">
+                              {(t.duplicate_rate * 100).toFixed(0)}%
+                            </td>
+                            <td className="py-1.5 px-3 text-right tabular-nums">
+                              {t.unique_ads_collected > 0
+                                ? `${Math.round(t.image_coverage * 100)}%`
+                                : '—'}
+                            </td>
+                            <td className="py-1.5 px-3">
+                              <StatusBadge status={t.last_status} />
+                            </td>
+                          </tr>
+                        ))}
                     </tbody>
                   </table>
                 </div>
@@ -810,7 +903,7 @@ export function DashboardApp() {
           )}
 
           {/* ==============================================================
-              2. SCAN TARGETS
+              2. SCAN TARGETS (Section 14)
              ============================================================== */}
           {activeTab === 'targets' && (
             <TargetsPanel
@@ -821,21 +914,26 @@ export function DashboardApp() {
           )}
 
           {/* ==============================================================
-              3. SCAN QUEUE (Lazy Parent Jobs + Active Focus Default)
+              3. SCAN QUEUE (Sequential Lazy Target Jobs + Active Focus)
              ============================================================== */}
           {activeTab === 'queue' && (
             <div className="space-y-3">
-              {/* Parent Lazy Jobs Summary */}
               {activeJobs.length > 0 && (
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded overflow-hidden">
                   <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold">
-                    Latest Round Target Jobs — Lazy Page Progression (Round #{activeJobs[0]?.round_number})
+                    Sequential Target Jobs — Lazy Page Progression (Session #
+                    {activeJobs[0]?.round_number})
                   </div>
                   <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                     {activeJobs.map((jb) => (
-                      <div key={jb.job_id} className="px-3.5 py-1.5 flex items-center justify-between gap-2">
+                      <div
+                        key={jb.job_id}
+                        className="px-3.5 py-1.5 flex items-center justify-between gap-2"
+                      >
                         <div className="min-w-0">
-                          <span className="font-medium">{jb.category_name}</span>{' '}
+                          <span className="font-medium">
+                            #{jb.sort_order} {jb.category_name}
+                          </span>{' '}
                           <span className="text-slate-400">
                             ({jb.sort_mode} · {jb.scan_mode})
                           </span>
@@ -858,7 +956,6 @@ export function DashboardApp() {
                 </div>
               )}
 
-              {/* Filter Pills (Default: ACTIVE_FOCUS — hides thousands of skipped/completed!) */}
               <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900 p-3 border border-slate-200 dark:border-slate-800 rounded">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
@@ -899,7 +996,7 @@ export function DashboardApp() {
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 dark:bg-slate-800/70 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
                     <tr>
-                      <th className="py-2 px-3 font-medium">Round</th>
+                      <th className="py-2 px-3 font-medium">Session</th>
                       <th className="py-2 px-3 font-medium">Target</th>
                       <th className="py-2 px-3 font-medium">Sort</th>
                       <th className="py-2 px-3 font-medium">Page (Exp / Det)</th>
@@ -970,7 +1067,7 @@ export function DashboardApp() {
           )}
 
           {/* ==============================================================
-              4. COLLECTED ADS (40K+ Cursor Paginated, Observed Days, State)
+              4. COLLECTED ADS (Section 16 — 11 Columns, Lazy Thumbnails, Filters, Metadata Inspector)
              ============================================================== */}
           {activeTab === 'ads' && (
             <div className="space-y-3">
@@ -982,8 +1079,8 @@ export function DashboardApp() {
                       setAdPage(0);
                       setAdSearch(e.target.value);
                     }}
-                    placeholder="Search exact ID, Title, Shop..."
-                    className="text-xs px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent w-52"
+                    placeholder="Search ID, Title, Shop..."
+                    className="text-xs px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent w-44"
                   />
 
                   <select
@@ -1003,31 +1100,44 @@ export function DashboardApp() {
                   </select>
 
                   <select
-                    value={adSortFilter}
+                    value={adSessionFilter}
                     onChange={(e) => {
                       setAdPage(0);
-                      setAdSortFilter(e.target.value);
+                      setAdSessionFilter(e.target.value);
                     }}
                     className="text-xs px-2 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                   >
-                    <option value="">All Sort Modes</option>
-                    <option value="relevancy">Relevancy</option>
-                    <option value="most_recent">Most Recent</option>
-                    <option value="top_reviews">Top Reviews</option>
-                    <option value="lowest_price">Lowest Price</option>
-                    <option value="highest_price">Highest Price</option>
+                    <option value="">All Sessions</option>
+                    {recentRuns.map((r) => (
+                      <option key={r.run_id} value={r.run_id}>
+                        Session #{r.round_number} ({r.report_date})
+                      </option>
+                    ))}
                   </select>
+
+                  <input
+                    type="date"
+                    value={adDateFilter}
+                    onChange={(e) => {
+                      setAdPage(0);
+                      setAdDateFilter(e.target.value);
+                    }}
+                    title="Filter by Observation Date"
+                    className="text-xs px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-transparent"
+                  />
 
                   <select
                     value={adStateFilter}
                     onChange={(e) => {
                       setAdPage(0);
-                      setAdStateFilter(e.target.value as 'all' | 'new_today' | 'multi_day');
+                      setAdStateFilter(
+                        e.target.value as 'all' | 'newly_discovered' | 'multi_day'
+                      );
                     }}
                     className="text-xs px-2 py-1.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
                   >
-                    <option value="all">All New / Existing</option>
-                    <option value="new_today">First Seen Today (New)</option>
+                    <option value="all">All Listings</option>
+                    <option value="newly_discovered">Newly Discovered Today</option>
                     <option value="multi_day">Multi-Day Advertised (2+ days)</option>
                   </select>
 
@@ -1045,6 +1155,18 @@ export function DashboardApp() {
                     <option value="synced">Synced</option>
                     <option value="failed">Failed</option>
                   </select>
+
+                  <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer px-1">
+                    <input
+                      type="checkbox"
+                      checked={adMissingImagesOnly}
+                      onChange={(e) => {
+                        setAdPage(0);
+                        setAdMissingImagesOnly(e.target.checked);
+                      }}
+                    />
+                    <span>Missing Images</span>
+                  </label>
                 </div>
 
                 <button
@@ -1060,84 +1182,137 @@ export function DashboardApp() {
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 dark:bg-slate-800/70 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
                     <tr>
-                      <th className="py-2 px-3 font-medium">Listing</th>
-                      <th className="py-2 px-3 font-medium">Categories</th>
-                      <th className="py-2 px-3 font-medium">State</th>
-                      <th className="py-2 px-3 font-medium text-right">Obs / Days</th>
-                      <th className="py-2 px-3 font-medium">First / Last Seen</th>
-                      <th className="py-2 px-3 font-medium">Sorts</th>
-                      <th className="py-2 px-3 font-medium">Sync State</th>
-                      <th className="py-2 px-3 font-medium text-right">URL</th>
+                      <th className="py-2 px-2.5 font-medium">Image</th>
+                      <th className="py-2 px-2.5 font-medium">Listing ID</th>
+                      <th className="py-2 px-2.5 font-medium">Title</th>
+                      <th className="py-2 px-2.5 font-medium">Shop</th>
+                      <th className="py-2 px-2.5 font-medium text-right">Price</th>
+                      <th className="py-2 px-2.5 font-medium">Category</th>
+                      <th className="py-2 px-2.5 font-medium">First Seen</th>
+                      <th className="py-2 px-2.5 font-medium">Last Seen</th>
+                      <th className="py-2 px-2.5 font-medium text-right">Observations</th>
+                      <th className="py-2 px-2.5 font-medium text-right">Images</th>
+                      <th className="py-2 px-2.5 font-medium">Sync Status</th>
+                      <th className="py-2 px-2.5 font-medium text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {listingsRes.items.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-8 text-center text-slate-500">
-                          No advertised listings match current query.
+                        <td colSpan={12} className="py-8 text-center text-slate-500">
+                          No advertised listings match current filters.
                         </td>
                       </tr>
                     ) : (
                       listingsRes.items.map((item) => {
                         const isNewToday = item.first_report_date === dailyStats.report_date;
+                        const safeThumb = isSafeProductImageUrl(item.primary_image_url)
+                          ? item.primary_image_url
+                          : null;
+                        const displayPrice = item.price
+                          ? `${item.currency === 'USD' ? '$' : item.currency ? `${item.currency} ` : ''}${item.price}`
+                          : item.price_text ?? '—';
+
                         return (
                           <tr key={item.listing_id}>
-                            <td className="py-1.5 px-3">
-                              <div className="flex items-center gap-2">
-                                {item.image_url && (
-                                  <img
-                                    src={item.image_url}
-                                    alt=""
-                                    loading="lazy"
-                                    className="w-7 h-7 rounded object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                                  />
-                                )}
-                                <div className="min-w-0">
-                                  <div className="font-mono font-medium">{item.listing_id}</div>
-                                  {item.title && (
-                                    <div className="text-[11px] text-slate-500 truncate max-w-xs">
-                                      {item.title}
-                                    </div>
-                                  )}
+                            <td className="py-1.5 px-2.5">
+                              {safeThumb ? (
+                                <img
+                                  src={safeThumb}
+                                  alt=""
+                                  loading="lazy"
+                                  decoding="async"
+                                  referrerPolicy="no-referrer"
+                                  className="w-9 h-9 rounded object-cover border border-slate-200 dark:border-slate-700"
+                                />
+                              ) : (
+                                <div className="w-9 h-9 rounded border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                                  <ImageIcon size={13} />
                                 </div>
+                              )}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono font-medium whitespace-nowrap">
+                              <div>{item.listing_id}</div>
+                              {isNewToday && (
+                                <span className="inline-block mt-0.5 px-1 py-0 text-[9px] rounded border border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  NEW
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-1.5 px-2.5 max-w-[210px]">
+                              <div className="truncate font-medium" title={item.title ?? ''}>
+                                {item.title ?? '—'}
                               </div>
                             </td>
-                            <td className="py-1.5 px-3 truncate max-w-[160px]">
+                            <td className="py-1.5 px-2.5 truncate max-w-[120px] text-slate-600 dark:text-slate-300">
+                              {item.shop_name ?? '—'}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right tabular-nums whitespace-nowrap">
+                              <div className="font-medium">{displayPrice}</div>
+                              {item.discount && (
+                                <div className="text-[10px] text-emerald-600">{item.discount}</div>
+                              )}
+                            </td>
+                            <td className="py-1.5 px-2.5 truncate max-w-[140px]">
                               {item.category_names.join(', ')}
                             </td>
-                            <td className="py-1.5 px-3">
-                              <span
-                                className={`px-1.5 py-0.5 text-[10px] rounded border ${
-                                  isNewToday
-                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                    : 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                }`}
-                              >
-                                {isNewToday ? 'NEW TODAY' : 'EXISTING'}
-                              </span>
+                            <td className="py-1.5 px-2.5 text-[11px] text-slate-500 whitespace-nowrap">
+                              {formatShortTime(item.first_seen_at)}
                             </td>
-                            <td className="py-1.5 px-3 text-right tabular-nums">
+                            <td className="py-1.5 px-2.5 text-[11px] text-slate-500 whitespace-nowrap">
+                              {formatShortTime(item.last_seen_at)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right tabular-nums whitespace-nowrap">
                               <b>{item.observed_count}</b>x · {item.observed_days_count ?? 1}d
                             </td>
-                            <td className="py-1.5 px-3 text-[11px] text-slate-500">
-                              <div>{formatShortTime(item.first_seen_at)}</div>
-                              <div>{formatShortTime(item.last_seen_at)}</div>
+                            <td className="py-1.5 px-2.5 text-right tabular-nums">
+                              {item.image_urls.length}
                             </td>
-                            <td className="py-1.5 px-3 text-[11px]">
-                              {item.sort_modes.join(', ')}
-                            </td>
-                            <td className="py-1.5 px-3">
+                            <td className="py-1.5 px-2.5">
                               <StatusBadge status={item.sync_status} />
                             </td>
-                            <td className="py-1.5 px-3 text-right">
-                              <a
-                                href={item.listing_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-slate-700 dark:text-emerald-400 hover:underline"
-                              >
-                                Open <ExternalLink size={11} />
-                              </a>
+                            <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void copyToClipboard(item.listing_id, 'Listing ID')
+                                  }
+                                  className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  title="Copy Listing ID"
+                                >
+                                  <Copy size={11} />
+                                </button>
+                                {safeThumb && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void copyToClipboard(safeThumb, 'Primary Image URL')
+                                    }
+                                    className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                    title="Copy Primary Image URL"
+                                  >
+                                    <ImageIcon size={11} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedListing(item)}
+                                  className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  title="View Captured Metadata"
+                                >
+                                  <Eye size={11} />
+                                </button>
+                                <a
+                                  href={item.listing_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-emerald-400"
+                                  title="Open Listing on Etsy"
+                                >
+                                  <ExternalLink size={11} />
+                                </a>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1150,7 +1325,7 @@ export function DashboardApp() {
               <div className="flex items-center justify-between text-xs text-slate-500">
                 <span>
                   Showing {listingsRes.items.length} of {listingsRes.total.toLocaleString()} master
-                  listings
+                  listings (cursor-paginated · lazy thumbnails)
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -1172,11 +1347,98 @@ export function DashboardApp() {
                   </button>
                 </div>
               </div>
+
+              {/* Captured Card Metadata Inspector Modal (Sections 9, 10 & 16) */}
+              {inspectedListing && (
+                <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
+                  <div className="w-full max-w-2xl max-h-[85vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded p-4 space-y-3 text-xs">
+                    <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+                      <div>
+                        <h3 className="text-sm font-semibold">
+                          Captured Listing Metadata — #{inspectedListing.listing_id}
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Source: <b>{inspectedListing.metadata_source}</b> · Evidence:{' '}
+                          <b>{inspectedListing.last_evidence ?? 'verified_ad'}</b>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setInspectedListing(null)}
+                        className="p-1 rounded border border-slate-200 dark:border-slate-700"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <div className="text-slate-500">Title</div>
+                        <div className="font-medium">{inspectedListing.title ?? '—'}</div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Shop</div>
+                        <div className="font-medium">
+                          {inspectedListing.shop_name ?? '—'}
+                          {inspectedListing.shop_id ? ` (${inspectedListing.shop_id})` : ''}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Captured Price / Currency / Discount</div>
+                        <div className="font-medium">
+                          {inspectedListing.price ?? inspectedListing.price_text ?? '—'}{' '}
+                          {inspectedListing.currency ?? ''}
+                          {inspectedListing.original_price
+                            ? ` (orig: ${inspectedListing.original_price})`
+                            : ''}
+                          {inspectedListing.discount ? ` · ${inspectedListing.discount}` : ''}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Image Source & Dimensions</div>
+                        <div className="font-medium">
+                          {inspectedListing.image_source ?? 'none'} ·{' '}
+                          {inspectedListing.image_width ?? '?'}x
+                          {inspectedListing.image_height ?? 'auto'} ·{' '}
+                          {formatShortTime(inspectedListing.image_observed_at)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="font-semibold mb-1">
+                        Verified Card Image URLs ({inspectedListing.image_urls.length})
+                      </div>
+                      {inspectedListing.image_urls.length === 0 ? (
+                        <div className="text-slate-500">No product image URL captured on card.</div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {inspectedListing.image_urls.map((u) => (
+                            <div
+                              key={u}
+                              className="p-2 rounded border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
+                            >
+                              <span className="font-mono text-[11px] break-all">{u}</span>
+                              <button
+                                type="button"
+                                onClick={() => void copyToClipboard(u, 'Image URL')}
+                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 shrink-0"
+                              >
+                                Copy
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
           {/* ==============================================================
-              5. SCAN HISTORY (Round Unique vs Daily Additions + Run Drilldown)
+              5. SCAN HISTORY
              ============================================================== */}
           {activeTab === 'history' && (
             <div className="space-y-3">
@@ -1184,18 +1446,27 @@ export function DashboardApp() {
                 <table className="w-full text-xs text-left">
                   <thead className="bg-slate-50 dark:bg-slate-800/70 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
                     <tr>
-                      <th className="py-2 px-3 font-medium">Round</th>
-                      <th className="py-2 px-3 font-medium">Trigger / Mode</th>
+                      <th className="py-2 px-3 font-medium">Session</th>
+                      <th className="py-2 px-3 font-medium">Trigger / Strategy</th>
                       <th className="py-2 px-3 font-medium">Status</th>
                       <th className="py-2 px-3 font-medium">Started / Duration</th>
-                      <th className="py-2 px-3 font-medium text-right" title="Valid / Attempted / Planned Pages">
+                      <th
+                        className="py-2 px-3 font-medium text-right"
+                        title="Valid / Attempted / Planned Pages"
+                      >
                         Pages (Val/Att/Plan)
                       </th>
                       <th className="py-2 px-3 font-medium text-right">Raw Ads</th>
-                      <th className="py-2 px-3 font-medium text-right" title="Distinct listing IDs observed within this round">
-                        Round Unique
+                      <th
+                        className="py-2 px-3 font-medium text-right"
+                        title="Distinct listing IDs observed within this session"
+                      >
+                        Session Unique
                       </th>
-                      <th className="py-2 px-3 font-medium text-right" title="Listings seen for the first time today in this round">
+                      <th
+                        className="py-2 px-3 font-medium text-right"
+                        title="Listings seen for the first time today in this session"
+                      >
                         Daily Additions
                       </th>
                       <th className="py-2 px-3 font-medium">Completion / Stop Reason</th>
@@ -1205,7 +1476,7 @@ export function DashboardApp() {
                     {runs.length === 0 ? (
                       <tr>
                         <td colSpan={9} className="py-8 text-center text-slate-500">
-                          No scan runs recorded yet.
+                          No scan sessions recorded yet.
                         </td>
                       </tr>
                     ) : (
@@ -1214,7 +1485,7 @@ export function DashboardApp() {
                           key={r.run_id}
                           onClick={() => void openRunDetail(r.run_id)}
                           className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50"
-                          title="Click to inspect category performance and errors for this run"
+                          title="Click to inspect target jobs and page scans for this session"
                         >
                           <td className="py-2 px-3 font-semibold tabular-nums">
                             #{r.round_number}
@@ -1251,14 +1522,13 @@ export function DashboardApp() {
                 </table>
               </div>
 
-              {/* Run Detail Modal */}
               {selectedRunDetail && selectedRunDetail.run && (
                 <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
                   <div className="w-full max-w-3xl max-h-[85vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded p-4 space-y-3 text-xs">
                     <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
                       <div>
                         <h3 className="text-sm font-semibold">
-                          Round #{selectedRunDetail.run.round_number} Details (
+                          Session #{selectedRunDetail.run.round_number} Details (
                           {selectedRunDetail.run.run_id})
                         </h3>
                         <p className="text-[11px] text-slate-500">
@@ -1285,7 +1555,7 @@ export function DashboardApp() {
                         </div>
                       </div>
                       <div className="p-2 border border-slate-200 dark:border-slate-800 rounded">
-                        <div className="text-slate-500">Round Unique Ads</div>
+                        <div className="text-slate-500">Session Unique Ads</div>
                         <div className="font-semibold">
                           {selectedRunDetail.run.round_unique_ads}
                         </div>
@@ -1297,15 +1567,14 @@ export function DashboardApp() {
                         </div>
                       </div>
                       <div className="p-2 border border-slate-200 dark:border-slate-800 rounded">
-                        <div className="text-slate-500">Errors / Restricted</div>
+                        <div className="text-slate-500">Images Captured</div>
                         <div className="font-semibold">
-                          {selectedRunDetail.run.error_pages} /{' '}
-                          {selectedRunDetail.run.restricted_pages}
+                          {selectedRunDetail.run.images_captured_count}
                         </div>
                       </div>
                     </div>
 
-                    <h4 className="font-semibold">Target Jobs in Round</h4>
+                    <h4 className="font-semibold">Target Jobs in Session</h4>
                     <table className="w-full text-[11px] text-left border border-slate-200 dark:border-slate-800">
                       <thead className="bg-slate-50 dark:bg-slate-800">
                         <tr>
@@ -1342,19 +1611,18 @@ export function DashboardApp() {
           )}
 
           {/* ==============================================================
-              6. SYNC & EXPORT (Local Mode State + Date Range + Diagnostics)
+              6. SYNC & EXPORT (Section 19 — Listings, Observations, Page Scans, Sessions, Manifest)
              ============================================================== */}
           {activeTab === 'sync_export' && (
             <div className="space-y-4">
-              {/* Date Range Export Panel */}
               <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold">
-                      CSV / JSON / ZIP & Diagnostics Export
+                      CSV / JSON / ZIP & Diagnostics Export (Schema v2)
                     </h3>
                     <p className="text-xs text-slate-500">
-                      Last export: {formatShortTime(runtime.last_export_at)} · Supports single day or multi-day range
+                      Last export: {formatShortTime(runtime.last_export_at)} · Includes verified image URLs & coverage · Zero credentials exported
                     </p>
                   </div>
                   <div className="flex items-center gap-2 text-xs">
@@ -1399,10 +1667,17 @@ export function DashboardApp() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleExport('csv', 'runs')}
+                    onClick={() => void handleExport('csv', 'page_scans')}
                     className="px-2.5 py-1.5 text-xs rounded border border-slate-200 dark:border-slate-700"
                   >
-                    Runs CSV
+                    Page Scans CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExport('csv', 'sessions')}
+                    className="px-2.5 py-1.5 text-xs rounded border border-slate-200 dark:border-slate-700"
+                  >
+                    Sessions CSV
                   </button>
                   <button
                     type="button"
@@ -1421,7 +1696,6 @@ export function DashboardApp() {
                 </div>
               </div>
 
-              {/* Dedicated Local Mode vs Backend Sync State */}
               {!settings.backend_enabled ? (
                 <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -1430,9 +1704,10 @@ export function DashboardApp() {
                       <StatusBadge status="local_only" />
                     </div>
                     <p className="text-xs text-slate-500 mt-1">
-                      <b>{(syncState?.backlog.local_only ?? syncBacklog.local_only).toLocaleString()}</b>{' '}
-                      observations are safely stored in local IndexedDB (`local_only`) for CSV/ZIP export.
-                      Enable Backend Integration in Settings when ready to upload to Merch Research.
+                      <b>
+                        {(syncState?.backlog.local_only ?? syncBacklog.local_only).toLocaleString()}
+                      </b>{' '}
+                      observations are stored in local IndexedDB (`local_only`) ready for CSV/ZIP export or Collector Connection handoff.
                     </p>
                   </div>
                   <button
@@ -1451,8 +1726,9 @@ export function DashboardApp() {
                         Merch Research Backend Sync ({settings.backend_base_url})
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Last successful sync: {formatShortTime(runtime.last_sync_at)} · Last
-                        heartbeat: {formatShortTime(runtime.last_heartbeat_at)}
+                        Mode: <b>{settings.auto_sync_enabled ? 'Automatic Sync' : 'Manual Sync (Default)'}</b>{' '}
+                        · Last sync: {formatShortTime(runtime.last_sync_at)} · Heartbeat:{' '}
+                        {formatShortTime(runtime.last_heartbeat_at)}
                       </p>
                     </div>
                     <button
@@ -1464,11 +1740,12 @@ export function DashboardApp() {
                     </button>
                   </div>
 
-                  {/* 7-State Sync Breakdown */}
                   <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
                     <KpiCard
                       label="Ready to Sync"
-                      value={(syncState?.backlog.ready_to_sync ?? syncBacklog.ready_to_sync).toLocaleString()}
+                      value={(
+                        syncState?.backlog.ready_to_sync ?? syncBacklog.ready_to_sync
+                      ).toLocaleString()}
                     />
                     <KpiCard
                       label="Queued"
@@ -1476,7 +1753,9 @@ export function DashboardApp() {
                     />
                     <KpiCard
                       label="Uploading"
-                      value={(syncState?.backlog.uploading ?? syncBacklog.uploading).toLocaleString()}
+                      value={(
+                        syncState?.backlog.uploading ?? syncBacklog.uploading
+                      ).toLocaleString()}
                     />
                     <KpiCard
                       label="Synced"
@@ -1485,7 +1764,9 @@ export function DashboardApp() {
                     />
                     <KpiCard
                       label="Retry Scheduled"
-                      value={(syncState?.backlog.retry_scheduled ?? syncBacklog.retry_scheduled).toLocaleString()}
+                      value={(
+                        syncState?.backlog.retry_scheduled ?? syncBacklog.retry_scheduled
+                      ).toLocaleString()}
                       tone="amber"
                     />
                     <KpiCard
@@ -1543,7 +1824,7 @@ export function DashboardApp() {
           )}
 
           {/* ==============================================================
-              7. LOGS (Search, Level, Round, Target, Code & Diagnostics Export)
+              7. LOGS
              ============================================================== */}
           {activeTab === 'logs' && (
             <div className="space-y-3">
@@ -1576,7 +1857,7 @@ export function DashboardApp() {
                     min={1}
                     value={logRoundFilter}
                     onChange={(e) => setLogRoundFilter(e.target.value)}
-                    placeholder="Round #"
+                    placeholder="Session #"
                     className="text-xs px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-transparent w-24"
                   />
 
@@ -1628,7 +1909,7 @@ export function DashboardApp() {
                     <tr>
                       <th className="py-2 px-3 font-medium">Timestamp</th>
                       <th className="py-2 px-3 font-medium">Level</th>
-                      <th className="py-2 px-3 font-medium">Round</th>
+                      <th className="py-2 px-3 font-medium">Session</th>
                       <th className="py-2 px-3 font-medium">Code</th>
                       <th className="py-2 px-3 font-medium">Message</th>
                     </tr>

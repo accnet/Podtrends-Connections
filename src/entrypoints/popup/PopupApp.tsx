@@ -15,6 +15,11 @@ import type { OverviewSnapshot } from '../../messaging/protocol';
 import { ProgressBar, StatusBadge } from '../../ui/components';
 import { applyThemePreference, sendCollectorCommand } from '../../ui/rpc-client';
 
+/**
+ * Section 15: Minimal Operational Popup
+ * Displays essential session/target progress and ONLY Start, Pause, Resume, Stop, and Open Dashboard.
+ * Never exposes Factory Reset directly in the popup.
+ */
 export function PopupApp() {
   const [snapshot, setSnapshot] = useState<OverviewSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
@@ -102,6 +107,7 @@ export function PopupApp() {
     runtime.status === 'safety_paused' ||
     runtime.status === 'paused_safety';
   const status = isSafetyLocked ? 'safety_paused' : runtime.status;
+  const activeMaxPages = runtime.current_target_max_pages || settings.default_max_pages_per_target || 250;
 
   return (
     <div className="w-[380px] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-3 select-none space-y-2.5">
@@ -113,8 +119,9 @@ export function PopupApp() {
             <StatusBadge status={status} />
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-            {settings.market} · {dailyStats.report_date}
-            {settings.simulation_fixture_mode ? ' · Dry-Run Mode' : ''}
+            {settings.market} · {dailyStats.report_date} ·{' '}
+            {settings.collection_strategy.replace('_', ' ')}
+            {settings.simulation_fixture_mode ? ' · Dry-Run' : ''}
           </p>
         </div>
 
@@ -133,7 +140,7 @@ export function PopupApp() {
             title="Open Full Dashboard"
             className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            Dashboard <ExternalLink size={11} />
+            Open Dashboard <ExternalLink size={11} />
           </button>
         </div>
       </div>
@@ -144,7 +151,9 @@ export function PopupApp() {
           <div className="flex items-start gap-2">
             <ShieldAlert size={15} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
             <div>
-              <div className="font-semibold">Active Safety Lock ({runtime.safety_lock_code ?? 'RESTRICTED'})</div>
+              <div className="font-semibold">
+                Active Safety Lock ({runtime.safety_lock_code ?? 'RESTRICTED'})
+              </div>
               <div className="text-[11px] mt-0.5 opacity-90">
                 {runtime.safety_block_reason ??
                   'Collection halted due to CAPTCHA or access restriction. Scheduled runs are locked.'}
@@ -176,12 +185,12 @@ export function PopupApp() {
               onClick={() => void handleAction('resume_safety')}
               className="py-1 px-2 text-[11px] font-medium rounded bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-40"
             >
-              Unlock & Start Round
+              Unlock & Start
             </button>
           </div>
         </div>
       ) : (
-        /* Primary Controls when NOT safety-locked */
+        /* Primary Controls: Start, Pause, Resume, Stop */
         <div className="grid grid-cols-3 gap-1.5">
           {(status === 'idle' || status === 'stopped') && (
             <button
@@ -190,7 +199,7 @@ export function PopupApp() {
               onClick={() => void handleAction('start')}
               className="col-span-3 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-medium rounded bg-slate-900 text-white hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-50"
             >
-              <Play size={13} /> Start Collection Round
+              <Play size={13} /> Start Deep Scan
             </button>
           )}
 
@@ -238,8 +247,15 @@ export function PopupApp() {
         </div>
       )}
 
-      {/* Daily Progress */}
-      <div className="p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
+      {/* Active Target Progress + Daily Target Progress */}
+      <div className="p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded space-y-2">
+        {runtime.current_category_name && (
+          <ProgressBar
+            label={`${runtime.current_category_name} (Page ${runtime.current_page} / ${activeMaxPages})`}
+            current={runtime.current_page}
+            target={activeMaxPages}
+          />
+        )}
         <ProgressBar
           label="Daily Unique Ads Target"
           current={dailyStats.daily_unique_ads}
@@ -255,27 +271,31 @@ export function PopupApp() {
             {dailyStats.daily_unique_ads.toLocaleString()}
           </div>
           <div className="text-[10px] text-slate-400">
-            Raw: {dailyStats.raw_observations.toLocaleString()} · New: {dailyStats.new_master_listings.toLocaleString()}
+            Raw: {dailyStats.raw_observations.toLocaleString()} · Img:{' '}
+            {Math.round(dailyStats.image_coverage * 100)}%
           </div>
         </div>
 
         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">Pages Scanned</div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Pages Completed</div>
           <div className="text-base font-semibold tabular-nums">
             {dailyStats.valid_pages.toLocaleString()}
           </div>
           <div className="text-[10px] text-slate-400">
-            Budget: {settings.daily_page_budget.toLocaleString()} · {dailyStats.ads_per_valid_page.toFixed(1)} ads/pg
+            Budget: {settings.daily_page_budget.toLocaleString()} ·{' '}
+            {dailyStats.ads_per_valid_page.toFixed(1)} ads/pg
           </div>
         </div>
 
         <div className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded">
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">Current Round</div>
-          <div className="text-sm font-semibold tabular-nums">
-            {runtime.current_round > 0 ? `Round #${runtime.current_round}` : '—'}
-          </div>
-          <div className="text-[10px] text-slate-400 truncate">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Active Target</div>
+          <div className="text-xs font-semibold truncate">
             {runtime.current_category_name ?? 'Idle'}
+          </div>
+          <div className="text-[10px] text-slate-400 tabular-nums">
+            {runtime.current_round > 0
+              ? `Session #${runtime.current_round} · p.${runtime.current_page}/${activeMaxPages}`
+              : 'Ready'}
           </div>
         </div>
 
@@ -294,7 +314,7 @@ export function PopupApp() {
         </div>
       </div>
 
-      {/* Important Active Warning (Action Error or Feasibility Warning) */}
+      {/* Important Active Warning */}
       {actionError && (
         <div className="p-2 rounded border border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200 text-[11px] flex items-start gap-1.5">
           <AlertTriangle size={13} className="shrink-0 mt-0.5" />
@@ -305,7 +325,8 @@ export function PopupApp() {
       {!isSafetyLocked && !actionError && feasibility.warning_message && (
         <div className="p-2 rounded border border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200 text-[10px]">
           Projected yield: ~{feasibility.projected_daily_unique_ads.toLocaleString()} unique/day (
-          {feasibility.measured_unique_yield_per_page}/pg).
+          {feasibility.actual_unique_ads_per_valid_page}/pg · {feasibility.remaining_budget_pages}{' '}
+          pg left).
         </div>
       )}
     </div>

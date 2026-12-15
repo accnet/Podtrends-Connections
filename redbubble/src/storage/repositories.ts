@@ -20,6 +20,7 @@ import {
   type RawObservation,
   type ScheduleJobConfig,
   type SessionStatus,
+  type SyncState,
 } from '../types/models';
 
 const ACTIVE_SESSION_KEY = 'active_snapshot_id';
@@ -175,7 +176,11 @@ export async function savePageCheckpoint(params: {
   const db = await getDB();
   const capturedAt = params.capturedAt ?? new Date().toISOString();
 
-  const tx = db.transaction(['sessions', 'observations', 'logs'], 'readwrite');
+  const tx = db.transaction(['sessions', 'observations', 'logs', 'sync_sessions'], 'readwrite');
+  // In the same transaction, so a page cannot slip in while the sync builds its batches.
+  if (isSealedBySync(await tx.objectStore('sync_sessions').get(params.snapshotId))) {
+    throw new Error(SEALED_MESSAGE);
+  }
   const sessionStore = tx.objectStore('sessions');
   const obsStore = tx.objectStore('observations');
   const logStore = tx.objectStore('logs');
@@ -485,9 +490,38 @@ export async function getSessionObservations(
   );
 }
 
+/** True while Merch Research is being sent this snapshot, or it waits for that. Such a snapshot must stay. */
+function isInOutbox(state: SyncState | undefined): boolean {
+  return state !== undefined && ['pending', 'sending', 'waiting'].includes(state.status);
+}
+
+/** True when Merch Research already has, or is getting, pages of this snapshot: no page may change or be added. */
+export function isSealedBySync(state: SyncState | undefined): boolean {
+  return state !== undefined && (state.batches > 0 || state.status === 'sending' || state.status === 'synced');
+}
+
+export const SEALED_MESSAGE =
+  'This snapshot was already sent to Merch Research. Start a new collection instead.';
+
+export async function assertNotSealed(snapshotId: string): Promise<void> {
+  const db = await getDB();
+  if (isSealedBySync(await db.get('sync_sessions', snapshotId))) throw new Error(SEALED_MESSAGE);
+}
+
 export async function deleteSession(snapshotId: string): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(['sessions', 'observations', 'logs', 'meta'], 'readwrite');
+  const tx = db.transaction(
+    ['sessions', 'observations', 'logs', 'meta', 'sync_sessions', 'sync_queue'],
+    'readwrite',
+  );
+
+  if ((await tx.objectStore('sync_sessions').get(snapshotId))?.status === 'sending') {
+    throw new Error('This snapshot is being sent to Merch Research. Try again when the sync has ended.');
+  }
+  await tx.objectStore('sync_sessions').delete(snapshotId);
+  for (const key of await tx.objectStore('sync_queue').index('by_snapshot').getAllKeys(snapshotId)) {
+    await tx.objectStore('sync_queue').delete(key);
+  }
 
   await tx.objectStore('sessions').delete(snapshotId);
 
@@ -519,7 +553,7 @@ export async function deleteSession(snapshotId: string): Promise<void> {
 
 /**
  * Enforces retention limit by deleting oldest terminal (completed/failed) snapshots
- * exceeding `maxSnapshots`. Never deletes running or paused sessions.
+ * exceeding `maxSnapshots`. Never deletes running or paused sessions, nor one that still has to reach Merch Research.
  */
 export async function applySnapshotRetention(maxSnapshots: number): Promise<number> {
   if (!Number.isFinite(maxSnapshots) || maxSnapshots < 1) return 0;
@@ -529,7 +563,9 @@ export async function applySnapshotRetention(maxSnapshots: number): Promise<numb
   );
   if (terminal.length <= maxSnapshots) return 0;
 
-  const toDelete = terminal.slice(maxSnapshots);
+  const db = await getDB();
+  const states = new Map((await db.getAll('sync_sessions')).map((s) => [s.snapshot_id, s]));
+  const toDelete = terminal.slice(maxSnapshots).filter((s) => !isInOutbox(states.get(s.snapshot_id)));
   for (const s of toDelete) {
     await deleteSession(s.snapshot_id);
   }

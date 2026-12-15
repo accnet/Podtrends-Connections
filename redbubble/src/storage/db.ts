@@ -4,10 +4,12 @@ import type {
   CollectionSession,
   RankingObservation,
   ScheduleJobConfig,
+  SyncBatch,
+  SyncState,
 } from '../types/models';
 
 export const DB_NAME = 'merch-collector-db';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export interface MetaRecord {
   key: string;
@@ -49,6 +51,19 @@ export interface MerchCollectorDBSchema extends DBSchema {
     value: ScheduleJobConfig;
     indexes: {
       by_updated_at: string;
+    };
+  };
+  /** One row per snapshot that was ever sent or queued (src/sync). */
+  sync_sessions: {
+    key: string;
+    value: SyncState;
+  };
+  /** The outbox: the exact bytes of every batch until the server confirmed the snapshot. */
+  sync_queue: {
+    key: [string, number];
+    value: SyncBatch;
+    indexes: {
+      by_snapshot: string;
     };
   };
 }
@@ -94,6 +109,17 @@ export function getDB(): Promise<IDBPDatabase<MerchCollectorDBSchema>> {
             keyPath: 'id',
           });
           schedStore.createIndex('by_updated_at', 'updated_at');
+        }
+
+        // v3: sync with Merch Research.
+        if (!db.objectStoreNames.contains('sync_sessions')) {
+          db.createObjectStore('sync_sessions', { keyPath: 'snapshot_id' });
+        }
+        if (!db.objectStoreNames.contains('sync_queue')) {
+          const queue = db.createObjectStore('sync_queue', {
+            keyPath: ['snapshot_id', 'seq'],
+          });
+          queue.createIndex('by_snapshot', 'snapshot_id');
         }
       },
     });

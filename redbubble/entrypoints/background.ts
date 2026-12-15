@@ -6,12 +6,14 @@ import {
 import {
   executeScheduledJob,
   getBatchTestState,
+  handleSessionCompletedForScheduler,
   initializeSchedulerListeners,
   removeAndSyncSchedule,
   startBatchConsecutiveTest,
   stopBatchConsecutiveTest,
   syncAllScheduleAlarms,
   upsertAndSyncSchedule,
+  WATCHDOG_ALARM_NAME,
 } from '../src/core/scheduler';
 import {
   captureCurrentTabIntoSession,
@@ -19,13 +21,36 @@ import {
   handleContentPageReady,
   inspectTabState,
   pauseCollectionSession,
+  registerSessionCompletionHook,
   resumeCollectionSession,
   startNewCollection,
 } from '../src/core/session-manager';
 import { recoverInterruptedSessions } from '../src/storage/repositories';
+import { ALARM_SYNC_CONTINUE, CollectorSyncClient, browserPlatform } from '../src/sync/client';
+import { handleSyncCommand } from '../src/sync/commands';
+import { queueForAutomaticSync } from '../src/sync/store';
 
 export default defineBackground(() => {
   initializeSchedulerListeners();
+
+  const syncClient = new CollectorSyncClient(browserPlatform());
+
+  registerSessionCompletionHook(async (session) => {
+    // Queued before the scheduler cleans up old snapshots, so it cannot remove one that still has to be sent.
+    await queueForAutomaticSync(session);
+    try {
+      await handleSessionCompletedForScheduler(session);
+    } finally {
+      await syncClient.start('automatic');
+    }
+  });
+
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === ALARM_SYNC_CONTINUE) void syncClient.resumeIfNeeded();
+    // Every 15 minutes: sends what an unreachable server left behind. Does nothing when nothing waits.
+    if (alarm.name === WATCHDOG_ALARM_NAME) void syncClient.start('automatic');
+  });
+  void syncClient.resumeIfNeeded();
 
   // Recover any interrupted session AND restore 24/7 schedule alarms on worker startup
   void (async () => {
@@ -163,6 +188,16 @@ export default defineBackground(() => {
                 });
               }
               sendResponse({ ok: true });
+              return;
+            }
+            case 'MR_GET_STATE':
+            case 'MR_SAVE':
+            case 'MR_SET_AUTOMATIC':
+            case 'MR_TEST_CONNECTION':
+            case 'MR_SYNC_NOW':
+            case 'MR_RETRY':
+            case 'MR_SEND_TEST_SNAPSHOT': {
+              sendResponse({ ok: true, data: await handleSyncCommand(syncClient, message) });
               return;
             }
             default: {

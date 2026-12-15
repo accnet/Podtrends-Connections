@@ -1,0 +1,1573 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Collector Sync API: Redbubble",
+    "version": "1.0.0",
+    "description": "1.0.0 (redbubble-collector-connection T3). How the Merch Collector browser extension delivers Redbubble listing snapshots. Same protocol, paths, headers and token as collector-sync-api (Etsy Ads); the platform of the token decides which of the two contracts applies. Order: hello, PUT session, PUT batches, POST finalize. Every call can be repeated. The snapshot is stored at finalize, with the rules of the CSV import. Artist names are never sent. The guide is docs/integrations/redbubble-collector/INTEGRATION-GUIDE.md."
+  },
+  "security": [
+    {
+      "collectorToken": []
+    }
+  ],
+  "paths": {
+    "/collectors/v1/hello": {
+      "post": {
+        "operationId": "collectorHello",
+        "summary": "Check token and version; read limits and settings",
+        "description": "Answers while sync is paused or not approved, so the collector can say why.",
+        "parameters": [
+          {
+            "name": "X-Collector-Protocol",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HelloRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Hello"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request ended early.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "invalid_token, token_revoked or token_expired. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "connection_disabled, sync_paused, policy_not_approved or automatic_sync_disabled. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_encoding.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_payload, observation_too_old or clock_skew; `fields` names the field and the rule, never the value.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "unsupported_protocol, or extension_outdated with `minimum_extension_version`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited; wait for Retry-After.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store_unavailable; wait for Retry-After and send the same bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "collector_mismatch: the connection belongs to another installation. collector_in_use: another working connection already serves this installation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/collectors/v1/sessions/{session_id}": {
+      "put": {
+        "operationId": "putSyncSession",
+        "summary": "Register a session or update it",
+        "description": "market, started_at and data_class cannot change later (409 session_conflict). Registering an unfinished session again restarts its 7 days, so a collector that was offline can continue. Status `finalized` in the answer means the server already has the whole session, for example from an imported file: mark it as synced and send nothing. Registering with trigger=automatic needs the platform switch and the connection switch.",
+        "parameters": [
+          {
+            "name": "X-Collector-Protocol",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^rb_[0-9]{8}_[0-9]{6}_[a-z0-9]{1,32}$"
+            },
+            "description": "The snapshot id of the extension."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request ended early.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "invalid_token, token_revoked or token_expired. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "connection_disabled, sync_paused, policy_not_approved or automatic_sync_disabled. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_encoding.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_payload, query_not_supported, observation_too_old or clock_skew; `fields` names the field and the rule, never the value.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "unsupported_protocol.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited; wait for Retry-After.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store_unavailable; wait for Retry-After and send the same bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "session_not_found: unknown, or it belongs to another connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "session_conflict.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getSyncSession",
+        "summary": "Status and received batches",
+        "description": "",
+        "parameters": [
+          {
+            "name": "X-Collector-Protocol",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^rb_[0-9]{8}_[0-9]{6}_[a-z0-9]{1,32}$"
+            },
+            "description": "The snapshot id of the extension."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request ended early.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "invalid_token, token_revoked or token_expired. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "connection_disabled, sync_paused, policy_not_approved or automatic_sync_disabled. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_encoding.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_payload, observation_too_old or clock_skew; `fields` names the field and the rule, never the value.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "unsupported_protocol.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited; wait for Retry-After.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store_unavailable; wait for Retry-After and send the same bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "session_not_found: unknown, or it belongs to another connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/collectors/v1/sessions/{session_id}/batches/{seq}": {
+      "put": {
+        "operationId": "putSyncBatch",
+        "summary": "Receive one batch completely or not at all",
+        "description": "The same bytes again answer `duplicate`, also after finalize and after 7 days. The sha256 is taken over the received bytes. A page that is already stored is skipped and counted in warnings.pages_already_stored. A page that was stored only partly read gains its missing ads.",
+        "parameters": [
+          {
+            "name": "X-Collector-Protocol",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^rb_[0-9]{8}_[0-9]{6}_[a-z0-9]{1,32}$"
+            },
+            "description": "The snapshot id of the extension."
+          },
+          {
+            "name": "seq",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "At most 1000000."
+            }
+          },
+          {
+            "name": "X-Content-SHA256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Batch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "checksum_mismatch; send the same bytes again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "invalid_token, token_revoked or token_expired. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "connection_disabled, sync_paused, policy_not_approved or automatic_sync_disabled. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_encoding.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_payload, session_too_large, observation_too_old or clock_skew.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "unsupported_protocol.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited; wait for Retry-After.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store_unavailable; wait for Retry-After and send the same bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "session_not_found: unknown, or it belongs to another connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "batch_conflict, page_scan_conflict (a page number was already sent with other content) or session_finalized.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "session_expired: more than 7 days since the session was registered. Register it again (PUT) and go on.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/collectors/v1/sessions/{session_id}/finalize": {
+      "post": {
+        "operationId": "finalizeSyncSession",
+        "summary": "Compare counts, store the snapshot and close the session",
+        "description": "Repeating the same body answers the first result.",
+        "parameters": [
+          {
+            "name": "X-Collector-Protocol",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          },
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^rb_[0-9]{8}_[0-9]{6}_[a-z0-9]{1,32}$"
+            },
+            "description": "The snapshot id of the extension."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FinalizeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Finalized"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request ended early.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "invalid_token, token_revoked or token_expired. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "connection_disabled, sync_paused, policy_not_approved or automatic_sync_disabled. Stop and keep the outbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_encoding.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "snapshot_rejected with `reason`: the snapshot fails the rules of the CSV import. Also invalid_payload, observation_too_old or clock_skew.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "426": {
+            "description": "unsupported_protocol.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited; wait for Retry-After.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store_unavailable; wait for Retry-After and send the same bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "session_not_found: unknown, or it belongs to another connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "incomplete with missing_batches, count_mismatch with differences, snapshot_conflict (another import stored this snapshot with other content) or session_finalized.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "session_expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "collectorToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "ptc_live_ and 32 characters; shown once in System Settings. Valid for /collectors/v1 only."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "detail",
+          "error_code"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string",
+            "enum": [
+              "invalid_token",
+              "token_revoked",
+              "token_expired",
+              "connection_disabled",
+              "sync_paused",
+              "policy_not_approved",
+              "automatic_sync_disabled",
+              "unsupported_protocol",
+              "extension_outdated",
+              "unsupported_encoding",
+              "rate_limited",
+              "payload_too_large",
+              "checksum_mismatch",
+              "invalid_payload",
+              "clock_skew",
+              "observation_too_old",
+              "session_not_found",
+              "session_conflict",
+              "session_finalized",
+              "session_expired",
+              "batch_conflict",
+              "page_scan_conflict",
+              "incomplete",
+              "count_mismatch",
+              "client_disconnected",
+              "store_unavailable",
+              "collector_mismatch",
+              "collector_in_use",
+              "query_not_supported",
+              "session_too_large",
+              "snapshot_conflict",
+              "snapshot_rejected"
+            ]
+          }
+        }
+      },
+      "HelloRequest": {
+        "type": "object",
+        "required": [
+          "collector_id",
+          "extension_version"
+        ],
+        "properties": {
+          "collector_id": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:\\-]{7,199}$",
+            "description": "`collector_id` of the installation. The connection is tied to the first one it sees."
+          },
+          "extension_version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "browser": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "client_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "Hello": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connection_id",
+          "platform",
+          "protocols",
+          "contract_version",
+          "minimum_extension_version",
+          "server_time",
+          "limits",
+          "accept_observations_after",
+          "sync",
+          "config_version",
+          "policy"
+        ],
+        "properties": {
+          "connection_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "redbubble"
+            ]
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "contract_version": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "description": "Version of this contract on the server. The same major version stays compatible."
+          },
+          "minimum_extension_version": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "description": "An older extension is refused with 426 extension_outdated."
+          },
+          "server_time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "max_body_bytes",
+              "max_pages",
+              "max_observations"
+            ],
+            "properties": {
+              "max_body_bytes": {
+                "type": "integer"
+              },
+              "max_pages": {
+                "type": "integer"
+              },
+              "max_observations": {
+                "type": "integer"
+              }
+            }
+          },
+          "accept_observations_after": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Older snapshots are refused: the retention of Merch Research would delete them at once."
+          },
+          "sync": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "manual",
+              "automatic"
+            ],
+            "properties": {
+              "manual": {
+                "type": "boolean"
+              },
+              "automatic": {
+                "type": "boolean"
+              }
+            }
+          },
+          "config_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "policy": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "live_collection",
+              "synthetic_only"
+            ],
+            "properties": {
+              "live_collection": {
+                "type": "boolean"
+              },
+              "synthetic_only": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "SessionRequest": {
+        "type": "object",
+        "required": [
+          "category",
+          "sort_type",
+          "started_at",
+          "collection_status",
+          "data_class"
+        ],
+        "properties": {
+          "market": {
+            "type": "string",
+            "pattern": "^[A-Za-z]{2}$",
+            "default": "us",
+            "description": "Country label of the browser. The store is always Redbubble US."
+          },
+          "category": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,64}$"
+          },
+          "sort_type": {
+            "type": "string",
+            "pattern": "^[a-z][a-z_]{0,39}$"
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000,
+            "description": "Search words of the listing. A listing with search words is refused with query_not_supported."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "collection_status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "completed",
+              "stopped",
+              "failed"
+            ]
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "manual",
+              "automatic"
+            ],
+            "default": "manual",
+            "description": "What started this upload: a person, or the collector by itself. Not what started the scan."
+          },
+          "data_class": {
+            "type": "string",
+            "enum": [
+              "synthetic",
+              "live"
+            ]
+          },
+          "planned_pages": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "At most 10000000."
+          },
+          "extension_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          }
+        }
+      },
+      "Receipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "status",
+          "pages",
+          "observations",
+          "warnings",
+          "payload_sha256"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "imported",
+              "duplicate"
+            ]
+          },
+          "pages": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "observations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pages_already_stored"
+            ],
+            "properties": {
+              "pages_already_stored": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "payload_sha256": {
+            "type": "string"
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session_id",
+          "status",
+          "collection_status",
+          "market",
+          "data_class",
+          "trigger",
+          "started_at",
+          "planned_pages",
+          "finished_at",
+          "finalized_at",
+          "finalize_result",
+          "category",
+          "sort_type"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "pattern": "^rb_[0-9]{8}_[0-9]{6}_[a-z0-9]{1,32}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "finalized",
+              "voided",
+              "abandoned"
+            ]
+          },
+          "collection_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "market": {
+            "type": "string"
+          },
+          "data_class": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "planned_pages": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "finalized_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "finalize_result": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "batches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "seq",
+                "payload_sha256",
+                "pages",
+                "observations",
+                "warnings",
+                "imported_at"
+              ],
+              "properties": {
+                "seq": {
+                  "type": "integer"
+                },
+                "payload_sha256": {
+                  "type": "string"
+                },
+                "pages": {
+                  "type": "integer"
+                },
+                "observations": {
+                  "type": "integer"
+                },
+                "warnings": {
+                  "type": "object"
+                },
+                "imported_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          },
+          "category": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string"
+          }
+        }
+      },
+      "Batch": {
+        "type": "object",
+        "required": [
+          "pages"
+        ],
+        "properties": {
+          "pages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Page"
+            },
+            "minItems": 1,
+            "maxItems": 50
+          }
+        }
+      },
+      "Page": {
+        "type": "object",
+        "required": [
+          "page_no",
+          "captured_at",
+          "items"
+        ],
+        "properties": {
+          "page_no": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "At most 32767."
+          },
+          "captured_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "rank_method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            }
+          }
+        }
+      },
+      "FinalizeRequest": {
+        "type": "object",
+        "required": [
+          "collection_status",
+          "finished_at",
+          "expected"
+        ],
+        "properties": {
+          "collection_status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "stopped",
+              "failed"
+            ]
+          },
+          "stop_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64
+          },
+          "finished_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expected": {
+            "type": "object",
+            "required": [
+              "batches",
+              "pages",
+              "observations"
+            ],
+            "properties": {
+              "batches": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "At most 1000000."
+                },
+                "maxItems": 10000,
+                "minItems": 1
+              },
+              "pages": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "observations": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "abandoned": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "seq",
+                "reason"
+              ],
+              "properties": {
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reason": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "replaced_by": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            },
+            "maxItems": 1000
+          }
+        }
+      },
+      "Finalized": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "expected",
+          "received",
+          "snapshot",
+          "warnings",
+          "coverage",
+          "abandoned"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "finalized"
+            ]
+          },
+          "expected": {
+            "type": "object"
+          },
+          "received": {
+            "type": "object"
+          },
+          "snapshot": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "rows",
+              "works",
+              "rows_rejected"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "imported",
+                  "duplicate",
+                  "checked"
+                ],
+                "description": "duplicate: the same snapshot was already stored, for example from a file. checked: synthetic data passed every rule and was not stored."
+              },
+              "rows": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "works": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "rows_rejected": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "coverage": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "At most 1."
+          },
+          "abandoned": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "Item": {
+        "type": "object",
+        "required": [
+          "position",
+          "work_id",
+          "title",
+          "product_url"
+        ],
+        "properties": {
+          "position": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "At most 32767. Place on the page, unique in the page."
+          },
+          "work_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Below 2^53. A connection for synthetic data takes only 9000000000000 to 9000999999999, a live one everything else."
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "The design's title. Never the preview text that names the artist."
+          },
+          "product_url": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "https://www.redbubble.com/i/<type>/<title>-by-<artist>/<work_id>/<code>"
+          },
+          "artist_slug": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000,
+            "description": "Only a counting key. Left out, it is read from product_url."
+          },
+          "product_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000
+          },
+          "product_variant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000
+          },
+          "image_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 1000,
+            "description": "Kept only when it starts with https://ih1.redbubble.net/."
+          },
+          "price": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[A-Z]{3}$"
+          },
+          "rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "Kept for audits, never used as a signal."
+          }
+        }
+      }
+    }
+  }
+}

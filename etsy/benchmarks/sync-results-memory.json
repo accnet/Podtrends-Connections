@@ -1,0 +1,51 @@
+{
+  "target": "in-memory server",
+  "node": "v20.20.2",
+  "results": [
+    {
+      "sessions": 2,
+      "pages": 100,
+      "sightings": 1600,
+      "listings": 1008,
+      "sync_ms": 198,
+      "sightings_per_second": 8081,
+      "requests": 8,
+      "sent_mb": 0.5,
+      "request_p50_ms": 5,
+      "request_max_ms": 26,
+      "heap_growth_mb": 6.9,
+      "second_run_requests": 1,
+      "second_run_sightings": 0
+    },
+    {
+      "sessions": 5,
+      "pages": 1000,
+      "sightings": 16000,
+      "listings": 10000,
+      "sync_ms": 1387,
+      "sightings_per_second": 11536,
+      "requests": 32,
+      "sent_mb": 4.8,
+      "request_p50_ms": 1,
+      "request_max_ms": 2,
+      "heap_growth_mb": 192.2,
+      "second_run_requests": 1,
+      "second_run_sightings": 0
+    },
+    {
+      "sessions": 16,
+      "pages": 4000,
+      "sightings": 64000,
+      "listings": 40000,
+      "sync_ms": 5919,
+      "sightings_per_second": 10813,
+      "requests": 113,
+      "sent_mb": 19.1,
+      "request_p50_ms": 1,
+      "request_max_ms": 2,
+      "heap_growth_mb": -58.7,
+      "second_run_requests": 1,
+      "second_run_sightings": 0
+    }
+  ]
+}

@@ -2,14 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import 'fake-indexeddb/auto';
 import { JSDOM } from 'jsdom';
-import { MerchResearchCollectorBackend } from '../server/merch-research-adapter/mock-server';
 import { MockBrowserAdapter } from '../src/adapters/browser-adapter';
 import { ScanEngine } from '../src/engine/scan-engine';
 import { buildRoundRunAndTasks } from '../src/engine/scheduler';
 import { extractAdsFromDocument } from '../src/extractor/page-extractor';
 import { ingestObservationsBatch } from '../src/pipeline/deduplicator';
 import { buildExportArtifacts } from '../src/pipeline/exporter';
-import { BackendSyncClient } from '../src/pipeline/sync-client';
 import { createEmptyDailyRollup, getDb, resetDatabaseForTesting } from '../src/storage/db';
 import {
   enqueueScanTasks,
@@ -18,7 +16,6 @@ import {
   getDailyStatsSummary,
   getSettings,
   getStorageDiagnostics,
-  promoteLocalOnlyToReadyForSync,
   queryMasterListings,
   saveRuntimeState,
   saveScanJobs,
@@ -218,13 +215,12 @@ async function runBenchmarkSuite() {
   const recoveryMs = performance.now() - recT0;
 
   // ------------------------------------------------------------------
-  // 4. 20,000-Observation Pipeline Soak + 9-File Export v2 + Sync
+  // 4. 20,000-Observation Pipeline Soak + 9-File Export v2 (sync: benchmarks/sync-benchmark.ts)
   // ------------------------------------------------------------------
-  console.log('[4/6] Running 20,000-Observation Pipeline Soak, Export v2 & Sync Benchmark...');
+  console.log('[4/6] Running 20,000-Observation Pipeline Soak & Export v2 Benchmark...');
   await resetDatabaseForTesting();
   await saveSettings({
     backend_enabled: false,
-    sync_batch_size: 250,
   });
 
   const heapStart = heapMb();
@@ -314,31 +310,6 @@ async function runBenchmarkSuite() {
     (sum, content) => sum + Buffer.byteLength(content, 'utf8'),
     0
   );
-
-  // Manual Sync Benchmark (20,000 observations uploaded in batches of 250)
-  await saveSettings({
-    backend_enabled: true,
-    auto_sync_enabled: false,
-    backend_base_url: 'http://merch-research.local',
-    backend_api_token: 'bench_tok',
-    sync_batch_size: 250,
-    sync_max_payload_kb: 1024,
-  });
-  await promoteLocalOnlyToReadyForSync();
-  const backend = new MerchResearchCollectorBackend('bench_tok');
-  const syncClient = new BackendSyncClient(async (_input, init) => {
-    const body = JSON.parse(String(init?.body ?? '{}'));
-    const out = await backend.handleRequest(
-      'POST',
-      '/api/collectors/etsy/ads/observations/batch',
-      { authorization: 'Bearer bench_tok' },
-      body
-    );
-    return new Response(JSON.stringify(out.json), { status: out.status });
-  });
-  const syncT0 = performance.now();
-  const syncRes = await syncClient.syncPendingObservations();
-  const syncElapsedMs = performance.now() - syncT0;
 
   // ------------------------------------------------------------------
   // 5. Synthetic Scale Tiers Benchmark (10K, 40K, 100K Listings)
@@ -610,7 +581,7 @@ async function runBenchmarkSuite() {
       round_planning_latency_ms: Number(planMs.toFixed(2)),
       crash_recovery_latency_ms: Number(recoveryMs.toFixed(2)),
     },
-    soak_export_sync_benchmark: {
+    soak_export_benchmark: {
       pages_ingested: SOAK_PAGES,
       raw_observations: dailyStats.raw_observations,
       unique_ads_collected: dailyStats.daily_unique_ads,
@@ -622,9 +593,6 @@ async function runBenchmarkSuite() {
       ingestion_obs_per_sec: Math.round((dailyStats.raw_observations / soakElapsedMs) * 1000),
       export_9_files_build_ms: Number(exportBuildMs.toFixed(2)),
       export_bundle_uncompressed_bytes: exportTotalBytes,
-      sync_20k_observations_ms: Number(syncElapsedMs.toFixed(2)),
-      sync_obs_per_sec: Math.round((syncRes.syncedObservations / syncElapsedMs) * 1000),
-      sync_batches_processed: syncRes.batchesProcessed,
       memory_heap_start_mb: heapStart,
       memory_heap_mid_mb: heapMid,
       memory_heap_after_soak_mb: heapAfterSoak,

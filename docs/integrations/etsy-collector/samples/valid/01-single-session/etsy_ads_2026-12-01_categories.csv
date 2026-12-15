@@ -1,0 +1,20 @@
+id,name,parent_category,sort_order,source_type,scan_mode,enabled,priority,configured_max_pages,effective_max_pages,current_page,last_successful_page,next_page,last_status,attempted_pages,valid_pages,raw_ads_collected,unique_ads_collected,new_listings_collected,listings_with_image_count,image_coverage,duplicate_rate,discovery_rate,unique_ads_per_page,target_health,last_outcome,last_scanned_at
+clothing,Clothing,Clothing,1,category,deep_scan,false,85,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+clothing-tshirts,T-shirts,Clothing,2,search,deep_scan,true,98,3,3,3,3,1,completed,3,3,32,28,28,25,0.8929,0.125,0.875,9.33,healthy,SUCCESS_ZERO_ADS,2026-12-01T02:00:17.704Z
+clothing-sweatshirts,Sweatshirts,Clothing,3,search,deep_scan,false,96,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+clothing-hoodies,Hoodies,Clothing,4,search,deep_scan,false,94,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+clothing-tank-tops,Tank Tops,Clothing,5,search,deep_scan,false,80,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+home-mugs,Mugs,Home & Living,6,subcategory,deep_scan,true,92,1,1,1,1,1,completed,1,1,12,10,10,9,0.9,0.1667,0.8333,10,healthy,SUCCESS_WITH_ADS,2026-12-01T02:00:22.944Z
+home-drinkware,Drinkware,Home & Living,7,subcategory,deep_scan,false,79,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+home-tumblers,Tumblers,Home & Living,8,search,deep_scan,false,90,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+home-blankets,Blankets,Home & Living,9,subcategory,deep_scan,false,88,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+home-pillows,Pillows,Home & Living,10,search,deep_scan,false,76,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+home-ornaments,Ornaments,Home & Living,11,search,deep_scan,false,78,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+acc-tote-bags,Tote Bags,Accessories,12,search,deep_scan,false,86,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+acc-hats,Hats,Accessories,13,subcategory,deep_scan,false,77,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+acc-phone-cases,Phone Cases,Accessories,14,search,deep_scan,false,84,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+art-posters,Posters,Art & Other POD,15,search,deep_scan,false,85,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+art-canvas-prints,Canvas Prints,Art & Other POD,16,search,deep_scan,false,75,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+art-wall-art,Wall Art,Art & Other POD,17,subcategory,deep_scan,false,73,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+paper-stickers,Stickers,Art & Other POD,18,search,deep_scan,false,87,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,
+paper-greeting-cards,Greeting Cards,Art & Other POD,19,subcategory,deep_scan,false,72,250,250,0,0,1,idle,0,0,0,0,0,0,0,0,0,0,untested,,

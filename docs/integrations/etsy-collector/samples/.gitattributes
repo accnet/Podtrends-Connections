@@ -1,0 +1,2 @@
+# Byte-exact fixtures: SHA256SUMS must survive a checkout on Windows.
+* -text

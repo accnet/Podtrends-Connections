@@ -1,0 +1,282 @@
+{
+  "valid/01-single-session.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 38,
+    "distinct_listings": 38,
+    "observations": 44,
+    "distinct_observation_keys": 44,
+    "sessions": 1,
+    "session_statuses": {
+      "completed": 1
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 4,
+    "page_scan_results": {
+      "ok": 3,
+      "zero_ads": 1
+    },
+    "report_dates": [
+      "2026-12-01"
+    ],
+    "observed_utc_dates": [
+      "2026-12-01"
+    ],
+    "listings_without_image": 4,
+    "listings_without_shop_name": 4
+  },
+  "valid/02a-same-day-first-export.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 16,
+    "distinct_listings": 16,
+    "observations": 16,
+    "distinct_observation_keys": 16,
+    "sessions": 1,
+    "session_statuses": {
+      "completed": 1
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 1,
+    "page_scan_results": {
+      "ok": 1
+    },
+    "report_dates": [
+      "2026-12-02"
+    ],
+    "observed_utc_dates": [
+      "2026-12-02"
+    ],
+    "listings_without_image": 1,
+    "listings_without_shop_name": 1
+  },
+  "valid/02b-same-day-second-export.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 24,
+    "distinct_listings": 24,
+    "observations": 32,
+    "distinct_observation_keys": 32,
+    "sessions": 2,
+    "session_statuses": {
+      "completed": 2
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 2,
+    "page_scan_results": {
+      "ok": 2
+    },
+    "report_dates": [
+      "2026-12-02"
+    ],
+    "observed_utc_dates": [
+      "2026-12-02"
+    ],
+    "listings_without_image": 2,
+    "listings_without_shop_name": 2,
+    "after_importing_02a": {
+      "new_observations": 16,
+      "duplicate_observations": 16
+    }
+  },
+  "valid/03-errors-and-captcha.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 24,
+    "distinct_listings": 24,
+    "observations": 24,
+    "distinct_observation_keys": 24,
+    "sessions": 2,
+    "session_statuses": {
+      "completed": 1,
+      "stopped": 1
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 5,
+    "page_scan_results": {
+      "captcha": 1,
+      "network_error": 1,
+      "ok": 3
+    },
+    "report_dates": [
+      "2026-12-03"
+    ],
+    "observed_utc_dates": [
+      "2026-12-03"
+    ],
+    "listings_without_image": 3,
+    "listings_without_shop_name": 3
+  },
+  "valid/04a-cross-midnight-day1.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 18,
+    "distinct_listings": 18,
+    "observations": 20,
+    "distinct_observation_keys": 20,
+    "sessions": 1,
+    "session_statuses": {
+      "completed": 1
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 2,
+    "page_scan_results": {
+      "ok": 2
+    },
+    "report_dates": [
+      "2026-12-04"
+    ],
+    "observed_utc_dates": [
+      "2026-12-04"
+    ],
+    "listings_without_image": 2,
+    "listings_without_shop_name": 2
+  },
+  "valid/04b-cross-midnight-day2.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 18,
+    "distinct_listings": 18,
+    "observations": 20,
+    "distinct_observation_keys": 20,
+    "sessions": 0,
+    "session_statuses": {},
+    "session_ids_referenced_but_missing": [
+      "ses_r1_mx9890ao_46a2bd5f-b66"
+    ],
+    "page_scans": 2,
+    "page_scan_results": {
+      "ok": 2
+    },
+    "report_dates": [
+      "2026-12-05"
+    ],
+    "observed_utc_dates": [
+      "2026-12-04"
+    ],
+    "listings_without_image": 2,
+    "listings_without_shop_name": 2
+  },
+  "valid/05-multi-day-range.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 36,
+    "distinct_listings": 20,
+    "observations": 36,
+    "distinct_observation_keys": 36,
+    "sessions": 3,
+    "session_statuses": {
+      "completed": 3
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 3,
+    "page_scan_results": {
+      "ok": 3
+    },
+    "report_dates": [
+      "2026-12-06",
+      "2026-12-07",
+      "2026-12-08"
+    ],
+    "observed_utc_dates": [
+      "2026-12-06",
+      "2026-12-07",
+      "2026-12-08"
+    ],
+    "listings_without_image": 4,
+    "listings_without_shop_name": 4
+  },
+  "valid/06-empty-day.zip": {
+    "schema_version": 2,
+    "extension_version": "1.2.0",
+    "listing_rows": 0,
+    "distinct_listings": 0,
+    "observations": 0,
+    "distinct_observation_keys": 0,
+    "sessions": 0,
+    "session_statuses": {},
+    "session_ids_referenced_but_missing": [],
+    "page_scans": 0,
+    "page_scan_results": {},
+    "report_dates": [],
+    "observed_utc_dates": [],
+    "listings_without_image": null,
+    "listings_without_shop_name": 0
+  },
+  "legacy/v1.0.0-schema1.zip": {
+    "schema_version": 1,
+    "extension_version": null,
+    "listing_rows": 11,
+    "distinct_listings": 11,
+    "observations": 11,
+    "distinct_observation_keys": 11,
+    "sessions": 1,
+    "session_statuses": {
+      "completed": 1
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": null,
+    "page_scan_results": null,
+    "report_dates": [
+      "2026-11-20"
+    ],
+    "observed_utc_dates": [
+      "2026-11-20"
+    ],
+    "listings_without_image": null,
+    "listings_without_shop_name": 1,
+    "source_commit": "71f20ec"
+  },
+  "legacy/v1.1.0-schema1.zip": {
+    "schema_version": 1,
+    "extension_version": null,
+    "listing_rows": 20,
+    "distinct_listings": 20,
+    "observations": 24,
+    "distinct_observation_keys": 24,
+    "sessions": 1,
+    "session_statuses": {
+      "completed": 1
+    },
+    "session_ids_referenced_but_missing": [],
+    "page_scans": null,
+    "page_scan_results": null,
+    "report_dates": [
+      "2026-11-20"
+    ],
+    "observed_utc_dates": [
+      "2026-11-20"
+    ],
+    "listings_without_image": null,
+    "listings_without_shop_name": 2,
+    "source_commit": "631f9e7"
+  },
+  "invalid/missing-manifest.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "manifest.json is absent"
+  },
+  "invalid/unsupported-schema-version.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "manifest schema_version is 99"
+  },
+  "invalid/missing-required-column.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "observations.csv has no listing_id column"
+  },
+  "invalid/bad-rows.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "observations.csv data rows 1-3: non-numeric listing_id, invalid observed_at, is_ad=false; the rest are valid"
+  },
+  "invalid/count-mismatch.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "the last 5 observation rows are missing, manifest counts unchanged"
+  },
+  "invalid/conflicting-observation.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "observations.csv data row 1 keeps its observation_id but points to another listing_id; import 01-single-session first"
+  },
+  "invalid/path-traversal-entry.zip": {
+    "based_on": "valid/01-single-session.zip",
+    "defect": "contains a harmless entry named ../../outside.csv"
+  }
+}

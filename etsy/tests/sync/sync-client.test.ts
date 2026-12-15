@@ -399,6 +399,15 @@ describe('connection', () => {
     expect(server.requests.map((r) => r.path)).toEqual(['/hello']);
     expect(SYNTHETIC_ID).toBeGreaterThan(1_400_000_000);
   });
+
+  it('does not send a US session whose prices are in another currency', async () => {
+    await seedSession('ses_vietnam', { priceText: '₫370102' });
+    await seedSession('ses_us______', { firstListing: 50 });
+    await sync();
+    expect(await getSyncSession('ses_vietnam')).toMatchObject({ status: 'blocked', problem: { code: 'wrong_region' } });
+    expect(server.sent('/sessions').filter((r) => r.path.includes('ses_vietnam'))).toEqual([]);
+    expect(await getSyncSession('ses_us______')).toMatchObject({ status: 'synced' });
+  });
 });
 
 describe('automatic sync', () => {

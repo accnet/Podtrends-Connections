@@ -8,26 +8,28 @@ interface CoreTarget {
   season?: { start: string; end: string };
 }
 
+/** The deepest page a target may have. Etsy ends a search earlier (page 20 on 2026-12-15), and the group ends with it. */
+const MAX_PAGES = 250;
+
 /**
- * The few POD groups worth a daily scan. Page numbers are a starting point: no measured yield per page existed when they
- * were chosen. They are keywords, not Etsy categories, because categories such as Mugs mix in handmade goods.
+ * The few POD groups worth a daily scan. They are keywords, not Etsy categories, because categories such as Mugs mix in handmade goods.
  */
 export const CORE_POD_TARGETS: readonly CoreTarget[] = [
-  { id: 'clothing-tshirts', query: 'graphic t-shirt', pages: 60 },
-  { id: 'clothing-sweatshirts', query: 'graphic sweatshirt', pages: 50 },
-  { id: 'clothing-hoodies', query: 'graphic hoodie', pages: 30 },
-  { id: 'home-mugs', query: 'custom mug', pages: 30 },
-  { id: 'home-blankets', query: 'personalized blanket', pages: 20 },
-  { id: 'home-ornaments', query: 'custom ornament', pages: 20, season: { start: '08-01', end: '12-15' } },
+  { id: 'clothing-tshirts', query: 'graphic t-shirt', pages: MAX_PAGES },
+  { id: 'clothing-sweatshirts', query: 'graphic sweatshirt', pages: MAX_PAGES },
+  { id: 'clothing-hoodies', query: 'graphic hoodie', pages: MAX_PAGES },
+  { id: 'home-mugs', query: 'custom mug', pages: MAX_PAGES },
+  { id: 'home-blankets', query: 'personalized blanket', pages: MAX_PAGES },
+  { id: 'home-ornaments', query: 'custom ornament', pages: MAX_PAGES, season: { start: '08-01', end: '12-15' } },
 ];
 
 /**
  * The page budget decides when the day ends, not the number of ads: with `stop_on_target_reached` a good first group could
- * still end the day before the last one. 1,500 ads is the pace of the other presets (about 7.7 ads a page) for 190-210 pages.
+ * still end the day before the last one. The budget holds every group at its deepest, so no group is cut for another.
  */
 export const CORE_POD_SETTINGS = {
   collection_strategy: 'deep_scan',
-  daily_page_budget: 250,
+  daily_page_budget: CORE_POD_TARGETS.length * MAX_PAGES,
   daily_target_preset: 'custom',
   daily_unique_ads_target: 1500,
   stop_on_target_reached: false,

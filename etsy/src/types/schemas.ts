@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const SCHEMA_VERSION = 2 as const;
-export const EXTENSION_VERSION = '1.4.0' as const;
+export const EXTENSION_VERSION = '1.5.0' as const;
 export const EXTRACTOR_VERSION = '1.2.0' as const;
 
 export const SortModeSchema = z.enum([

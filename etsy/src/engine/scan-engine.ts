@@ -1,3 +1,4 @@
+import { foreignPrice } from '../extractor/currency';
 import {
   TabClosedError,
   getBrowserAdapter,
@@ -429,7 +430,8 @@ export class ScanEngine {
       }
     }
 
-    await this.releaseScannerTab(true);
+    // After a CAPTCHA the tab stays open: a person has to answer it there.
+    if (!isSafety) await this.releaseScannerTab(true);
     await appendLog(
       isSafety ? 'safety' : 'info',
       'engine',
@@ -440,15 +442,17 @@ export class ScanEngine {
   }
 
   /**
-   * Explicitly clears the safety lock after operator confirms access permissions.
-   * If a run was paused, optionally resumes remaining eligible jobs; if no pending work remains,
-   * returns cleanly to `idle` ready for the next authorized round.
+   * Clears the safety lock after a person confirmed the access to Etsy. With `resumeIfPossible` the halted round goes on
+   * at the page that was blocked; a round that has already ended cannot, so a new one starts.
    */
   async acknowledgeSafetyLock(resumeIfPossible = false): Promise<{
     ok: boolean;
     message: string;
   }> {
     const state = await getRuntimeState();
+    if (resumeIfPossible && this.isMaintenanceLocked) {
+      return { ok: false, message: 'Reset or maintenance is running. Try again when it has finished.' };
+    }
 
     await saveRuntimeState({
       safety_lock_active: false,
@@ -469,8 +473,11 @@ export class ScanEngine {
     );
 
     if (resumeIfPossible) {
-      // Since safety pause cancelled remaining pending tasks in the halted run,
-      // start a fresh authorized round cleanly rather than re-running a restricted page!
+      const page = state.active_run_id ? await this.reopenHaltedRun(state.active_run_id) : null;
+      if (page !== null) {
+        void this.processQueueLoop();
+        return { ok: true, message: `Scan goes on at page ${page}` };
+      }
       if (state.active_run_id) {
         const prevRun = await getScanRun(state.active_run_id);
         if (prevRun && (prevRun.status === 'safety_paused' || prevRun.status === 'paused_safety')) {
@@ -488,6 +495,7 @@ export class ScanEngine {
       return { ok: started.ok, message: started.message };
     }
 
+    await this.releaseScannerTab(true);
     if (state.active_run_id) {
       const prevRun = await getScanRun(state.active_run_id);
       if (prevRun && !prevRun.ended_at) {
@@ -502,6 +510,60 @@ export class ScanEngine {
     }
 
     return { ok: true, message: 'Safety lock cleared. Collector is idle.' };
+  }
+
+  /**
+   * Puts a round that a CAPTCHA or a refusal halted back to work: its waiting targets wait again and the blocked page is
+   * queued once more. Finished targets stay finished. Returns the page, or null when the round cannot go on.
+   */
+  private async reopenHaltedRun(runId: string): Promise<number | null> {
+    const run = await getScanRun(runId);
+    const blocked = await this.blockedTask(runId);
+    const halted = (await getJobsForRun(runId)).filter((j) => j.status === 'safety_paused');
+    const current = halted.find((j) => j.job_id === blocked?.job_id);
+    if (!run || run.ended_at || !blocked || !current) return null;
+
+    const settings = await getSettings();
+    for (const job of halted) {
+      await updateScanJob({
+        ...job,
+        status: job === current ? 'running' : 'pending',
+        skip_reason: null,
+        skipped_remaining_pages: 0,
+      });
+    }
+    await enqueueScanTasks([createPageTaskFromJob(current, blocked.page_number, settings.max_task_retries)]);
+    await saveScanRun({
+      ...run, status: 'running', completion_reason: null, stop_reason: null, tasks_total: run.tasks_total + 1,
+    });
+    await saveRuntimeState({
+      status: 'running',
+      active_run_id: runId,
+      current_job_id: current.job_id,
+      current_target_id: current.category_id,
+      current_page: blocked.page_number,
+      current_target_max_pages: current.effective_max_pages,
+    });
+    await appendLog('info', 'engine', 'RESUMED_AFTER_BLOCK', `${current.category_name}: goes on at page ${blocked.page_number}`, {
+      run_id: runId, round_number: run.round_number, target_id: current.category_id,
+    });
+    return blocked.page_number;
+  }
+
+  /** The page that halted the round, the newest one when it happened more than once. */
+  private async blockedTask(runId: string): Promise<ScanTask | undefined> {
+    return (await getScanTasks({ runId }))
+      .filter((t) => t.status === 'safety_paused')
+      .sort((a, b) => (b.completed_at ?? '').localeCompare(a.completed_at ?? ''))[0];
+  }
+
+  /** Shows the page that Etsy blocked, so that a person can answer the question there. The extension never answers it. */
+  async showBlockedPage(): Promise<void> {
+    const state = await getRuntimeState();
+    if (state.scanner_tab_id !== null && (await this.adapter.showTab(state.scanner_tab_id))) return;
+    const task = state.active_run_id ? await this.blockedTask(state.active_run_id) : undefined;
+    const tab = await this.adapter.createTab(task?.target_url ?? 'https://www.etsy.com/', true);
+    await saveRuntimeState({ scanner_tab_id: tab.id });
   }
 
   async resumeScan(acknowledgeSafety = false): Promise<{ ok: boolean; message: string }> {
@@ -534,6 +596,7 @@ export class ScanEngine {
     await saveRuntimeState({
       status: 'running',
       consecutive_errors: 0,
+      last_error: null,
     });
 
     await appendLog('info', 'engine', 'RESUMED', 'Resumed paused scan queue', {
@@ -887,7 +950,7 @@ export class ScanEngine {
       }
     } finally {
       const finalState = await getRuntimeState();
-      if (finalState.status !== 'running') {
+      if (finalState.status !== 'running' && !finalState.safety_lock_active) {
         await this.releaseScannerTab(true);
       }
     }
@@ -1121,6 +1184,18 @@ export class ScanEngine {
             );
           }
         }
+        return;
+      }
+
+      // A page for another region holds other ads. Nothing of it is kept, and the same page is read again after Resume.
+      const foreign = foreignPrice(settings.market, extraction.cards.map((card) => card.price_text));
+      if (foreign) {
+        const message =
+          `Etsy shows prices like ${foreign}, so these are not the ads of the US market. ` +
+          'Set the region on Etsy to United States and the currency to USD, then press Resume.';
+        await updateScanTask({ ...task, status: 'pending', attempt_count: 0, started_at: null });
+        await this.pauseScan(message);
+        await saveRuntimeState({ last_error: message });
         return;
       }
 

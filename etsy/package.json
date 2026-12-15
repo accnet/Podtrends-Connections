@@ -1,6 +1,6 @@
 {
   "name": "etsy-ads-collector",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Cross-browser Etsy Ads Collector extension for Merch Research",
   "type": "module",
@@ -19,6 +19,7 @@
     "benchmark": "NODE_OPTIONS=--max-old-space-size=6144 tsx benchmarks/run-benchmark.ts",
     "benchmark:sync": "NODE_OPTIONS=--max-old-space-size=6144 tsx benchmarks/sync-benchmark.ts",
     "e2e": "tsx e2e/run.ts",
+    "e2e:resume": "tsx e2e/resume.ts",
     "lint": "eslint \"src/**/*.{ts,tsx}\" \"tests/**/*.{ts,tsx}\" \"benchmarks/**/*.ts\" \"e2e/**/*.ts\"",
     "typecheck": "wxt prepare && tsc --noEmit"
   },

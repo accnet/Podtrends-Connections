@@ -138,6 +138,10 @@ export function createCommandDispatcher(
           return { ok: true, data: res };
         }
 
+        case 'SHOW_BLOCKED_PAGE':
+          await engine.showBlockedPage();
+          return { ok: true, data: { shown: true } };
+
         case 'STOP_SCAN':
           await engine.stopScan('Stopped manually by operator');
           return { ok: true, data: { stopped: true } };

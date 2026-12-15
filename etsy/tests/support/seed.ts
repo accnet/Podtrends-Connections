@@ -19,6 +19,7 @@ export interface SeedOptions {
   firstListing?: number;
   listingBase?: number;
   ended?: boolean;
+  priceText?: string;
   page?: (index: number) => Partial<PageScanRecord>;
   run?: Partial<ScanRun>;
 }
@@ -87,7 +88,7 @@ export async function seedSession(id: string, options: SeedOptions = {}): Promis
             title: `Synthetic Tee ${number} – áo thun 🐱`,
             shop_id: String(990_000_000 + (number % 50)),
             shop_name: `SyntheticShop${number % 50}`,
-            price_text: '$15.50',
+            price_text: options.priceText ?? '$15.50',
             image_url: `https://i.etsystatic.com/synthetic/il_794xN.${listing}.jpg`,
           };
         }),

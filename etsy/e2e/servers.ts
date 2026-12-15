@@ -6,7 +6,7 @@ import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { buildStandardSearchFixtureHtml } from '../tests/fixtures/etsy-fixtures';
+import { buildCaptchaBlockFixtureHtml, buildStandardSearchFixtureHtml } from '../tests/fixtures/etsy-fixtures';
 
 const listen = (server: net.Server) =>
   new Promise<number>((resolve, reject) => {
@@ -26,8 +26,8 @@ export async function startInventedEtsy(merch: string) {
   const [key, cert] = [path.join(folder, 'key.pem'), path.join(folder, 'cert.pem')];
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=www.etsy.com',
     '-addext', `subjectAltName=DNS:www.etsy.com,DNS:*.etsy.com,DNS:i.etsystatic.com,DNS:${REMOTE_HOST}`, '-keyout', key, '-out', cert], { stdio: 'ignore' });
-  /** `wave` moves every listing id, so a later session can see other listings. */
-  const shape = { ads: 16, pages: 3, wave: 0 };
+  /** `wave` moves every listing id, so a later session can see other listings. `captcha`: the page that asks for one. */
+  const shape = { ads: 16, pages: 3, wave: 0, captcha: 0, symbol: '$' };
   const served: string[] = [];
   const refused = new Set<string>();
 
@@ -56,7 +56,9 @@ export async function startInventedEtsy(merch: string) {
     const page = Number(url.searchParams.get('page') ?? 1);
     const base = 9_900_000_000_000 + shape.wave * 20_000_000 + (search ? 0 : 1_000_000);
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    response.end(buildStandardSearchFixtureHtml(page, base, shape.ads, 48, page < shape.pages, search ? 'search' : 'category'));
+    if (page === shape.captcha) return void response.end(buildCaptchaBlockFixtureHtml());
+    response.end(buildStandardSearchFixtureHtml(page, base, shape.ads, 48, page < shape.pages, search ? 'search' : 'category')
+      .replaceAll('"currency-symbol">$<', `"currency-symbol">${shape.symbol}<`));
   });
   const sitePort = await listen(site);
 

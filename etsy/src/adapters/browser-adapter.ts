@@ -67,6 +67,8 @@ export interface BrowserAdapter {
   ): Promise<TabInfo>;
   getTab(tabId: number): Promise<TabInfo | null>;
   closeTab(tabId: number, intentional?: boolean): Promise<void>;
+  /** Brings a tab to the front. False when it no longer exists. */
+  showTab(tabId: number): Promise<boolean>;
   waitForTabComplete(
     tabId: number,
     timeoutMs: number,
@@ -233,6 +235,16 @@ export class WebExtBrowserAdapter implements BrowserAdapter {
       return { id: tab.id, url: tab.url, status: tab.status, active: tab.active };
     } catch {
       return null;
+    }
+  }
+
+  async showTab(tabId: number): Promise<boolean> {
+    try {
+      const tab = await this.api.tabs.update(tabId, { active: true });
+      if (tab?.windowId !== undefined) await this.api.windows.update(tab.windowId, { focused: true });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -608,6 +620,12 @@ export class MockBrowserAdapter implements BrowserAdapter {
 
   async getTab(tabId: number): Promise<TabInfo | null> {
     return this.tabs.get(tabId) ?? null;
+  }
+
+  async showTab(tabId: number): Promise<boolean> {
+    const tab = this.tabs.get(tabId);
+    if (tab) this.tabs.set(tabId, { ...tab, active: true });
+    return Boolean(tab);
   }
 
   async closeTab(tabId: number, _intentional = true): Promise<void> {

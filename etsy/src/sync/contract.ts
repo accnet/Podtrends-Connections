@@ -248,6 +248,7 @@ const ADVICE: Record<string, string> = {
   not_configured: 'Enter the address and the token of the connection first.',
   bad_answer: 'The address answers, but not like Merch Research. Check the address.',
   wrong_data_class: 'This connection accepts synthetic data only and the session holds real Etsy listings. Nothing was sent.',
+  wrong_region: 'Etsy showed prices in another currency than US dollars, so these are not the ads of the US market. Nothing was sent.',
   session_conflict: 'Merch Research knows this session with other values.',
   session_not_found: 'Another connection already sent this session.',
   page_scan_conflict: 'Merch Research already has other content for some pages of this session.',

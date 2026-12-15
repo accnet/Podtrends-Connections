@@ -52,6 +52,7 @@ export type RuntimeCommand =
       };
     }
   | { type: 'RESTORE_DEFAULT_TARGETS' }
+  | { type: 'SHOW_BLOCKED_PAGE' }
   | { type: 'APPLY_CORE_POD_PRESET' }
   | { type: 'REORDER_TARGET'; id: string; direction: 'up' | 'down' }
   | { type: 'DELETE_TARGET'; id: string }

@@ -232,7 +232,7 @@ describe('End-to-End Integration: Scan Engine, Crash Recovery, Export & Backend 
     const unconfirmedResume = await engine2.resumeScan(false);
     expect(unconfirmedResume.ok).toBe(false);
 
-    // Operator explicitly acknowledges safety lock & resumes -> starts clean round
+    // Operator explicitly acknowledges safety lock & resumes -> the halted round goes on
     engine2.setSimulationPageProvider((_url, task) =>
       buildStandardSearchFixtureHtml(task.page_number, 1700000000, 16, 16, true)
     );

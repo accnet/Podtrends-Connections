@@ -1,3 +1,4 @@
+import { currencyOf } from './currency';
 import { extractListingIdFromUrl, normalizeListingUrl } from '../categories/url-builder';
 import type { AdDetectionEvidence, ImageSource } from '../types/schemas';
 import { extractImagesFromAdCard } from './image-extractor';
@@ -260,17 +261,6 @@ function extractCardListingIdAndUrl(card: Element): {
   return { listingId, listingUrl, primaryHref };
 }
 
-function inferCurrencyCode(symbolOrCode: string): string {
-  const s = symbolOrCode.trim().toUpperCase();
-  if (s === '$' || s === 'US$' || s === 'USD') return 'USD';
-  if (s === '€' || s === 'EUR') return 'EUR';
-  if (s === '£' || s === 'GBP') return 'GBP';
-  if (s === 'CA$' || s === 'CAD') return 'CAD';
-  if (s === 'AU$' || s === 'AUD') return 'AUD';
-  if (/^[A-Z]{3}$/.test(s)) return s;
-  return 'USD';
-}
-
 function extractOptionalMetadata(card: Element): {
   title: string | null;
   shop_id: string | null;
@@ -344,7 +334,7 @@ function extractOptionalMetadata(card: Element): {
     card.querySelector('[data-currency]')?.getAttribute('data-currency') ??
     card.querySelector('.currency-symbol')?.textContent?.trim() ??
     (price ? '$' : '');
-  const currency = price ? inferCurrencyCode(rawSymbol) : null;
+  const currency = price ? currencyOf(rawSymbol) : null;
   const displaySymbol = rawSymbol && rawSymbol.length <= 4 ? rawSymbol : '$';
   const priceText = price ? `${displaySymbol}${price}` : null;
 

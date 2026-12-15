@@ -235,6 +235,7 @@ export function DashboardApp() {
       | 'start_discovery'
       | 'pause'
       | 'resume'
+      | 'show_blocked'
       | 'clear_safety'
       | 'resume_safety'
       | 'stop'
@@ -253,6 +254,8 @@ export function DashboardApp() {
         await sendCollectorCommand({ type: 'PAUSE_SCAN' });
       } else if (action === 'resume') {
         await sendCollectorCommand({ type: 'RESUME_SCAN', acknowledgeSafety: false });
+      } else if (action === 'show_blocked') {
+        await sendCollectorCommand({ type: 'SHOW_BLOCKED_PAGE' });
       } else if (action === 'clear_safety') {
         await sendCollectorCommand({ type: 'ACKNOWLEDGE_SAFETY_LOCK', resumeNow: false });
         setSafetyConfirmChecked(false);
@@ -540,13 +543,20 @@ export function DashboardApp() {
               </div>
             </div>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void runEngineControl('show_blocked')}
+                className="px-2.5 py-1 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 font-medium"
+              >
+                Open the page on Etsy
+              </button>
               <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={safetyConfirmChecked}
                   onChange={(e) => setSafetyConfirmChecked(e.target.checked)}
                 />
-                <span>I verified Etsy access</span>
+                <span>Etsy works again</span>
               </label>
               <button
                 type="button"
@@ -562,9 +572,15 @@ export function DashboardApp() {
                 onClick={() => void runEngineControl('resume_safety')}
                 className="px-2.5 py-1 rounded bg-rose-600 text-white font-medium disabled:opacity-40"
               >
-                Unlock & Start
+                {runtime.active_run_id ? `Continue at page ${runtime.current_page}` : 'Unlock & Start'}
               </button>
             </div>
+          </div>
+        )}
+
+        {!isSafetyLocked && effectiveEngineStatus === 'paused' && runtime.last_error && (
+          <div role="alert" className="mx-5 mt-3 p-3 rounded border border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100 text-xs">
+            {runtime.last_error}
           </div>
         )}
 

@@ -45,7 +45,7 @@ export function PopupApp() {
   }, [refresh]);
 
   const handleAction = async (
-    action: 'start' | 'pause' | 'resume' | 'clear_safety' | 'resume_safety' | 'stop'
+    action: 'start' | 'pause' | 'resume' | 'show_blocked' | 'clear_safety' | 'resume_safety' | 'stop'
   ) => {
     setBusy(true);
     setActionError(null);
@@ -56,6 +56,8 @@ export function PopupApp() {
         await sendCollectorCommand({ type: 'PAUSE_SCAN' });
       } else if (action === 'resume') {
         await sendCollectorCommand({ type: 'RESUME_SCAN', acknowledgeSafety: false });
+      } else if (action === 'show_blocked') {
+        await sendCollectorCommand({ type: 'SHOW_BLOCKED_PAGE' });
       } else if (action === 'clear_safety') {
         await sendCollectorCommand({ type: 'ACKNOWLEDGE_SAFETY_LOCK', resumeNow: false });
         setSafetyConfirmedChecked(false);
@@ -167,8 +169,17 @@ export function PopupApp() {
               checked={safetyConfirmedChecked}
               onChange={(e) => setSafetyConfirmedChecked(e.target.checked)}
             />
-            <span>I verified Etsy access in browser & permit collection</span>
+            <span>Etsy works again in the browser, and I allow the scan to go on</span>
           </label>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleAction('show_blocked')}
+            className="w-full py-1 px-2 text-[11px] font-medium rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 disabled:opacity-40"
+          >
+            Open the page on Etsy
+          </button>
 
           <div className="grid grid-cols-2 gap-1.5">
             <button
@@ -185,7 +196,7 @@ export function PopupApp() {
               onClick={() => void handleAction('resume_safety')}
               className="py-1 px-2 text-[11px] font-medium rounded bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-40"
             >
-              Unlock & Start
+              {runtime.active_run_id ? `Continue at page ${runtime.current_page}` : 'Unlock & Start'}
             </button>
           </div>
         </div>
@@ -319,6 +330,12 @@ export function PopupApp() {
         <div className="p-2 rounded border border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200 text-[11px] flex items-start gap-1.5">
           <AlertTriangle size={13} className="shrink-0 mt-0.5" />
           <div className="break-words">{actionError}</div>
+        </div>
+      )}
+
+      {!isSafetyLocked && status === 'paused' && runtime.last_error && (
+        <div role="alert" className="p-2 rounded border border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200 text-[11px] break-words">
+          {runtime.last_error}
         </div>
       )}
 

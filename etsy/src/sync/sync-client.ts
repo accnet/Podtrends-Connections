@@ -7,6 +7,7 @@
  * - One sync runs at a time. The job is stored, so an alarm or a browser start continues it where it stopped.
  * - A token or permission problem stops everything; a problem with one session only stops that session.
  */
+import { foreignPrice } from '../extractor/currency';
 import { getBrowserAdapter, type BrowserAdapter } from '../adapters/browser-adapter';
 import { appendLog, getSettings, saveRuntimeState, saveSettings } from '../storage/repositories';
 import {
@@ -348,6 +349,9 @@ export class CollectorSyncClient {
           throw synthetic
             ? new SyncError('wrong_data_class', 'The connection accepts synthetic data only')
             : new SyncError('invalid_payload', 'Synthetic listings cannot be sent to a connection for live data');
+        }
+        if (foreignPrice(page.market, page.ads.map((ad) => ad.captured?.price_text))) {
+          throw new SyncError('wrong_region', 'The pages were made for another region than the market of the session');
         }
         yield page;
       }

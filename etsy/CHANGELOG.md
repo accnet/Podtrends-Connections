@@ -2,6 +2,20 @@
 
 All notable changes to the **Etsy Ads Collector** browser extension and Merch Research backend contract are documented in this file.
 
+## [1.5.0] — unreleased
+
+The sync contract does not change. Press **Reload** on the browser's extensions page after replacing the files.
+
+### Changed
+- **After a CAPTCHA the same round goes on at the page that was blocked.** Finished targets are not read again and the session stays one session. Before, a new round started and read finished targets from page 1. The tab with the CAPTCHA stays open and **Open the page on Etsy** shows it. A person answers it there; the extension never does.
+- **Core POD**: up to 250 pages for each group and 1,500 pages a day. A group still ends at Etsy's last page or with early stop. Press Use Core POD again to get the new numbers.
+
+### Fixed
+- Prices in ₫ and other currencies were labelled USD. Known symbols get their own code, unknown ones get none.
+
+### Added
+- For the US market a round pauses at the first page whose prices are not in US dollars, and keeps nothing of that page: Etsy shows ads for the region of the viewer. Set the region on Etsy, then press Resume. Sessions of this kind from older versions are not sent (`wrong_region`).
+
 ## [1.4.0] — unreleased
 
 Scan a few core POD groups every day instead of three groups to page 250. The sync contract does not change.

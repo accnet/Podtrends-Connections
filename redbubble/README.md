@@ -1,12 +1,29 @@
-# Merch Collector v1.2 — Verifiable Redbubble Trending Snapshot Collector
+# Merch Collector v1.3 — Verifiable Redbubble Trending Snapshot Collector
 
-**Merch Collector** là Browser Extension nhẹ (~150 KB unpacked), hỗ trợ **Google Chrome**, **Microsoft Edge** và **Mozilla Firefox** (Manifest V3), phục vụ thu thập snapshot xếp hạng **Redbubble Trending** có kiểm chứng chất lượng cho hệ thống **Merch Research**.
+**Merch Collector** là Browser Extension nhẹ (~420 KB unpacked), hỗ trợ **Google Chrome**, **Microsoft Edge** và **Mozilla Firefox** (Manifest V3), phục vụ thu thập snapshot xếp hạng **Redbubble Trending** có kiểm chứng chất lượng cho hệ thống **Merch Research**.
 
 > **Phạm vi kiến trúc:** Extension chỉ đảm nhiệm **Thu thập DOM → Xác minh ngữ cảnh & Chất lượng (Page Quality Validator) → Lưu trữ Checkpoint (IndexedDB) → Lập lịch 24/7 → Xuất dữ liệu (`CSV` / `ZIP`) → Đồng bộ sang Merch Research (tùy chọn)**. Extension **không** chứa Trend Engine, **không** deduplicate `work_id` hay đánh lại `rank` khi export, **không** crawl trang chi tiết sản phẩm, **không** tải file ảnh nhị phân, **không** dùng Playwright và **không** gọi API nội bộ trái phép.
 
 ---
 
-## 0. Điểm Mới Trong Phiên Bản v1.2: Đồng bộ với Merch Research
+## 0. Điểm Mới Trong Phiên Bản v1.3: Giao diện
+
+Bố cục theo extension Etsy. Cách thu thập, lưu trữ, lập lịch, xuất file và đồng bộ không đổi.
+
+- **Popup:** chỉ để vận hành: trang đang mở, nút hợp với trạng thái (Pause / Resume / Finish), tiến độ, bốn chỉ số, CSV/ZIP.
+- **Dashboard** (nút **Dashboard** trong popup, mở thành tab riêng) và **Side Panel** dùng chung một giao diện, sáu mục:
+  - **Collector:** trang đang mở, snapshot mới, snapshot đang chạy với lưới trang và Data quality.
+  - **Schedules:** lịch chạy, auto-export, retention và **Stability check** (nhiều snapshot liên tiếp, dừng khi gặp Cloudflare).
+  - **Snapshots:** lịch sử kèm nhãn `VERIFIED` / `DEGRADED` / `INVALID`, CSV/ZIP, Details, xóa, Copy diagnostics.
+  - **Sync:** kết nối và đồng bộ với Merch Research.
+  - **Logs:** lọc theo mức độ và nhóm, kèm chi tiết.
+  - **Settings:** chế độ quét, số trang, thời gian chờ, schema CSV, tên file.
+- Dashboard tự tìm tab Redbubble đang mở và không bao giờ thao tác trên tab của trang khác.
+- Có chế độ sáng và tối.
+
+---
+
+## 0.1. Phiên Bản v1.2: Đồng bộ với Merch Research
 
 Màn hình **Sync** gửi snapshot đã kết thúc sang Merch Research. Không có kết nối thì thu thập và xuất CSV/ZIP vẫn chạy như trước.
 
@@ -50,12 +67,6 @@ Tài liệu giao thức: [docs/merch-research/INTEGRATION-GUIDE.md](docs/merch-r
    - Cơ chế khóa mutex chống chạy chồng session (`skipped_overlap`), tự động xuất file ngầm qua `chrome.downloads` vào thư mục `Downloads/merch-collector/`, tự động dọn snapshot cũ theo `retention_max_snapshots`.
    - Chỉ kích hoạt khi người dùng xác nhận nguồn cho phép thu thập tự động và dừng ngay lập tức (`paused_blocked`) khi gặp Cloudflare challenge, CAPTCHA, HTTP 403 hoặc 429.
 
-5. **Giao diện 4 màn hình Compact Minimal:**
-   - **Collector:** Ngữ cảnh nguồn, tiến độ, Page Status & Quality Grid (mã màu chất lượng), Records, Unique Works, Duplicate Rate, Inferred Page Size, bảng Data Quality và nút Export.
-   - **Schedule:** Quản lý lịch chạy 24/7, auto-export, retention và cài đặt schema/runtime.
-   - **History:** Lịch sử snapshot kèm nhãn Quality (`VERIFIED` / `DEGRADED` / `INVALID`), tải CSV/ZIP, chẩn đoán inline và quản lý dung lượng lưu trữ.
-   - **Logs:** Lọc theo mức độ/nhóm (`Warn/Error`, `Quality`, `Extraction`, `Scheduler`) kèm JSON chi tiết từng trang.
-
 ---
 
 ## 2. Cài Đặt & Build
@@ -81,7 +92,7 @@ npm run zip:firefox
 
 1. Cài extension từ `.output/chrome-mv3` trên Google Chrome (Ubuntu Desktop).
 2. Trong cài đặt Chrome (`chrome://settings/downloads`), **tắt** tùy chọn *"Ask where to save each file before downloading"* để chức năng Auto-Export chạy ngầm lưu thẳng file vào `~/Downloads/merch-collector/` mà không bật hộp thoại chờ.
-3. Mở Side Panel của **Merch Collector** → chuyển sang tab **Schedule**:
-   - Chọn preset danh mục (ví dụ `T-Shirts (Trending)`), số trang mục tiêu (`20`), chu kỳ (`Every 360 mins` hoặc `Daily 02:00 UTC`), định dạng Auto-Export (`ZIP`) và giới hạn lưu trữ (`Retention: 50 snapshots`).
-   - Tích xác nhận quyền thu thập từ nguồn và bấm **Add 24/7 Schedule**.
+3. Mở Side Panel của **Merch Collector** → chuyển sang mục **Schedules**, bấm **Add schedule**:
+   - Chọn preset danh mục (ví dụ `T-Shirts (Trending)`), số trang mục tiêu (`20`), chu kỳ (`Every N minutes` hoặc `Daily (UTC)`), định dạng Auto-Export (`ZIP`) và giới hạn lưu trữ (`Snapshots to keep`: 50).
+   - Tích xác nhận quyền thu thập từ nguồn và bấm **Add schedule**.
 4. Khi Chrome khởi động cùng Ubuntu (`google-chrome --no-first-run`), Service Worker tự động đồng bộ lại toàn bộ `chrome.alarms` và bảo toàn mọi phiên dở dang.

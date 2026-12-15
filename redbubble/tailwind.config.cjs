@@ -1,19 +1,12 @@
 /** @type {import('tailwindcss').Config} */
 module.exports = {
-  content: [
-    './entrypoints/**/*.{html,ts}',
-    './src/**/*.{html,ts}',
-  ],
+  darkMode: 'class',
+  content: ['./entrypoints/**/*.{html,ts,tsx}', './src/ui/**/*.{ts,tsx}'],
   theme: {
     extend: {
-      fontSize: {
-        base: ['13px', '19px'],
-        md: ['14px', '20px'],
-      },
-      borderRadius: {
-        sm: '4px',
-        DEFAULT: '5px',
-        md: '6px',
+      fontFamily: {
+        sans: ['Inter', 'system-ui', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'sans-serif'],
+        mono: ['JetBrains Mono', 'Fira Code', 'Consolas', 'monospace'],
       },
     },
   },

@@ -7,6 +7,7 @@ import {
   getResetPreviewSummary,
 } from '../storage/reset-manager';
 import {
+  applyCorePodPreset,
   bulkUpdateScanTargets,
   clearLogs,
   deleteScanTarget,
@@ -154,6 +155,9 @@ export function createCommandDispatcher(
 
         case 'RESTORE_DEFAULT_TARGETS':
           return { ok: true, data: await restoreDefaultScanTargets() };
+
+        case 'APPLY_CORE_POD_PRESET':
+          return { ok: true, data: await applyCorePodPreset() };
 
         case 'REORDER_TARGET':
           return {

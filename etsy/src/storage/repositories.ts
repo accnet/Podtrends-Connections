@@ -16,6 +16,7 @@ import {
   type SkipReason,
   type TaskStatus,
 } from '../types/schemas';
+import { CORE_POD_SETTINGS, buildCorePodTargets } from '../categories/core-pod-preset';
 import { buildDefaultScanTargets } from '../categories/default-targets';
 import { generateId, nowUtcIso } from '../utils/time';
 import { createEmptyDailyRollup, getDb } from './db';
@@ -267,6 +268,22 @@ export async function restoreDefaultScanTargets(): Promise<ScanTarget[]> {
   }
   await tx.done;
   return seeds;
+}
+
+/** Turns the collector to the core POD groups: their targets on, every other target off (not deleted), and a smaller day. */
+export async function applyCorePodPreset(): Promise<{ targets: ScanTarget[]; settings: CollectorSettings }> {
+  const runtime = await getRuntimeState();
+  if (runtime.active_run_id) {
+    throw new Error('A scan is running or paused. Stop it or let it finish before changing the targets.');
+  }
+  const targets = buildCorePodTargets(await ensureSeedScanTargets());
+  const db = await getDb();
+  const tx = db.transaction('scan_targets', 'readwrite');
+  for (const t of targets) {
+    await tx.store.put(t);
+  }
+  await tx.done;
+  return { targets, settings: await saveSettings(CORE_POD_SETTINGS) };
 }
 
 export async function reorderScanTarget(

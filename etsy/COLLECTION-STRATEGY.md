@@ -53,6 +53,25 @@ Whenever an operator enables an umbrella parent alongside one or more of its ena
 
 ---
 
+### Core POD preset (1.4.0)
+
+With 250 pages per target and 650 pages a day, the first two or three targets can use the whole day, every day. **Scan Targets › Use Core POD** (`src/categories/core-pod-preset.ts`) scans these groups instead:
+
+| Order | Target | Search | Max pages | Season |
+|---:|---|---|---:|---|
+| 1 | T-shirts | `graphic t-shirt` | 60 | |
+| 2 | Sweatshirts | `graphic sweatshirt` | 50 | |
+| 3 | Hoodies | `graphic hoodie` | 30 | |
+| 4 | Mugs | `custom mug` | 30 | |
+| 5 | Blankets | `personalized blanket` | 20 | |
+| 6 | Ornaments | `custom ornament` | 20 | 08-01 to 12-15 |
+
+The page numbers are a starting point. After 3 to 5 sessions, compare unique ads per page in the target statistics and the targets that ended with `LOW_YIELD_STOP`, then raise or lower them.
+
+The preset also sets 250 pages a day, `budget_allocation = 'fair_share'` and early stop, and turns off "stop once the daily unique target is met", because that could end the day before the last group.
+
+---
+
 ## 3. Collection Strategies
 
 ### A. Deep Scan (`deep_scan` — Default)

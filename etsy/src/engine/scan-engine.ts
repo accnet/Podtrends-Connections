@@ -59,7 +59,7 @@ import {
   nowUtcIso,
 } from '../utils/time';
 import { applyAdaptiveTargetUpdate } from './adaptive-discovery';
-import { buildRoundRunAndTasks, createPageTaskFromJob } from './scheduler';
+import { buildRoundRunAndTasks, createPageTaskFromJob, withBudgetShare } from './scheduler';
 
 export const ALARM_SCHEDULER_TICK = 'etsy_ads_scheduler_tick';
 export const ALARM_SYNC_AND_MAINTENANCE = 'etsy_ads_sync_maintenance';
@@ -808,13 +808,18 @@ export class ScanEngine {
         // Sequential Deep Scan Job Progression: when current target job finishes all pages, activate the next pending ScanJob!
         if (!task && state.active_run_id) {
           const runJobs = await getJobsForRun(state.active_run_id);
-          const nextJob = runJobs
+          const waitingJobs = runJobs
             .filter((j) => j.status === 'pending')
             .sort(
               (a, b) =>
                 (a.sort_order ?? 100) - (b.sort_order ?? 100) ||
                 b.priority - a.priority
-            )[0];
+            );
+          // Shares are worked out again here, so pages the targets before did not use are not lost.
+          const nextJob =
+            settings.budget_allocation === 'fair_share'
+              ? withBudgetShare(waitingJobs, settings.daily_page_budget - dailyStats.valid_pages)
+              : waitingJobs[0];
 
           if (nextJob) {
             const startedJob = { ...nextJob, status: 'running' as const };
@@ -1155,10 +1160,21 @@ export class ScanEngine {
 
       if (job) {
         const nextPage = task.page_number + 1;
-        const canContinueJob =
+        const hasMorePages =
           extraction.has_next_page &&
           !extraction.is_empty_results &&
           nextPage <= job.effective_max_pages;
+        const lowYieldPages =
+          ingested.newlyAddedToDailyUnique < settings.early_stop_min_new_ads
+            ? (job.consecutive_low_yield ?? 0) + 1
+            : 0;
+        const stopsEarly =
+          hasMorePages &&
+          settings.early_stop_enabled &&
+          job.scan_mode !== 'tracking' &&
+          job.valid_pages + 1 >= settings.early_stop_min_pages &&
+          lowYieldPages >= settings.early_stop_low_pages;
+        const canContinueJob = hasMorePages && !stopsEarly;
 
         if (canContinueJob) {
           const updatedJob = {
@@ -1166,6 +1182,7 @@ export class ScanEngine {
             status: 'running' as const,
             attempted_pages: job.attempted_pages + 1,
             valid_pages: job.valid_pages + 1,
+            consecutive_low_yield: lowYieldPages,
             ads_found: job.ads_found + ingested.insertedObservations,
             next_page_to_scan: nextPage + 1,
             last_page_signature: extraction.diagnostics.page_signature,
@@ -1187,11 +1204,24 @@ export class ScanEngine {
           const hitPaginationEnd =
             !reachedConfiguredRange &&
             (!extraction.has_next_page || extraction.is_empty_results);
-          const endReason = hitPaginationEnd
-            ? 'PAGINATION_END'
-            : 'COMPLETED_EFFECTIVE_PAGES';
+          const endReason = stopsEarly
+            ? 'LOW_YIELD_STOP'
+            : hitPaginationEnd
+              ? 'PAGINATION_END'
+              : 'COMPLETED_EFFECTIVE_PAGES';
 
-          if (reachedConfiguredRange) {
+          if (stopsEarly) {
+            targetNextStatus = 'completed';
+            targetStopReason = 'LOW_YIELD_STOP';
+            resetTargetCheckpointToStart = true;
+            await appendLog(
+              'info',
+              'engine',
+              'LOW_YIELD_STOP',
+              `${job.category_name}: stopped after page ${task.page_number}, ${lowYieldPages} pages in a row had fewer than ${settings.early_stop_min_new_ads} new ads`,
+              { run_id: task.run_id, target_id: task.category_id }
+            );
+          } else if (reachedConfiguredRange) {
             targetNextStatus = 'completed';
             targetStopReason = 'COMPLETED_PAGE_RANGE';
             resetTargetCheckpointToStart = true;
@@ -1201,7 +1231,10 @@ export class ScanEngine {
             resetTargetCheckpointToStart = true;
           } else {
             targetNextStatus = 'budget_reached';
-            targetStopReason = 'DAILY_PAGE_BUDGET_REACHED';
+            targetStopReason =
+              (job.requested_max_pages ?? 0) > job.effective_max_pages
+                ? 'BUDGET_SHARE_REACHED'
+                : 'DAILY_PAGE_BUDGET_REACHED';
           }
 
           await updateScanJob({
@@ -1209,6 +1242,8 @@ export class ScanEngine {
             status: 'completed',
             attempted_pages: job.attempted_pages + 1,
             valid_pages: job.valid_pages + 1,
+            consecutive_low_yield: lowYieldPages,
+            skipped_remaining_pages: stopsEarly ? job.effective_max_pages - task.page_number : 0,
             ads_found: job.ads_found + ingested.insertedObservations,
             last_page_signature: extraction.diagnostics.page_signature,
             stop_reason: endReason,

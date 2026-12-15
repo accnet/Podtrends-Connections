@@ -148,6 +148,17 @@ describe('UI Integration V1.2: Popup & 8-Tab Operational Dashboard', () => {
     expect(container.textContent).toContain('Custom Targets (0)');
     expect(container.textContent).toContain('Tumblers');
 
+    // "Use Core POD" asks first, names what it changes, then leaves only the core groups on
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === label) as HTMLButtonElement;
+    await act(async () => button('Use Core POD').click());
+    expect(container.textContent).toContain('is turned off but not deleted');
+    expect(container.textContent).toContain('Showing 19 of 19 targets (10 enabled)');
+    await act(async () => button('Apply Core POD').click());
+    await waitForMatch(container, 'Showing 19 of 19 targets (6 enabled)');
+    expect(container.querySelector('[role="dialog"][aria-label="Use Core POD"]')).toBeNull();
+    expect(container.textContent).toMatch(/Ornaments.*?(In|Off) season/);
+
     // Switch to Settings -> 10. Advanced and verify Reset & Maintenance section
     const settingsNav = Array.from(container.querySelectorAll('aside nav button')).find((b) =>
       b.textContent?.includes('Settings')

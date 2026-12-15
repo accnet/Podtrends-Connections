@@ -11,10 +11,13 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Target,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import { CORE_POD_SETTINGS, CORE_POD_TARGETS } from '../../categories/core-pod-preset';
+import { isInSeason } from '../../categories/season';
 import {
   createDefaultSortStrategies,
   detectEnabledOverlapAdvisories,
@@ -31,6 +34,7 @@ import type {
 } from '../../types/schemas';
 import { StatusBadge, formatShortTime } from '../../ui/components';
 import { sendCollectorCommand } from '../../ui/rpc-client';
+import { getTodayReportDate } from '../../utils/time';
 
 const ORDERED_TARGET_GROUPS: TargetGroup[] = [
   'Clothing',
@@ -59,10 +63,12 @@ export function TargetsPanel({
   targets,
   settings,
   onChanged,
+  onSettingsSaved,
 }: {
   targets: ScanTarget[];
   settings: CollectorSettings;
   onChanged: () => Promise<void>;
+  onSettingsSaved: (saved: CollectorSettings) => void;
 }) {
   const [modeFilter, setModeFilter] = useState<'ALL' | ScanMode>('ALL');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -70,6 +76,8 @@ export function TargetsPanel({
   const [bulkPages, setBulkPages] = useState<string>('');
   const [bulkPriority, setBulkPriority] = useState<string>('');
   const [confirmRestoreDefaults, setConfirmRestoreDefaults] = useState(false);
+  const [confirmCorePod, setConfirmCorePod] = useState(false);
+  const [corePodError, setCorePodError] = useState<string | null>(null);
 
   const [editing, setEditing] = useState<ScanTarget | null>(null);
   const [showModal, setShowModal] = useState(false);
@@ -86,6 +94,10 @@ export function TargetsPanel({
   const [freqMin, setFreqMin] = useState(180);
   const [relevancyWeight, setRelevancyWeight] = useState(100);
   const [recentWeight, setRecentWeight] = useState(0);
+  const [seasonStart, setSeasonStart] = useState('');
+  const [seasonEnd, setSeasonEnd] = useState('');
+
+  const today = getTodayReportDate(settings.reporting_timezone);
 
   const overlapAdvisories = useMemo(
     () => detectEnabledOverlapAdvisories(targets),
@@ -204,6 +216,21 @@ export function TargetsPanel({
     await onChanged();
   };
 
+  const handleApplyCorePod = async () => {
+    setCorePodError(null);
+    try {
+      const res = await sendCollectorCommand<{ settings: CollectorSettings }>({
+        type: 'APPLY_CORE_POD_PRESET',
+      });
+      onSettingsSaved(res.settings);
+      setConfirmCorePod(false);
+      setSelectedIds(new Set());
+      await onChanged();
+    } catch (err: unknown) {
+      setCorePodError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleBulkApplySettings = async () => {
     if (selectedIds.size === 0) return;
     const patch: { configured_max_pages?: number; priority?: number } = {};
@@ -245,6 +272,8 @@ export function TargetsPanel({
     setFreqMin(180);
     setRelevancyWeight(100);
     setRecentWeight(0);
+    setSeasonStart('');
+    setSeasonEnd('');
     setFormError(null);
     setShowModal(true);
   };
@@ -260,6 +289,8 @@ export function TargetsPanel({
     setFreqMin(t.scan_frequency_minutes);
     setRelevancyWeight(t.sort_strategies.find((s) => s.mode === 'relevancy')?.weight ?? 100);
     setRecentWeight(t.sort_strategies.find((s) => s.mode === 'most_recent')?.weight ?? 0);
+    setSeasonStart(t.season_start ?? '');
+    setSeasonEnd(t.season_end ?? '');
     setFormError(null);
     setShowModal(true);
   };
@@ -271,6 +302,11 @@ export function TargetsPanel({
       const parsed = parseEtsyUrl(url.trim());
       if (!parsed.isEtsyDomain) {
         setFormError('Target URL must belong to etsy.com (or localhost mock host).');
+        return;
+      }
+
+      if (Boolean(seasonStart.trim()) !== Boolean(seasonEnd.trim())) {
+        setFormError('Fill in both season dates, or leave both empty to scan all year.');
         return;
       }
 
@@ -298,6 +334,8 @@ export function TargetsPanel({
         max_pages: Number(configuredMaxPages),
         configured_max_pages: Number(configuredMaxPages),
         scan_frequency_minutes: Number(freqMin),
+        season_start: seasonStart.trim() || null,
+        season_end: seasonEnd.trim() || null,
         sort_strategies: createDefaultSortStrategies(
           Number(relevancyWeight),
           Number(recentWeight)
@@ -368,6 +406,17 @@ export function TargetsPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setCorePodError(null);
+              setConfirmCorePod(true);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border border-emerald-300 text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+          >
+            <Target size={12} /> Use Core POD
+          </button>
+
           {!confirmRestoreDefaults ? (
             <button
               type="button"
@@ -423,6 +472,52 @@ export function TargetsPanel({
           </button>
         </div>
       </div>
+
+      {confirmCorePod && (
+        <div
+          role="dialog"
+          aria-label="Use Core POD"
+          className="p-3 rounded border border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-100 text-xs space-y-2"
+        >
+          <div className="font-semibold">Scan only the core POD groups?</div>
+          <ul className="space-y-0.5">
+            {CORE_POD_TARGETS.map((t) => (
+              <li key={t.id} className="tabular-nums">
+                “{t.query}” · up to {t.pages} pages
+                {t.season && ` · only ${t.season.start} to ${t.season.end}`}
+              </li>
+            ))}
+          </ul>
+          <p>
+            Every other target, custom ones included, is turned off but not deleted. Pages, order and search of the
+            groups above are replaced. Settings change to {CORE_POD_SETTINGS.daily_page_budget} pages a day shared
+            between the groups, and a group stops after {CORE_POD_SETTINGS.early_stop_low_pages} pages in a row with
+            fewer than {CORE_POD_SETTINGS.early_stop_min_new_ads} new ads (not before page{' '}
+            {CORE_POD_SETTINGS.early_stop_min_pages}). Collected ads stay.
+          </p>
+          {corePodError && (
+            <p role="alert" className="text-rose-700 dark:text-rose-300">
+              {corePodError}
+            </p>
+          )}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleApplyCorePod()}
+              className="px-2.5 py-1 rounded bg-emerald-600 text-white font-medium"
+            >
+              Apply Core POD
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmCorePod(false)}
+              className="px-2 py-1 text-slate-600 dark:text-slate-300"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Parent-Child Ad Auction Overlap Advisories (Section 3) */}
       {overlapAdvisories.length > 0 && (
@@ -644,6 +739,14 @@ export function TargetsPanel({
                                 <span className="text-[10px] text-slate-400 font-normal">
                                   P{t.priority}
                                 </span>
+                                {t.season_start && t.season_end && (
+                                  <span
+                                    title={`Scanned only from ${t.season_start} to ${t.season_end} (MM-DD)`}
+                                    className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500 font-normal whitespace-nowrap"
+                                  >
+                                    {isInSeason(t, today) ? 'In season' : 'Off season'}
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="py-2 px-2 text-[11px] text-slate-500">
@@ -995,6 +1098,35 @@ export function TargetsPanel({
                   max={100}
                   value={recentWeight}
                   onChange={(e) => setRecentWeight(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label htmlFor="season-start" className="block font-medium mb-1">
+                  Season Start (MM-DD)
+                </label>
+                <input
+                  id="season-start"
+                  value={seasonStart}
+                  onChange={(e) => setSeasonStart(e.target.value)}
+                  placeholder="All year"
+                  pattern="(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+                  className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
+                />
+              </div>
+              <div>
+                <label htmlFor="season-end" className="block font-medium mb-1">
+                  Season End (MM-DD)
+                </label>
+                <input
+                  id="season-end"
+                  value={seasonEnd}
+                  onChange={(e) => setSeasonEnd(e.target.value)}
+                  placeholder="All year"
+                  pattern="(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
                   className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
                 />
               </div>

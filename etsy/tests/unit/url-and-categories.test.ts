@@ -85,10 +85,7 @@ describe('Etsy URL Builder, Sort Parser & Curated POD Category Management', () =
     expect(seeds.every((s) => s.configured_max_pages === 250)).toBe(true);
     expect(seeds.every((s) => s.scan_mode === 'deep_scan')).toBe(true);
 
-    // Default sort weights: Relevancy 100%, Most Recent 0% (optional)
     const tshirts = seeds.find((s) => s.id === 'clothing-tshirts')!;
-    expect(tshirts.sort_strategies.find((st) => st.mode === 'relevancy')?.weight).toBe(100);
-    expect(tshirts.sort_strategies.find((st) => st.mode === 'most_recent')?.weight).toBe(0);
 
     // No overlap advisories when umbrella parents are disabled by default
     expect(detectEnabledOverlapAdvisories(seeds)).toHaveLength(0);

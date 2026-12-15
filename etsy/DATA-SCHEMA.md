@@ -189,5 +189,5 @@ Full ZIP export (`src/pipeline/exporter.ts`) produces 9 sanitized files (zero to
 5. `<prefix>_<date>_runs.csv` — backward-compatible V1.1 run summary alias.
 6. `<prefix>_<date>_categories.csv` — per-target metrics including `image_coverage_pct`, `current_page`, `last_successful_page`, `last_status`.
 7. `<prefix>_<date>_errors.csv` — sanitized operational/error log rows.
-8. `<prefix>_<date>_manifest.json` — `schema_version: 2`, `extension_version: "1.5.0"`, `collector_type: "etsy_ads_browser_extension"`, `session_ids`, `exported_at`, `market`, `image_coverage`, `file_counts`, `dataset_descriptions`.
+8. `<prefix>_<date>_manifest.json` — `schema_version: 2`, `extension_version: "1.6.0"`, `collector_type: "etsy_ads_browser_extension"`, `session_ids`, `exported_at`, `market`, `image_coverage`, `file_counts`, `dataset_descriptions`.
 9. `<prefix>_<date>_diagnostics.json` — token-redacted target, session, storage, and log diagnostics.

@@ -18,20 +18,11 @@ export interface TargetSortAllocation {
   allocatedPages: number;
 }
 
-/**
- * Sections 4, 5 & 6: Sort Strategy Allocation.
- *
- * - Default primary sort is `relevancy` (100% of configured pages, e.g., pages 1..250 in Deep Scan).
- * - `most_recent` is optional: only included when `settings.enable_most_recent_sort === true`
- *   OR when the operator explicitly enabled `most_recent` with `weight > 0` on that target.
- * - Never forces an unverified 70/30 split in `deep_scan` mode unless Most Recent is explicitly enabled.
- */
-export function allocateSortModesForTarget(
+/** The sorts a target is scanned with, strongest first. The target list shows the same ones. */
+export function sortPoolForTarget(
   target: ScanTarget,
-  roundNumber: number,
-  effectiveMaxPages: number,
   settings: CollectorSettings
-): TargetSortAllocation[] {
+): Array<{ mode: SortMode; weight: number }> {
   const targetStrategies = target.sort_strategies.filter((s) => s.enabled && s.weight > 0);
   const pool: Array<{ mode: SortMode; weight: number }> =
     targetStrategies.length > 0
@@ -58,9 +49,24 @@ export function allocateSortModesForTarget(
     }
   }
 
-  pool.sort((a, b) => b.weight - a.weight);
+  return pool.sort((a, b) => b.weight - a.weight);
+}
 
-  // Single sort mode (the default for Deep Scan: Relevancy 1..250)
+/**
+ * Sections 4, 5 & 6: Sort Strategy Allocation.
+ *
+ * - A target with one sort gives it every page, e.g. pages 1..250 in Deep Scan.
+ * - `settings.enable_most_recent_sort` adds `most_recent` to targets whose own strategies lack it.
+ */
+export function allocateSortModesForTarget(
+  target: ScanTarget,
+  roundNumber: number,
+  effectiveMaxPages: number,
+  settings: CollectorSettings
+): TargetSortAllocation[] {
+  const pool = sortPoolForTarget(target, settings);
+
+  // Single sort mode (the default for Deep Scan)
   if (pool.length <= 1) {
     return [{ sortMode: pool[0]?.mode ?? 'relevancy', allocatedPages: effectiveMaxPages }];
   }

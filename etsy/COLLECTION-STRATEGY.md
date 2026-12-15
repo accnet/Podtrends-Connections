@@ -8,14 +8,14 @@ Key architectural principles:
 
 1. **Sequential Deep Scan by Default (`deep_scan`)**: Traverses each enabled target sequentially from `start_page` (`1`) up to `configured_max_pages` (`250`), moving to the next target only after the active target completes its page range or reaches a verified pagination end / budget / safety stop condition.
 2. **Zero Unintended Adaptive Truncation**: `Adaptive Discovery` (`adaptive_discovery_enabled = false` by default, `max_pages_cap = 25`) is strictly isolated to targets explicitly assigned `scan_mode = 'discovery'`. Targets in `deep_scan` and `tracking` modes **always** retain their full `configured_max_pages` (`1..250`).
-3. **Relevancy Default (`100%`)**: Uses `relevancy` (`order=most_relevant`) as the single deterministic primary sort by default. `most_recent` (`order=date_desc`) is strictly optional (`enable_most_recent_sort = false`) so page budget is not diluted 70/30 across redundant auctions unless explicitly enabled.
+3. **One sort per target**: a keyword search uses `most_recent` (`order=date_desc`), a category page `relevancy` (`order=most_relevant`). Each target's weights can be changed. `enable_most_recent_sort` (off) adds `most_recent` as a second sort to targets that lack it, and rounds then rotate. How many ads Etsy shows on newest-first pages has not been measured yet (2026-12-16).
 4. **Ads-Only Passive Card Collection**: Collects only listings with positive DOM/URL ad evidence (`visible_ad_label`, `screen_reader_ad_label`, `aria_ad_badge`, `data_ad_attribute`, `logging_ad_url`) and captures verified product image URLs directly from the listing card without opening listing detail pages.
 
 ---
 
 ## 2. Curated 19 POD Default Scan Targets
 
-All 19 default targets (`src/categories/default-targets.ts`) use verified Etsy category, subcategory, and search URLs with `configured_max_pages = 250`, `scan_mode = 'deep_scan'`, and `Relevancy (100%)`.
+All 19 default targets (`src/categories/default-targets.ts`) use verified Etsy category, subcategory, and search URLs with `configured_max_pages = 250`, `scan_mode = 'deep_scan'`, and one sort: newest first for searches, relevancy for categories.
 
 To prevent operators from burning 250-page budgets scanning redundant umbrella categories or off-season niches on initial startup, **10 high-signal non-overlapping leaf POD targets are enabled by default** and **9 umbrella/secondary targets are disabled by default**:
 
@@ -66,7 +66,7 @@ With 250 pages per target and 650 pages a day, the first two or three targets ca
 | 5 | Blankets | `personalized blanket` | 250 | |
 | 6 | Ornaments | `custom ornament` | 250 | 08-01 to 12-15 |
 
-250 is the most a target may have, not what to expect: on 2026-12-15 Etsy ended all three complete passes at page 20. A group ends with Etsy's last page, or after 5 pages in a row with fewer than 2 new ads.
+All six are keyword searches, so they are scanned newest first. 250 is the most a target may have, not what to expect: on 2026-12-15 Etsy ended all three complete passes at page 20. A group ends with Etsy's last page, or after 5 pages in a row with fewer than 2 new ads.
 
 The preset also sets 1,500 pages a day, so that no group is cut for another, `budget_allocation = 'fair_share'` and early stop, and turns off "stop once the daily unique target is met", because that could end the day before the last group.
 

@@ -20,16 +20,19 @@ import { CORE_POD_SETTINGS, CORE_POD_TARGETS } from '../../categories/core-pod-p
 import { isInSeason } from '../../categories/season';
 import {
   createDefaultSortStrategies,
+  defaultSortWeights,
   detectEnabledOverlapAdvisories,
 } from '../../categories/default-targets';
-import { parseEtsyUrl } from '../../categories/url-builder';
+import { parseEtsyUrl, sortModeInUrl } from '../../categories/url-builder';
 import { computeEffectiveMaxPages } from '../../engine/adaptive-discovery';
+import { sortPoolForTarget } from '../../engine/scheduler';
 import type { TargetDiagnosticsSnapshot } from '../../messaging/protocol';
 import type {
   CollectorSettings,
   ScanMode,
   ScanTarget,
   ScanTargetInput,
+  SortMode,
   TargetGroup,
 } from '../../types/schemas';
 import { StatusBadge, formatShortTime } from '../../ui/components';
@@ -43,6 +46,16 @@ const ORDERED_TARGET_GROUPS: TargetGroup[] = [
   'Art & Other POD',
   'Custom Targets',
 ];
+
+const SORT_LABELS: Record<SortMode, string> = {
+  relevancy: 'Relevancy',
+  most_recent: 'Most Recent',
+  top_reviews: 'Top Reviews',
+  lowest_price: 'Lowest Price',
+  highest_price: 'Highest Price',
+};
+
+const NEW_TARGET_URL = 'https://www.etsy.com/search?q=custom+pod+shirt&explicit=1';
 
 function resolveTargetGroup(target: ScanTarget): TargetGroup {
   if (target.is_custom || target.parent_category === 'Custom Targets') {
@@ -94,6 +107,7 @@ export function TargetsPanel({
   const [freqMin, setFreqMin] = useState(180);
   const [relevancyWeight, setRelevancyWeight] = useState(100);
   const [recentWeight, setRecentWeight] = useState(0);
+  const [weightsEdited, setWeightsEdited] = useState(false);
   const [seasonStart, setSeasonStart] = useState('');
   const [seasonEnd, setSeasonEnd] = useState('');
 
@@ -261,17 +275,35 @@ export function TargetsPanel({
     setDetailSnap(snap);
   };
 
+  const applyDefaultWeights = (address: string) => {
+    const weights = defaultSortWeights(parseEtsyUrl(address).sourceType);
+    setRelevancyWeight(weights.relevancy);
+    setRecentWeight(weights.mostRecent);
+  };
+
+  /** The scan sets `order=` from the weights, so an `order=` in the pasted address has to become weights or it is lost. */
+  const changeUrl = (address: string) => {
+    setUrl(address);
+    const asked = sortModeInUrl(address.trim());
+    if (asked === 'relevancy' || asked === 'most_recent') {
+      setRelevancyWeight(asked === 'relevancy' ? 100 : 0);
+      setRecentWeight(asked === 'most_recent' ? 100 : 0);
+    } else if (!editing && !weightsEdited && URL.canParse(address.trim())) {
+      applyDefaultWeights(address.trim());
+    }
+  };
+
   const openAddModal = () => {
     setEditing(null);
     setName('');
     setParentCat('Custom Targets');
-    setUrl('https://www.etsy.com/search?q=custom+pod+shirt&explicit=1');
+    setUrl(NEW_TARGET_URL);
     setScanMode('deep_scan');
     setPriority(80);
     setConfiguredMaxPages(250);
     setFreqMin(180);
-    setRelevancyWeight(100);
-    setRecentWeight(0);
+    applyDefaultWeights(NEW_TARGET_URL);
+    setWeightsEdited(false);
     setSeasonStart('');
     setSeasonEnd('');
     setFormError(null);
@@ -676,21 +708,9 @@ export function TargetsPanel({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {groupItems.map((t) => {
                         const effectivePages = computeEffectiveMaxPages(t, settings);
-                        const activeSorts = settings.enable_most_recent_sort
-                          ? t.sort_strategies
-                              .filter((s) => s.enabled && s.weight > 0)
-                              .map(
-                                (s) =>
-                                  `${
-                                    s.mode === 'relevancy'
-                                      ? 'Relevancy'
-                                      : s.mode === 'most_recent'
-                                        ? 'Recent'
-                                        : s.mode
-                                  }`
-                              )
-                              .join(' + ') || 'Relevancy'
-                          : 'Relevancy';
+                        const activeSorts = sortPoolForTarget(t, settings)
+                          .map((s) => SORT_LABELS[s.mode])
+                          .join(' + ');
 
                         const imgCovDisplay =
                           t.unique_ads_collected > 0
@@ -1020,12 +1040,15 @@ export function TargetsPanel({
             </div>
 
             <div className="text-xs">
-              <label className="block font-medium mb-1">Etsy Category / Search / Market URL</label>
+              <label htmlFor="target-url" className="block font-medium mb-1">
+                Etsy Category / Search / Market URL
+              </label>
               <input
+                id="target-url"
                 required
                 type="url"
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={(e) => changeUrl(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono text-[11px]"
               />
             </div>
@@ -1080,24 +1103,36 @@ export function TargetsPanel({
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Relevancy %</label>
+                <label htmlFor="relevancy-weight" className="block font-medium mb-1">
+                  Relevancy %
+                </label>
                 <input
+                  id="relevancy-weight"
                   type="number"
                   min={0}
                   max={100}
                   value={relevancyWeight}
-                  onChange={(e) => setRelevancyWeight(Number(e.target.value))}
+                  onChange={(e) => {
+                    setRelevancyWeight(Number(e.target.value));
+                    setWeightsEdited(true);
+                  }}
                   className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
                 />
               </div>
               <div>
-                <label className="block font-medium mb-1">Most Recent % (Opt)</label>
+                <label htmlFor="recent-weight" className="block font-medium mb-1">
+                  Most Recent %
+                </label>
                 <input
+                  id="recent-weight"
                   type="number"
                   min={0}
                   max={100}
                   value={recentWeight}
-                  onChange={(e) => setRecentWeight(Number(e.target.value))}
+                  onChange={(e) => {
+                    setRecentWeight(Number(e.target.value));
+                    setWeightsEdited(true);
+                  }}
                   className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent"
                 />
               </div>

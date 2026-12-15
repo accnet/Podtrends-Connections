@@ -550,7 +550,7 @@ export function SettingsPanel({
             <>
               <h3 className="text-sm font-semibold">Sort Strategy & Optional Adaptive Discovery</h3>
               <p className="text-slate-500">
-                Relevancy (100%) is the default sort mode. Most Recent and Adaptive Discovery are optional and never override Deep Scan 250-page targets.
+                Keyword targets are scanned newest first, category targets by relevancy. Change one target with its pencil button under Scan Targets. The option below adds Most Recent as a second sort to targets that do not use it.
               </p>
 
               <div className="space-y-1.5 pt-1">

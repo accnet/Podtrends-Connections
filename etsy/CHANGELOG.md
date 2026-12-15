@@ -2,7 +2,20 @@
 
 All notable changes to the **Etsy Ads Collector** browser extension and Merch Research backend contract are documented in this file.
 
-## [1.5.0] — unreleased
+## [1.6.0] — unreleased
+
+The sync contract does not change. Press **Reload** on the browser's extensions page after replacing the files.
+
+### Changed
+- **Keyword targets are scanned newest first** (`order=date_desc`): the default targets that are searches, Core POD, and new targets with a search address. Category targets keep relevancy.
+- Stored keyword targets that used relevancy alone change once, when no scan is running or paused, and start at page 1. To go back, set Relevancy % 100 and Most Recent % 0 on the target; it stays that way.
+
+### Fixed
+- An `order=date_desc` or `order=most_relevant` in the address of a target was ignored. It now fills in the sort weights.
+- The Sort Mode column showed Relevancy for targets that were scanned newest first.
+- After a change of address or sort, a target could go on at the page the old one had reached. It starts at its first page.
+
+## [1.5.0] — 2026-12-15
 
 The sync contract does not change. Press **Reload** on the browser's extensions page after replacing the files.
 

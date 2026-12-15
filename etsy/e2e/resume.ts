@@ -82,6 +82,8 @@ try {
   const { status, valid_pages, restricted_pages } = sessions[0]!.run;
   assert.deepEqual({ status, valid_pages, restricted_pages }, { status: 'completed', valid_pages: 6, restricted_pages: 1 });
   assert.equal((await etsyTabs()).length, 0, 'the tab is closed at the end');
+  // Keyword targets are read newest first.
+  for (const url of etsy.served) assert.equal(new URL(url).searchParams.get('order'), 'date_desc', url);
   console.log(`passed in ${which} ${web.version}; pages read: ${all.join(', ')}`);
 } finally {
   await web.close();

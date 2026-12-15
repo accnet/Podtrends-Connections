@@ -8,3 +8,4 @@ coverage/
 Thumbs.db
 .env
 .env.local
+e2e-results/

@@ -1,0 +1,51 @@
+{
+  "target": "test Merch Research",
+  "node": "v20.20.2",
+  "results": [
+    {
+      "sessions": 2,
+      "pages": 100,
+      "sightings": 1600,
+      "listings": 1008,
+      "sync_ms": 511,
+      "sightings_per_second": 3131,
+      "requests": 8,
+      "sent_mb": 0.5,
+      "request_p50_ms": 45,
+      "request_max_ms": 94,
+      "heap_growth_mb": 11.8,
+      "second_run_requests": 1,
+      "second_run_sightings": 0
+    },
+    {
+      "sessions": 5,
+      "pages": 1000,
+      "sightings": 16000,
+      "listings": 10000,
+      "sync_ms": 3470,
+      "sightings_per_second": 4611,
+      "requests": 32,
+      "sent_mb": 4.8,
+      "request_p50_ms": 90,
+      "request_max_ms": 123,
+      "heap_growth_mb": 199.8,
+      "second_run_requests": 1,
+      "second_run_sightings": 0
+    },
+    {
+      "sessions": 16,
+      "pages": 4000,
+      "sightings": 64000,
+      "listings": 40000,
+      "sync_ms": 16494,
+      "sightings_per_second": 3880,
+      "requests": 113,
+      "sent_mb": 19.1,
+      "request_p50_ms": 111,
+      "request_max_ms": 172,
+      "heap_growth_mb": 643.1,
+      "second_run_requests": 1,
+      "second_run_sightings": 0
+    }
+  ]
+}

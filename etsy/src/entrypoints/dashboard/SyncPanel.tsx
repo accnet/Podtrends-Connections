@@ -24,6 +24,8 @@ export function SyncPanel({
   const [state, setState] = useState<SyncStateSnapshot | null>(null);
   const wasActive = useRef(false);
   const active = state?.job?.active ?? false;
+  // While the job only waits for the server, a person may start it at once.
+  const waiting = active && Boolean(state?.job?.next_retry_at);
 
   const load = useCallback(async () => {
     setState(await sendCollectorCommand<SyncStateSnapshot>({ type: 'GET_SYNC_STATE' }));
@@ -84,11 +86,12 @@ export function SyncPanel({
               )}
               <button
                 type="button"
-                disabled={active || !state || state.unsyncedSessions === state.blockedSessions}
+                disabled={(active && !waiting) || !state || state.unsyncedSessions === state.blockedSessions}
                 onClick={() => void sync()}
                 className={PRIMARY}
               >
-                <RefreshCw size={12} className={active ? 'animate-spin' : ''} /> {active ? 'Syncing…' : 'Sync Now'}
+                <RefreshCw size={12} className={active && !waiting ? 'animate-spin' : ''} />{' '}
+                {waiting ? 'Try now' : active ? 'Syncing…' : 'Sync Now'}
               </button>
             </div>
           ) : (

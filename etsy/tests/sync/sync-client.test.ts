@@ -188,6 +188,20 @@ describe('what can go wrong on the way', () => {
     expect((await getSyncSession('ses_first_')).status).toBe('synced');
   });
 
+  it('tries at once when a person asks during the wait', async () => {
+    await seedSession('ses_first_');
+    let away = true;
+    server.fault = () => (away ? 'offline' : undefined);
+    const waiting = await sync();
+    expect(waiting.job).toMatchObject({ active: true, sessions_synced: 0 });
+    expect(waiting.job!.next_retry_at).not.toBeNull();
+    away = false;
+    const { started, job } = await sync();
+    expect(started).toBe(true);
+    expect(job).toMatchObject({ active: false, sessions_synced: 1, problem: null });
+    expect(server.observations).toBe(12);
+  });
+
   it('gives up after the set number of failures and keeps everything', async () => {
     await saveSettings({ sync_max_retries: 2 });
     await seedSession('ses_first_');

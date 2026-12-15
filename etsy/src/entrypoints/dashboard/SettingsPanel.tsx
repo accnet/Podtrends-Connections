@@ -71,7 +71,7 @@ const RESET_TIER_LABELS: Record<ResetTier, { title: string; subtitle: string }> 
   factory_reset: {
     title: 'C. Factory Reset',
     subtitle:
-      'Restores extension to a clean installation state: deletes all IndexedDB stores, extension storage, custom targets, sessions, observations, image metadata, logs, sync queue, backend connection, and alarms, then reseeds 19 default POD targets.',
+      'Restores extension to a clean installation state: deletes all IndexedDB stores, extension storage, custom targets, sessions, observations, image metadata, logs, sync queue, backend connection, and alarms, then reseeds 19 default POD targets. Data in Merch Research stays; connecting again needs a new connection there.',
   },
 };
 

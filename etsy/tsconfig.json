@@ -14,6 +14,7 @@
     "src/**/*",
     "tests/**/*",
     "benchmarks/**/*",
+    "e2e/**/*",
     "tools/**/*",
     "wxt.config.ts",
     "vitest.config.ts"

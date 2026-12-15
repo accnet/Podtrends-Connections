@@ -1,4 +1,5 @@
 import { openDB } from 'idb';
+import { extractCategoryAndQueryFromUrl } from '../src/adapters/redbubble/parsers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { DB_NAME, getDB, resetDBForTests } from '../src/storage/db';
 import { deleteSession, getSessionObservations } from '../src/storage/repositories';
@@ -41,6 +42,22 @@ describe('mapping', () => {
     expect(await (await getDB()).getAllKeys('sessions')).toEqual([second]);
     expect(await getSessionObservations(first)).toEqual([]);
     await deleteSession(second);
+  });
+});
+
+describe('which listings are sent', () => {
+  it.each([
+    ['https://www.redbubble.com/shop/t-shirts?iaCode=u-tees&sortOrder=trending', null],
+    ['https://www.redbubble.com/shop?iaCode=u-tees&sortOrder=trending&includeMatureContent=true', null],
+    ['https://www.redbubble.com/shop?iaCode=all-departments&sortOrder=trending', null],
+    ['https://www.redbubble.com/shop/stickers?iaCode=all-stickers&sortOrder=trending', null],
+    ['https://www.redbubble.com/shop/sweatshirts?iaCode=u-sweatshirts&sortOrder=trending', null],
+    ['https://www.redbubble.com/shop/cat+dad?iaCode=u-tees&sortOrder=trending', 'search listing'],
+    ['https://www.redbubble.com/shop?iaCode=u-tees&query=cat%20dad', 'search listing'],
+    ['https://www.redbubble.com/shop/shirts?iaCode=u-tees', 'search listing'],
+  ])('%s', (url, reason) => {
+    const { category, query } = extractCategoryAndQueryFromUrl(new URL(url));
+    expect(notSyncable({ status: 'completed', total_records: 5, schedule_id: null, category, query } as CollectionSession)).toBe(reason);
   });
 });
 

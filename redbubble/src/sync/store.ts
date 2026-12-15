@@ -69,12 +69,21 @@ export async function updateSyncState(snapshotId: string, patch: Partial<SyncSta
   return next;
 }
 
+/** Category pages whose address uses another word than the category has here. */
+const CATEGORY_SLUGS: Record<string, string> = { sweatshirts: 'hoodies-sweatshirts' };
+
+/** `/shop/t-shirts?iaCode=u-tees` is the category t-shirts, but the collector keeps the word of the address in `query`. */
+function isSearch({ query, category }: CollectionSession): boolean {
+  const words = query.trim().toLowerCase().replace(/\s+/g, '-');
+  return words !== '' && words !== category && CATEGORY_SLUGS[words] !== category;
+}
+
 /** Why a snapshot is never offered for sync, or null. */
 export function notSyncable(session: CollectionSession): string | null {
   if (session.status !== 'completed' && session.status !== 'failed') return 'not ended';
   if (session.total_records === 0) return 'empty';
   if (session.schedule_id === BATCH_TEST) return 'batch test';
-  if (session.query.trim()) return 'search listing';
+  if (isSearch(session)) return 'search listing';
   return null;
 }
 

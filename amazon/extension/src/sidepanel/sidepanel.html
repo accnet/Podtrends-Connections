@@ -13,7 +13,7 @@
       <div class="fly-brand">
         <img src="../../icons/icon-48.png" alt="Logo" class="fly-brand-icon">
         <div>
-          <div class="fly-brand-title">Amazon Collector <span style="color:var(--fly-primary);font-size:10px;">V1</span></div>
+          <div class="fly-brand-title">Amazon Collector <span id="extVersion" style="color:var(--fly-primary);font-size:10px;">1.1</span></div>
           <div id="contractProfileMeta" class="fly-brand-sub">Best Sale Contract · US · 93210</div>
         </div>
       </div>
@@ -28,6 +28,24 @@
     <div id="concurrencyWarning" class="fly-alert fly-alert-warning">
       High concurrency (&gt;5 workers) is intended for Mock Server / authorized benchmark testing only.
     </div>
+
+    <!-- Preset or manual run -->
+    <section class="fly-card" aria-label="Run">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Run</span>
+        <span id="presetOrigin" style="font-size:10px;color:var(--fly-text-muted);"></span>
+      </div>
+      <div class="fly-field fly-field-full">
+        <label class="fly-label" for="selectPreset">Preset</label>
+        <select id="selectPreset" class="fly-select">
+          <option value="manual">Manual (current page and settings below)</option>
+          <option value="best_sellers_main">Best Sellers MAIN</option>
+          <option value="new_arrivals_90d">New Arrivals 90D</option>
+        </select>
+      </div>
+      <div id="presetSummary" class="fly-note" style="display:none;"></div>
+      <div id="zipWarning" class="fly-alert fly-alert-warning"></div>
+    </section>
 
     <!-- Actions -->
     <section class="fly-card" aria-label="Actions">
@@ -59,7 +77,7 @@
       <div class="fly-form-grid">
         <div class="fly-field fly-field-full">
           <label class="fly-label" for="inputWorkersRange">
-            <span>Concurrent Workers (1–50)</span>
+            <span id="workersRangeLabel">Concurrent Workers (1–50)</span>
             <span id="workersLiveHint" style="font-family:var(--fly-mono);color:var(--fly-primary);">2 workers</span>
           </label>
           <div class="fly-slider-wrap">
@@ -109,7 +127,7 @@
         </label>
       </div>
 
-      <details class="fly-details">
+      <details id="advancedDetails" class="fly-details">
         <summary>Advanced Worker Pool &amp; Strategy Options</summary>
         <div class="fly-form-grid">
           <div class="fly-field">
@@ -138,6 +156,24 @@
           </div>
         </div>
       </details>
+    </section>
+
+    <!-- Merch Research sync -->
+    <section class="fly-card" aria-label="Merch Research Sync">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Merch Research Sync</span>
+        <span id="syncHeaderNote" style="font-size:10px;color:var(--fly-text-muted);">Not connected</span>
+      </div>
+      <div class="fly-btn-row">
+        <button id="btnSyncNow" class="fly-btn fly-btn-primary fly-btn-xs" type="button" disabled>Sync now</button>
+        <button id="btnSyncRetry" class="fly-btn fly-btn-xs" type="button" style="display:none;">Retry blocked</button>
+      </div>
+      <label class="fly-switch">
+        <span>Sync each preset run by itself when it ends (only while Merch Research allows automatic sync)</span>
+        <input id="toggleAutoSync" type="checkbox">
+      </label>
+      <div id="syncJobLine" class="fly-note"></div>
+      <ul id="syncSessions" class="fly-list"></ul>
     </section>
 
     <!-- Collection Progress -->
@@ -231,6 +267,32 @@
       </div>
     </section>
 
+    <!-- Connection to Merch Research -->
+    <section class="fly-card" aria-label="Merch Research Connection">
+      <details id="connectionDetails" class="fly-details">
+        <summary>Merch Research connection</summary>
+        <p class="fly-note">Create the connection in Merch Research under Settings › Connections › Amazon, press Copy configuration there and paste it here. Collecting and exports work without a connection.</p>
+        <div class="fly-btn-row">
+          <button id="btnPasteConfig" class="fly-btn fly-btn-xs" type="button" aria-expanded="false">Paste configuration</button>
+        </div>
+        <textarea id="inputConfig" class="fly-input" rows="3" style="display:none;width:100%;" aria-label="Configuration from Merch Research" placeholder="Paste here"></textarea>
+        <div class="fly-form-grid">
+          <div class="fly-field fly-field-full">
+            <label class="fly-label" for="inputBaseUrl">Address</label>
+            <input id="inputBaseUrl" class="fly-input" type="text" autocomplete="off" placeholder="https://example.com/api">
+          </div>
+          <div class="fly-field fly-field-full">
+            <label class="fly-label" for="inputToken">Token</label>
+            <input id="inputToken" class="fly-input" type="password" autocomplete="off" placeholder="ptc_live_…">
+          </div>
+        </div>
+        <div class="fly-btn-row">
+          <button id="btnTestConnection" class="fly-btn fly-btn-primary fly-btn-xs" type="button">Test connection</button>
+        </div>
+        <div id="connectionResult" class="fly-note" role="status">Not tested yet.</div>
+      </details>
+    </section>
+
     <!-- Live Operational Logs -->
     <section class="fly-card" aria-label="Live Logs">
       <div class="fly-card-header">
@@ -263,5 +325,6 @@
   </div>
 
   <script type="module" src="./sidepanel.js"></script>
+  <script type="module" src="./sync-panel.js"></script>
 </body>
 </html>

@@ -493,3 +493,59 @@ body {
   color: var(--fly-text-dim);
   font-size: 11px;
 }
+
+/* Sync & presets (1.1.0) */
+.fly-note {
+  font-size: 10.5px;
+  color: var(--fly-text-muted);
+  line-height: 1.45;
+  margin: 6px 0;
+  word-break: break-word;
+}
+
+.fly-note.is-ok {
+  color: var(--fly-success);
+}
+
+.fly-note.is-bad {
+  color: #fecaca;
+}
+
+.fly-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fly-list li {
+  border: 1px solid var(--fly-border);
+  border-radius: var(--fly-radius-sm);
+  padding: 6px 8px;
+  font-size: 10.5px;
+  background: var(--fly-surface-alt);
+}
+
+.fly-list .row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.fly-list .row-meta {
+  color: var(--fly-text-muted);
+  font-family: var(--fly-mono);
+  margin-top: 3px;
+}
+
+.fly-list .row-problem {
+  color: #fecaca;
+  margin-top: 3px;
+}
+
+.fly-list .row-snapshot {
+  margin-top: 3px;
+}

@@ -58,6 +58,18 @@
       return false;
     }
 
+    if (message.type === 'CS_READ_ZIPCODE') {
+      (async () => {
+        try {
+          const { detectDeliveryZipcode } = await loadListingParser();
+          sendResponse({ ok: true, zipcode: detectDeliveryZipcode(document), url: window.location.href });
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || String(err) });
+        }
+      })();
+      return true;
+    }
+
     if (message.type === 'CS_EXTRACT_LISTINGS') {
       (async () => {
         try {

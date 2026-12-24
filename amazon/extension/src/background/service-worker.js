@@ -3,8 +3,29 @@
  */
 
 import { JobController } from './job-controller.js';
+import { ALARM_SYNC_CONTINUE, CollectorSyncClient, browserPlatform } from './sync-client.js';
+import { readSyncView, saveConnectionSettings } from './sync-view.js';
+import { getJob, getPageMessagesByJob, getSessionDetailsByJob } from '../shared/db.js';
+import { saveSyncSettings } from '../shared/sync-store.js';
 
 const controller = new JobController();
+
+function broadcastSyncState() {
+  chrome.runtime.sendMessage({ type: 'SYNC_STATE_CHANGED' }).catch(() => {});
+}
+
+const syncClient = new CollectorSyncClient(
+  browserPlatform(),
+  {
+    getJob: (jobId) => getJob(jobId),
+    getPages: (jobId) => getPageMessagesByJob(jobId),
+    getDetails: (jobId) => getSessionDetailsByJob(jobId),
+  },
+  broadcastSyncState
+);
+
+// Automatic sync after a preset run ended: only when switched on here and allowed by the last hello.
+controller.onPresetRunEnded = (job) => syncClient.start('automatic', [job.jobId]);
 
 // Open Side Panel automatically when user clicks the extension toolbar icon
 if (chrome.sidePanel?.setPanelBehavior) {
@@ -20,19 +41,24 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   controller.init().catch(() => {});
+  syncClient.resumeIfNeeded().catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name === 'amz_collector_keepalive') {
     controller.init().catch(() => {});
   }
+  if (alarm?.name === ALARM_SYNC_CONTINUE) {
+    syncClient.resumeIfNeeded().catch(() => {});
+  }
 });
 
-// Trigger eager recovery check whenever service worker boots
+// Trigger eager recovery check whenever service worker boots; an unfinished sync continues from the outbox.
 controller.init().catch(() => {});
+syncClient.resumeIfNeeded().catch(() => {});
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.target === 'offscreen-parser') {
+  if (!message || message.target === 'offscreen-parser' || message.type === 'SYNC_STATE_CHANGED' || message.type === 'STATE_BROADCAST') {
     return false;
   }
 
@@ -64,6 +90,65 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
+        case 'SW_START_PRESET': {
+          const view = await readSyncView();
+          const preset = view.presets[message.kind];
+          if (!preset) throw new Error(`Unknown preset: ${message.kind}`);
+          const res = await controller.startPreset({ preset, settingsOverride: message.settings || {} });
+          sendResponse(res);
+          return;
+        }
+
+        case 'SW_READ_PAGE_ZIPCODE': {
+          sendResponse(await controller.readPageZipcode());
+          return;
+        }
+
+        case 'SYNC_GET_STATE': {
+          sendResponse({ ok: true, view: await readSyncView({ running: Boolean(syncClient.running) }) });
+          return;
+        }
+
+        case 'SYNC_SAVE_CONNECTION': {
+          await saveConnectionSettings(message.baseUrl, message.token || '');
+          sendResponse({ ok: true, view: await readSyncView() });
+          return;
+        }
+
+        case 'SYNC_TEST_CONNECTION': {
+          const connection = await syncClient.testConnection();
+          sendResponse({ ok: true, connection });
+          return;
+        }
+
+        case 'SYNC_SET_AUTOMATIC': {
+          await saveSyncSettings({ automatic: Boolean(message.automatic) });
+          broadcastSyncState();
+          sendResponse({ ok: true, view: await readSyncView() });
+          return;
+        }
+
+        case 'SYNC_NOW': {
+          sendResponse({ ok: true, ...(await syncClient.start('manual', message.jobIds || null)) });
+          return;
+        }
+
+        case 'SYNC_RETRY': {
+          sendResponse({ ok: true, ...(await syncClient.retry(message.jobIds || null)) });
+          return;
+        }
+
+        case 'SYNC_REFRESH_SESSION': {
+          sendResponse({ ok: true, session: await syncClient.refreshSession(message.jobId) });
+          return;
+        }
+
+        case 'SYNC_WAIT_IDLE': {
+          await syncClient.idle();
+          sendResponse({ ok: true, view: await readSyncView() });
+          return;
+        }
+
         case 'SW_PAUSE_COLLECTION': {
           sendResponse(await controller.pauseCollection());
           return;
@@ -84,6 +169,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             await controller.clearSession({
               keepProductsHistory: Boolean(message.keepProductsHistory),
               keepBenchmarks: message.keepBenchmarks !== false,
+              force: Boolean(message.force),
             })
           );
           return;

@@ -44,6 +44,18 @@ def _open_sidepanel(context: BrowserContext, extension_id: str) -> Page:
     return panel
 
 
+def _wait_for_text(panel: Page, selector: str, expected: str, timeout: float = 10.0) -> None:
+    """Polls from Python: the extension page CSP (`script-src 'self'`) forbids the eval behind string predicates."""
+    deadline = time.time() + timeout
+    seen = None
+    while time.time() < deadline:
+        seen = (panel.text_content(selector) or "").strip()
+        if seen == expected:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"{selector} shows {seen!r}, expected {expected!r}")
+
+
 def _sw_rpc(panel: Page, payload: dict):
     return panel.evaluate(
         """async (msg) => {
@@ -309,7 +321,7 @@ def test_e2e_sidepanel_runtime_concurrency_pause_resume_and_timeout(
     panel.dispatch_event("#inputMaxPages", "change")
     if not panel.is_checked("#toggleAutoPagination"):
         panel.click("#toggleAutoPagination")
-    panel.locator("details.fly-details summary").click()
+    panel.locator("#advancedDetails summary").click()
     panel.fill("#inputTimeoutMs", "1000")
     panel.dispatch_event("#inputTimeoutMs", "change")
 
@@ -318,10 +330,7 @@ def test_e2e_sidepanel_runtime_concurrency_pause_resume_and_timeout(
     time.sleep(0.25)
     panel.wait_for_selector("#btnPause:not([disabled])", timeout=5000)
     panel.click("#btnPause")
-    panel.wait_for_function(
-        "() => document.getElementById('jobStatusBadge').textContent.trim() === 'PAUSED'",
-        timeout=5000,
-    )
+    _wait_for_text(panel, "#jobStatusBadge", "PAUSED", timeout=5)
 
     panel.fill("#inputWorkersNum", "10")
     panel.dispatch_event("#inputWorkersNum", "change")
@@ -378,10 +387,7 @@ def test_e2e_captcha_auto_pause_and_service_worker_queue_recovery(
         },
     )
 
-    panel.wait_for_function(
-        "() => document.getElementById('jobStatusBadge').textContent.trim() === 'RATE LIMITED'",
-        timeout=10000,
-    )
+    _wait_for_text(panel, "#jobStatusBadge", "RATE LIMITED", timeout=10)
     alert_text = panel.text_content("#alertBanner") or ""
     assert "Auto-paused" in alert_text
 

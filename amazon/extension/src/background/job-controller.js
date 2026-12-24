@@ -45,6 +45,15 @@ import {
   buildSessionDetailRecord,
   normalizeSettings,
 } from '../shared/models.js';
+import { DONE_STATUSES, createOutboxSession, listOutboxSessions } from '../shared/outbox.js';
+import {
+  PRESET_LABELS,
+  PRESET_MIN_LISTINGS,
+  PRESET_MIN_REQUESTS,
+  capWorkers,
+  pauseBeforeRequestMs,
+} from '../shared/presets.js';
+import { newSessionId } from '../shared/sync-contract.js';
 import { closeOffscreenDocumentSafe, executeDetailStrategy } from './fetch-strategies.js';
 import { AsyncWorkerPool, POOL_STATE } from './worker-pool.js';
 
@@ -62,6 +71,8 @@ export class JobController {
     this._pauseGateResolvers = [];
     this._jobDoneResolvers = [];
     this._lastBroadcastMs = 0;
+    /** Called with the job when a preset run ended (completed, stopped, failed). Set by the service worker. */
+    this.onPresetRunEnded = null;
   }
 
   async init() {
@@ -107,6 +118,34 @@ export class JobController {
     this.job.failedTasks = counts.failed;
     this.job.pendingTasks = counts.pending;
     await saveJob(this.job);
+
+    // The worker stopped in the middle of an auto-paginated run: continue with the next page.
+    const canResumePagination =
+      latest.status === JOB_STATUS.RUNNING &&
+      !latest.paginationComplete &&
+      latest.settings?.autoPagination &&
+      Boolean(latest.nextPageUrl);
+    if (canResumePagination) {
+      this._buildWorkerPool(this.job.settings);
+      this.workerPool.completedCount = counts.completed;
+      this.workerPool.failedCount = counts.failed;
+      this.workerPool.enqueueMany(pendingTasks);
+      await addRequestLog({
+        jobId: latest.jobId,
+        asin: '-',
+        taskType: 'SW_RECOVERY',
+        httpStatus: 'INFO',
+        responseTimeMs: null,
+        isNetworkRequest: false,
+        ok: true,
+        result: `Resumed pagination at ${latest.nextPageUrl} with ${pendingTasks.length} session tasks`,
+        errorReason: null,
+      });
+      this._startKeepaliveAlarm();
+      const tabId = await this._recoverTab(latest);
+      this._runLifecycle(latest.jobId, tabId, { resumeUrl: latest.nextPageUrl });
+      return;
+    }
 
     if (
       pendingTasks.length === 0 &&
@@ -161,6 +200,8 @@ export class JobController {
       maxRequestsPerCollection: norm.maxRequestsPerCollection,
       maxRetries: norm.maxRetries,
       retryBaseDelayMs: norm.retryBaseDelayMs,
+      // amazon.com: a random 0.8-1.6 s pause per worker before every request after its first one
+      pauseBeforeRequestMsFn: () => pauseBeforeRequestMs(this.job?.initialUrl),
 
       executeTaskFn: async (task, { signal, timeoutMs }) => {
         const res = await executeDetailStrategy(this.job.settings.detailStrategy, {
@@ -353,7 +394,35 @@ export class JobController {
     this.job.peakActiveWorkers = Math.max(this.job.peakActiveWorkers || 0, st.peakActiveWorkers);
   }
 
-  async startCollection({ settingsOverride = null, tabId = null, startUrl = null, label = null } = {}) {
+  /**
+   * Starts a preset run (`best_sellers_main` or `new_arrivals_90d`): it opens the preset URL in a tab of its own,
+   * paginates `page_start..page_end` and fetches the detail of every unique ASIN once. Only these runs are synced.
+   */
+  async startPreset({ preset, settingsOverride = {}, label = null }) {
+    if (!preset || !PRESET_LABELS[preset.kind]) {
+      throw new Error('Unknown preset');
+    }
+    const saved = await getSettings();
+    const base = { ...saved, ...(settingsOverride || {}) };
+    const settings = {
+      ...base,
+      autoPagination: true,
+      startPage: preset.page_start,
+      maxPages: preset.page_end - preset.page_start + 1,
+      maxListings: Math.max(Number(base.maxListings) || 0, PRESET_MIN_LISTINGS),
+      maxRequestsPerCollection: Math.max(Number(base.maxRequestsPerCollection) || 0, PRESET_MIN_REQUESTS),
+      crawlProfileKey: preset.crawl_profile_key,
+      zipcode: preset.zipcode,
+    };
+    return this.startCollection({
+      settingsOverride: settings,
+      startUrl: preset.source_url,
+      label: label || PRESET_LABELS[preset.kind],
+      preset,
+    });
+  }
+
+  async startCollection({ settingsOverride = null, tabId = null, startUrl = null, label = null, preset = null } = {}) {
     await this.init();
 
     if (this.job && this.job.status === JOB_STATUS.RUNNING && !this.job.isFinished) {
@@ -366,7 +435,10 @@ export class JobController {
       await saveSettings(settings);
     }
 
-    const resolvedTab = await this._resolveTargetTab(tabId, startUrl);
+    // A preset run reads in a tab of its own, so the person's tabs stay as they are.
+    const resolvedTab = preset
+      ? await chrome.tabs.create({ url: 'about:blank', active: false })
+      : await this._resolveTargetTab(tabId, startUrl);
     if (!resolvedTab) {
       throw new Error(
         'No active Amazon US (or localhost test) tab found. Open an Amazon Best Sale page first.'
@@ -378,6 +450,8 @@ export class JobController {
     }
 
     const initialUrl = startUrl || resolvedTab.url || '';
+    // amazon.com allows at most 4 workers; the local mock server 1-50.
+    settings.concurrentWorkers = capWorkers(settings.concurrentWorkers, initialUrl);
     const resolvedProfileKey = inferCrawlProfile(initialUrl, settings.crawlProfileKey);
     const now = new Date();
     const crawlJobId = buildCrawlJobId(resolvedProfileKey, now);
@@ -396,6 +470,18 @@ export class JobController {
       zipcode: settings.zipcode || '93210',
       tabId: resolvedTab.id,
       initialUrl,
+      kind: preset ? preset.kind : null,
+      preset: preset
+        ? {
+            source_url: preset.source_url,
+            page_start: preset.page_start,
+            page_end: preset.page_end,
+            crawl_profile_key: preset.crawl_profile_key,
+            zipcode: preset.zipcode,
+            origin: preset.origin || null,
+          }
+        : null,
+      nextPageUrl: null,
       status: JOB_STATUS.RUNNING,
       isFinished: false,
       paginationComplete: false,
@@ -424,6 +510,9 @@ export class JobController {
     };
 
     await saveJob(this.job);
+    if (preset) {
+      await createOutboxSession({ jobId: crawlJobId, sessionId: newSessionId(now), kind: preset.kind });
+    }
     this._buildWorkerPool(settings);
     this._startKeepaliveAlarm();
 
@@ -440,27 +529,47 @@ export class JobController {
     });
 
     this._broadcastStateImmediate();
+    this._runLifecycle(crawlJobId, resolvedTab.id);
+    return { ok: true, jobId: crawlJobId, job: this.job };
+  }
 
-    this._executeJobLifecycle(crawlJobId, resolvedTab.id).catch(async (err) => {
-      if (this.job && this.job.jobId === crawlJobId) {
+  _runLifecycle(jobId, tabId, options = {}) {
+    this._executeJobLifecycle(jobId, tabId, options).catch(async (err) => {
+      if (this.job && this.job.jobId === jobId) {
         this.job.status = JOB_STATUS.ERROR;
         this.job.lastAlert = err?.message || String(err);
         this.job.isFinished = true;
         this.job.endedAt = new Date().toISOString();
         this.job.endedAtMs = Date.now();
         await saveJob(this.job);
+        this._stopKeepaliveAlarm();
         this._resolveJobDoneWaiters();
         this._broadcastStateImmediate();
+        this._notifyPresetRunEnded();
       }
     });
-
-    return { ok: true, jobId: crawlJobId, job: this.job };
   }
 
-  async _executeJobLifecycle(jobId, tabId) {
+  /** The tab of an interrupted run, or a new one when it was closed. */
+  async _recoverTab(job) {
+    if (job.tabId) {
+      try {
+        const tab = await chrome.tabs.get(job.tabId);
+        if (tab) return tab.id;
+      } catch (_) {}
+    }
+    const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
+    this.job.tabId = tab.id;
+    await saveJob(this.job);
+    return tab.id;
+  }
+
+  async _executeJobLifecycle(jobId, tabId, { resumeUrl = null } = {}) {
     const settings = this.job.settings;
 
-    if (settings.startPage > 1) {
+    if (resumeUrl) {
+      await this._navigateTabAndWait(tabId, resumeUrl);
+    } else if (settings.startPage > 1) {
       const tab = await chrome.tabs.get(tabId);
       const jumpUrl = this._buildStartPageUrl(tab.url, settings.startPage);
       if (jumpUrl && jumpUrl !== tab.url) {
@@ -686,6 +795,8 @@ export class JobController {
 
       const pageDurationMs = Math.round((performance.now() - pageT0) * 100) / 100;
       this.job.pageTimingsMs.push(pageDurationMs);
+      // Where a restarted service worker continues an auto-paginated run.
+      this.job.nextPageUrl = pageData.pageContext?.nextPageUrl || null;
       this._syncJobCountersFromPool();
       await saveJob(this.job);
       this._broadcastStateImmediate();
@@ -727,6 +838,13 @@ export class JobController {
       ) {
         await this._waitWhileJobPaused();
         if (this.job.status === JOB_STATUS.STOPPED) break;
+      }
+
+      // amazon.com: the page reader pauses like a detail worker before its next request.
+      const pauseMs = pauseBeforeRequestMs(this.job.initialUrl);
+      if (pauseMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+        if (!this.job || this.job.jobId !== jobId || this.job.status === JOB_STATUS.STOPPED) break;
       }
 
       await this._navigateTabAndWait(tabId, pageData.pageContext.nextPageUrl);
@@ -779,6 +897,14 @@ export class JobController {
     await closeOffscreenDocumentSafe();
     this._resolveJobDoneWaiters();
     this._broadcastStateImmediate();
+    this._notifyPresetRunEnded();
+  }
+
+  _notifyPresetRunEnded() {
+    if (!this.job?.kind || !this.job.isFinished || typeof this.onPresetRunEnded !== 'function') return;
+    try {
+      Promise.resolve(this.onPresetRunEnded(this.job)).catch(() => {});
+    } catch (_) {}
   }
 
   async pauseCollection() {
@@ -873,6 +999,7 @@ export class JobController {
     if (this.job && !this.job.isFinished) {
       const prevWorkers = this.job.settings.concurrentWorkers;
       this.job.settings = normalizeSettings({ ...this.job.settings, ...partial });
+      this.job.settings.concurrentWorkers = capWorkers(this.job.settings.concurrentWorkers, this.job.initialUrl);
       if (this.workerPool) {
         this.workerPool.updateConfig(this.job.settings);
       }
@@ -960,8 +1087,19 @@ export class JobController {
     return benchmarkRecord;
   }
 
-  async clearSession({ keepProductsHistory = false, keepBenchmarks = true } = {}) {
+  async clearSession({ keepProductsHistory = false, keepBenchmarks = true, force = false } = {}) {
     await this.init();
+    if (!force) {
+      const unsent = (await listOutboxSessions()).filter((r) => !DONE_STATUSES.includes(r.status));
+      if (unsent.length > 0) {
+        return {
+          ok: false,
+          code: 'unsent_runs',
+          unsent: unsent.map((r) => r.job_id),
+          error: `${unsent.length} preset run(s) are not synced to Merch Research yet. Sync them first, or clear again to discard them.`,
+        };
+      }
+    }
     if (this.job && !this.job.isFinished) {
       await this.stopCollection();
     }
@@ -1060,7 +1198,9 @@ export class JobController {
     if (format === 'csv') {
       return {
         ok: true,
-        filename: buildSnapshotCsvFilename(job?.crawlProfileKey || 'best_sellers_main'),
+        filename: buildSnapshotCsvFilename(
+          job?.kind === 'new_arrivals_90d' ? 'newest_products' : job?.crawlProfileKey || 'best_sellers_main'
+        ),
         mimeType: 'text/csv;charset=utf-8',
         content: exportBestSellerSnapshotCsv(pageMessages),
       };
@@ -1079,6 +1219,21 @@ export class JobController {
         pendingDetailCount,
       }),
     };
+  }
+
+  /** The delivery ZIP the open Amazon page shows, to compare with the preset before a run. */
+  async readPageZipcode() {
+    const tabs = await chrome.tabs.query({});
+    const isAmazon = (u = '') =>
+      /^https?:\/\/(?:www\.)?amazon\.com\//i.test(u) || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(u);
+    const candidates = tabs.filter((t) => isAmazon(t.url)).sort((a, b) => Number(b.active) - Number(a.active));
+    for (const tab of candidates) {
+      try {
+        const resp = await chrome.tabs.sendMessage(tab.id, { type: 'CS_READ_ZIPCODE' });
+        if (resp?.ok) return { ok: true, zipcode: resp.zipcode || null, url: tab.url };
+      } catch (_) {}
+    }
+    return { ok: true, zipcode: null, url: null };
   }
 
   // ---------- Tab & Content Script Helpers ----------

@@ -9,7 +9,7 @@ export const DEFAULT_SOURCE = 'amazon_collector_ext';
 export const DEFAULT_MARKETPLACE = 'US';
 
 export const DB_NAME = 'AmazonCollectorDB';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export const STORES = Object.freeze({
   // Contract Data Stores (feed normalized Best Sale export package)
@@ -23,6 +23,10 @@ export const STORES = Object.freeze({
   REQUEST_LOGS: 'request_logs',
   BENCHMARK_RESULTS: 'benchmark_results',
   EXTENSION_SETTINGS: 'extension_settings',
+
+  // Sync outbox (DB_VERSION 3): what is sent to Merch Research, kept until the server confirmed it
+  SYNC_SESSIONS: 'sync_sessions',
+  SYNC_BATCHES: 'sync_batches',
 });
 
 /**

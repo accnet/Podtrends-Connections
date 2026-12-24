@@ -13,6 +13,10 @@
  *     6. `request_logs`      (keyPath: `id`)
  *     7. `benchmark_results` (keyPath: `benchmarkId`)
  *     8. `extension_settings`(keyPath: `key`)
+ *
+ *  C. Sync outbox (DB_VERSION 3, see `outbox.js`):
+ *     9. `sync_sessions` (keyPath: `job_id`)
+ *    10. `sync_batches`  (keyPath: `batch_key`, index: `job_id`) — exact bytes + SHA-256 of every batch
  */
 
 import {
@@ -107,6 +111,17 @@ export function openDatabase() {
       if (!db.objectStoreNames.contains(STORES.EXTENSION_SETTINGS)) {
         db.createObjectStore(STORES.EXTENSION_SETTINGS, { keyPath: 'key' });
       }
+
+      // v2 -> v3 only adds the outbox; every existing store and record stays as it is.
+      if (!db.objectStoreNames.contains(STORES.SYNC_SESSIONS)) {
+        const store = db.createObjectStore(STORES.SYNC_SESSIONS, { keyPath: 'job_id' });
+        store.createIndex('session_id', 'session_id', { unique: true });
+      }
+
+      if (!db.objectStoreNames.contains(STORES.SYNC_BATCHES)) {
+        const store = db.createObjectStore(STORES.SYNC_BATCHES, { keyPath: 'batch_key' });
+        store.createIndex('job_id', 'job_id', { unique: false });
+      }
     };
 
     req.onsuccess = () => {
@@ -127,14 +142,14 @@ export function openDatabase() {
   return dbPromise;
 }
 
-function reqToPromise(req) {
+export function reqToPromise(req) {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-function txDone(tx) {
+export function txDone(tx) {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction error'));
@@ -557,6 +572,9 @@ export async function clearSessionData({
     STORES.COLLECTION_JOBS,
     STORES.TASK_QUEUE,
     STORES.REQUEST_LOGS,
+    // The outbox describes the jobs above; without them it could never be completed.
+    STORES.SYNC_SESSIONS,
+    STORES.SYNC_BATCHES,
   ];
   if (!keepProductsHistory) targetStores.push(STORES.PRODUCTS);
   if (!keepBenchmarks) targetStores.push(STORES.BENCHMARK_RESULTS);

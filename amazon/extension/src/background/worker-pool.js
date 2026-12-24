@@ -8,6 +8,7 @@
  *  - Per-request timeout + bounded exponential backoff retries for transient network errors.
  *  - Immediate auto-pause circuit breaker on CAPTCHA / HTTP 429 / 403 / 503 access restriction.
  *  - Start / Pause / Resume / Stop lifecycle controls + `waitForIdle()` for Sequential mode.
+ *  - Optional pause per worker before every request after its first one (`pauseBeforeRequestMsFn`).
  */
 
 import { clampInt } from '../shared/models.js';
@@ -36,6 +37,8 @@ export class AsyncWorkerPool {
 
     // Callbacks injected by job controller (or unit test harness)
     this.executeTaskFn = options.executeTaskFn; // async (task, { signal, timeoutMs, attempt }) => result
+    // () => milliseconds to wait before a worker's next request (0 = none). amazon.com: 800-1600 ms.
+    this.pauseBeforeRequestMsFn = options.pauseBeforeRequestMsFn || (() => 0);
     this.onTaskStart = options.onTaskStart || (async () => {});
     this.onTaskSuccess = options.onTaskSuccess || (async () => {});
     this.onTaskRetry = options.onTaskRetry || (async () => {});
@@ -245,6 +248,8 @@ export class AsyncWorkerPool {
   }
 
   async _runWorkerLoop() {
+    // Requests this worker issued; the pause applies before every request after the first one.
+    const loopState = { issued: 0 };
     while (true) {
       if (this.state === POOL_STATE.STOPPED) break;
 
@@ -283,7 +288,7 @@ export class AsyncWorkerPool {
       this._emitState();
 
       try {
-        await this._processSingleTaskWithRetry(task);
+        await this._processSingleTaskWithRetry(task, loopState);
       } finally {
         this.activeWorkers -= 1;
         this._notifyCapacityWaiters();
@@ -292,7 +297,7 @@ export class AsyncWorkerPool {
     }
   }
 
-  async _processSingleTaskWithRetry(task) {
+  async _processSingleTaskWithRetry(task, loopState = { issued: 0 }) {
     let attempt = 0;
     const maxAttempts = 1 + this.maxRetries;
 
@@ -319,6 +324,18 @@ export class AsyncWorkerPool {
         this.stop();
         return;
       }
+
+      if (loopState.issued > 0) {
+        const pauseMs = Number(this.pauseBeforeRequestMsFn()) || 0;
+        if (pauseMs > 0) {
+          await this._sleepAbortable(pauseMs);
+          if (this.state !== POOL_STATE.RUNNING) {
+            this._requeueFront(task);
+            return;
+          }
+        }
+      }
+      loopState.issued += 1;
 
       attempt += 1;
       this.totalRequestsIssued += 1;

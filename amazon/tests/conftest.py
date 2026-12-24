@@ -17,6 +17,7 @@ import pytest
 import uvicorn
 from playwright.sync_api import BrowserContext, sync_playwright
 
+from mock_server.fake_collector import app as fake_collector_app
 from mock_server.server import app as mock_amazon_app
 from tests.generate_static_fixtures import ensure_static_fixtures
 
@@ -35,11 +36,10 @@ def static_fixtures_dir() -> Path:
     return ensure_static_fixtures()
 
 
-@pytest.fixture(scope="session")
-def mock_server_url() -> Generator[str, None, None]:
+def _serve(app, probe_path: str) -> Generator[str, None, None]:
     port = _find_free_port()
     config = uvicorn.Config(
-        mock_amazon_app,
+        app,
         host="127.0.0.1",
         port=port,
         log_level="warning",
@@ -53,17 +53,35 @@ def mock_server_url() -> Generator[str, None, None]:
     deadline = time.time() + 10
     while time.time() < deadline:
         try:
-            r = httpx.get(f"{base_url}/api/mock/stats", timeout=1.0)
+            r = httpx.get(f"{base_url}{probe_path}", timeout=1.0)
             if r.status_code == 200:
                 break
         except Exception:
             time.sleep(0.05)
     else:
-        raise RuntimeError("Mock Amazon server failed to start")
+        raise RuntimeError(f"Test server for {probe_path} failed to start")
 
     yield base_url
     server.should_exit = True
     thread.join(timeout=3)
+
+
+@pytest.fixture(scope="session")
+def mock_server_url() -> Generator[str, None, None]:
+    yield from _serve(mock_amazon_app, "/api/mock/stats")
+
+
+@pytest.fixture(scope="session")
+def fake_collector_url() -> Generator[str, None, None]:
+    """Fake Merch Research Collector Sync API (Amazon) on 127.0.0.1, recording what it receives."""
+    yield from _serve(fake_collector_app, "/api/fake/state")
+
+
+@pytest.fixture()
+def reset_fake_collector(fake_collector_url: str) -> str:
+    r = httpx.post(f"{fake_collector_url}/api/fake/reset", timeout=5.0)
+    assert r.status_code == 200
+    return fake_collector_url
 
 
 @pytest.fixture(scope="session")

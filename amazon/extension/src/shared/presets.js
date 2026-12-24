@@ -1,0 +1,136 @@
+/**
+ * Collection presets and request pacing.
+ *
+ * The presets are the two Amazon lists the Merch Research Best Sale pipeline reads. Merch Research sends the current
+ * values in `hello.amazon.presets`; the copies below are used only while the server cannot be reached.
+ * Nothing here touches the network or the database.
+ */
+
+export const SESSION_KIND = Object.freeze({
+  BEST_SELLERS_MAIN: 'best_sellers_main',
+  NEW_ARRIVALS_90D: 'new_arrivals_90d',
+});
+
+export const PRESET_LABELS = Object.freeze({
+  [SESSION_KIND.BEST_SELLERS_MAIN]: 'Best Sellers MAIN',
+  [SESSION_KIND.NEW_ARRIVALS_90D]: 'New Arrivals 90D',
+});
+
+/** Equal to the values of the Amazon integration guide (Merch Research), section 2. */
+export const BUILT_IN_PRESETS = Object.freeze({
+  [SESSION_KIND.BEST_SELLERS_MAIN]: Object.freeze({
+    source_url:
+      'https://www.amazon.com/s?i=fashion-novelty&bbn=12035955011&rh=p_6%3AATVPDKIKX0DER&s=exact-aware-popularity-rank&hidden-keywords=shirt',
+    page_start: 1,
+    page_end: 200,
+    crawl_profile_key: 'best_sellers_main',
+    zipcode: '93210',
+  }),
+  [SESSION_KIND.NEW_ARRIVALS_90D]: Object.freeze({
+    source_url:
+      'https://www.amazon.com/s?i=fashion-novelty&bbn=12035955011&rh=p_6%3AATVPDKIKX0DER%2Cp_n_date_first_available_absolute%3A15196853011&s=exact-aware-popularity-rank&hidden-keywords=shirt',
+    page_start: 1,
+    page_end: 40,
+    crawl_profile_key: 'best_sellers',
+    zipcode: '93210',
+  }),
+});
+
+/**
+ * A 200-page run reads about 9,600 rows and 7,200 unique ASINs. The caps of a preset run are raised to at least
+ * these values so that the run is never cut short by the extension's own safety limits.
+ */
+export const PRESET_MIN_REQUESTS = 10000;
+export const PRESET_MIN_LISTINGS = 12000;
+
+const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isPageNumber = (value) => Number.isInteger(value) && value >= 1 && value <= 400;
+
+/** One preset of `hello.amazon.presets`, or null when it does not have the expected shape. */
+export function readPreset(raw) {
+  if (!isObject(raw)) return null;
+  const { source_url: sourceUrl, page_start: pageStart, page_end: pageEnd } = raw;
+  if (typeof sourceUrl !== 'string' || !isPageNumber(pageStart) || !isPageNumber(pageEnd) || pageEnd < pageStart) {
+    return null;
+  }
+  try {
+    const url = new URL(sourceUrl);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  } catch (_) {
+    return null;
+  }
+  const zipcode = typeof raw.zipcode === 'string' && /^\d{5}$/.test(raw.zipcode) ? raw.zipcode : null;
+  const profile = typeof raw.crawl_profile_key === 'string' ? raw.crawl_profile_key : null;
+  if (!zipcode || !profile) return null;
+  return {
+    source_url: sourceUrl,
+    page_start: pageStart,
+    page_end: pageEnd,
+    crawl_profile_key: profile,
+    zipcode,
+  };
+}
+
+/**
+ * The presets to use: those of the last successful hello, each one falling back to the built-in copy.
+ * `origin` tells where a preset came from: `server` or `built_in`.
+ */
+export function effectivePresets(helloPresets = null) {
+  const out = {};
+  for (const kind of Object.values(SESSION_KIND)) {
+    const fromServer = isObject(helloPresets) ? readPreset(helloPresets[kind]) : null;
+    out[kind] = fromServer
+      ? { ...fromServer, kind, origin: 'server' }
+      : { ...BUILT_IN_PRESETS[kind], kind, origin: 'built_in' };
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ request pacing
+
+const REAL_AMAZON_HOSTS = new Set(['amazon.com', 'www.amazon.com']);
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+/**
+ * Worker cap and pause between requests for the host a run reads.
+ *
+ * - amazon.com: at most 4 workers (2 by default) and a random 0.8-1.6 s pause per worker before every request
+ *   after its first one (integration guide, section 7).
+ * - The local mock server (127.0.0.1 / localhost): 1-50 workers and no pause, for tests and benchmarks.
+ * - Any other host is treated like amazon.com.
+ */
+export function requestLimitsForUrl(url) {
+  let host = '';
+  try {
+    host = new URL(String(url || '')).hostname.toLowerCase();
+  } catch (_) {
+    host = '';
+  }
+  if (LOCAL_HOSTS.has(host)) {
+    return { host, local: true, maxWorkers: 50, defaultWorkers: 2, pauseMinMs: 0, pauseMaxMs: 0 };
+  }
+  return {
+    host,
+    local: false,
+    real: REAL_AMAZON_HOSTS.has(host),
+    maxWorkers: 4,
+    defaultWorkers: 2,
+    pauseMinMs: 800,
+    pauseMaxMs: 1600,
+  };
+}
+
+/** The worker count a run may use on this host. */
+export function capWorkers(requested, url) {
+  const limits = requestLimitsForUrl(url);
+  const n = Number.parseInt(requested, 10);
+  const wanted = Number.isNaN(n) ? limits.defaultWorkers : n;
+  return Math.min(limits.maxWorkers, Math.max(1, wanted));
+}
+
+/** A random pause in milliseconds for this host, 0 when the host needs none. `random` is injectable for tests. */
+export function pauseBeforeRequestMs(url, random = Math.random) {
+  const { pauseMinMs, pauseMaxMs } = requestLimitsForUrl(url);
+  if (!pauseMaxMs) return 0;
+  return Math.round(pauseMinMs + (pauseMaxMs - pauseMinMs) * random());
+}

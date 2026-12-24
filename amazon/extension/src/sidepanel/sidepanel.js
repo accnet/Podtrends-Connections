@@ -3,6 +3,7 @@
  */
 
 import { JOB_STATUS } from '../shared/constants.js';
+import { PRESET_LABELS, requestLimitsForUrl } from '../shared/presets.js';
 
 const els = {
   contractProfileMeta: document.getElementById('contractProfileMeta'),
@@ -60,7 +61,31 @@ const els = {
 
   toggleErrorsOnly: document.getElementById('toggleErrorsOnly'),
   logsTableBody: document.getElementById('logsTableBody'),
+
+  extVersion: document.getElementById('extVersion'),
+  selectPreset: document.getElementById('selectPreset'),
+  presetSummary: document.getElementById('presetSummary'),
+  presetOrigin: document.getElementById('presetOrigin'),
+  zipWarning: document.getElementById('zipWarning'),
+  workersRangeLabel: document.getElementById('workersRangeLabel'),
 };
+
+const PRESET_STORAGE_KEY = 'amz_ui_preset';
+/** Fields a preset decides itself; they are locked while a preset is selected. */
+const PRESET_LOCKED_CONTROLS = [
+  'selectCrawlProfile',
+  'inputZipcode',
+  'inputMaxPages',
+  'inputMaxListings',
+  'toggleAutoPagination',
+  'inputStartPage',
+  'inputMaxRequests',
+];
+
+let presets = null;
+let workerCap = 50;
+/** `kind:zip` the person already confirmed to start despite a ZIP mismatch. */
+let zipConfirmedFor = null;
 
 let latestSnapshot = null;
 let settingsLoadedOnce = false;
@@ -115,9 +140,14 @@ function updateConcurrencyWarning(workers) {
   }
 }
 
+function selectedPreset() {
+  const kind = els.selectPreset.value;
+  return kind && kind !== 'manual' && presets ? presets[kind] || null : null;
+}
+
 function readSettingsFromForm() {
   return {
-    concurrentWorkers: Number.parseInt(els.inputWorkersNum.value, 10) || 2,
+    concurrentWorkers: Math.min(workerCap, Number.parseInt(els.inputWorkersNum.value, 10) || 2),
     crawlProfileKey: els.selectCrawlProfile.value || 'auto',
     zipcode: (els.inputZipcode.value || '93210').trim(),
     maxPages: Number.parseInt(els.inputMaxPages.value, 10) || 5,
@@ -134,9 +164,10 @@ function readSettingsFromForm() {
 
 function populateFormFromSettings(settings) {
   if (!settings) return;
-  els.inputWorkersRange.value = settings.concurrentWorkers;
-  els.inputWorkersNum.value = settings.concurrentWorkers;
-  els.workersLiveHint.textContent = `${settings.concurrentWorkers} worker${settings.concurrentWorkers > 1 ? 's' : ''}`;
+  const workers = Math.min(workerCap, settings.concurrentWorkers);
+  els.inputWorkersRange.value = workers;
+  els.inputWorkersNum.value = workers;
+  els.workersLiveHint.textContent = `${workers} worker${workers > 1 ? 's' : ''}`;
   els.selectCrawlProfile.value = settings.crawlProfileKey || 'auto';
   els.inputZipcode.value = settings.zipcode || '93210';
   els.inputMaxPages.value = settings.maxPages;
@@ -238,7 +269,13 @@ function renderDashboard(snapshot) {
 
   const activeProfile = job?.crawlProfileKey || snapshot.settings?.crawlProfileKey || 'auto';
   const activeZip = job?.zipcode || snapshot.settings?.zipcode || '93210';
-  els.contractProfileMeta.textContent = `Best Sale · ${activeProfile} · US ${activeZip}`;
+  const presetName = job?.kind ? `${PRESET_LABELS[job.kind] || job.kind} · ` : '';
+  els.contractProfileMeta.textContent = `${presetName}Best Sale · ${activeProfile} · US ${activeZip}`;
+  if (job?.kind && job.preset?.zipcode && job.zipcode && job.zipcode !== job.preset.zipcode && !job.isFinished) {
+    showZipWarning(
+      `The Amazon page shows delivery ZIP ${job.zipcode}; the preset needs ${job.preset.zipcode}. Merch Research will not accept this run as the day's snapshot.`
+    );
+  }
 
   renderStatusBadge(job?.status);
   renderActionButtons(job);
@@ -312,7 +349,7 @@ function triggerFileDownload(filename, mimeType, content) {
 
 function syncWorkersInputs(rawValue) {
   settingsLoadedOnce = true;
-  const clamped = Math.min(50, Math.max(1, Number.parseInt(rawValue, 10) || 1));
+  const clamped = Math.min(workerCap, Math.max(1, Number.parseInt(rawValue, 10) || 1));
   els.inputWorkersRange.value = clamped;
   els.inputWorkersNum.value = clamped;
   els.workersLiveHint.textContent = `${clamped} worker${clamped > 1 ? 's' : ''}`;
@@ -352,13 +389,141 @@ els.toggleErrorsOnly.addEventListener('change', () => {
   if (latestSnapshot) renderLogs(latestSnapshot.logs || []);
 });
 
+// ---------- Presets, ZIP check and worker cap ----------
+
+function showZipWarning(text) {
+  if (!text) {
+    els.zipWarning.textContent = '';
+    els.zipWarning.classList.remove('is-visible');
+    return;
+  }
+  els.zipWarning.textContent = text;
+  els.zipWarning.classList.add('is-visible');
+}
+
+function renderPreset() {
+  const preset = selectedPreset();
+  for (const id of PRESET_LOCKED_CONTROLS) {
+    els[id].disabled = Boolean(preset);
+  }
+  if (!preset) {
+    els.presetSummary.style.display = 'none';
+    els.presetOrigin.textContent = '';
+    showZipWarning(null);
+    return;
+  }
+  let where = preset.source_url;
+  try {
+    const u = new URL(preset.source_url);
+    where = `${u.host}${u.pathname}`;
+  } catch (_) {}
+  els.presetSummary.style.display = 'block';
+  els.presetSummary.textContent = `${where} · pages ${preset.page_start}–${preset.page_end} · ZIP ${preset.zipcode} · profile ${preset.crawl_profile_key}. Starts from the preset address in a tab of its own.`;
+  els.presetSummary.title = preset.source_url;
+  els.presetOrigin.textContent = preset.origin === 'server' ? 'From Merch Research' : 'Built-in (server not reached)';
+}
+
+/** Reads the delivery ZIP of the open Amazon page. Returns the warning text, or null when it fits (or is unknown). */
+async function checkPresetZip(preset) {
+  const resp = await sendSwMessage({ type: 'SW_READ_PAGE_ZIPCODE' }).catch(() => null);
+  const zip = resp?.zipcode || null;
+  if (!zip || zip === preset.zipcode) {
+    showZipWarning(null);
+    return { zip, warning: null };
+  }
+  const warning = `The Amazon page shows delivery ZIP ${zip}; the preset needs ${preset.zipcode}. Merch Research will not accept this run as the day's snapshot. Change the delivery address on Amazon, or press Start again to run anyway.`;
+  showZipWarning(warning);
+  return { zip, warning };
+}
+
+async function targetUrlForCap() {
+  const preset = selectedPreset();
+  const job = latestSnapshot?.job;
+  if (job && !job.isFinished && job.initialUrl) return job.initialUrl;
+  if (preset) return preset.source_url;
+  try {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const supported = (u = '') =>
+      /^https?:\/\/(?:www\.)?amazon\.com\//i.test(u) || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(u);
+    const tab = tabs.find((t) => t.active && supported(t.url)) || tabs.find((t) => supported(t.url));
+    return tab?.url || 'https://www.amazon.com/';
+  } catch (_) {
+    return 'https://www.amazon.com/';
+  }
+}
+
+/** The slider shows the cap of the host the run reads: 4 on amazon.com, 50 on the local mock server. */
+async function updateWorkerCap() {
+  const limits = requestLimitsForUrl(await targetUrlForCap());
+  workerCap = limits.maxWorkers;
+  els.inputWorkersRange.max = String(workerCap);
+  els.inputWorkersNum.max = String(workerCap);
+  els.workersRangeLabel.textContent = limits.local
+    ? `Concurrent Workers (1–${workerCap}, local test server)`
+    : `Concurrent Workers (1–${workerCap}, ${limits.pauseMinMs / 1000}–${limits.pauseMaxMs / 1000} s pause)`;
+  els.concurrencyWarning.textContent = limits.local
+    ? 'High concurrency (>5 workers) is intended for Mock Server / authorized benchmark testing only.'
+    : `amazon.com allows at most ${workerCap} workers.`;
+  const current = Number.parseInt(els.inputWorkersNum.value, 10) || 2;
+  if (current > workerCap) {
+    els.inputWorkersRange.value = workerCap;
+    els.inputWorkersNum.value = workerCap;
+    els.workersLiveHint.textContent = `${workerCap} workers`;
+  }
+}
+
+async function loadPresets() {
+  const resp = await sendSwMessage({ type: 'SYNC_GET_STATE' }).catch(() => null);
+  if (resp?.ok) {
+    presets = resp.view.presets;
+    renderPreset();
+    await updateWorkerCap();
+  }
+}
+
+els.selectPreset.addEventListener('change', async () => {
+  try {
+    localStorage.setItem(PRESET_STORAGE_KEY, els.selectPreset.value);
+  } catch (_) {}
+  zipConfirmedFor = null;
+  renderPreset();
+  await updateWorkerCap();
+  const preset = selectedPreset();
+  if (preset) await checkPresetZip(preset);
+});
+
 els.btnStart.addEventListener('click', async () => {
   showAlert(null);
   const settings = readSettingsFromForm();
-  const resp = await sendSwMessage({ type: 'SW_START_COLLECTION', settings });
+  const preset = selectedPreset();
+  let resp;
+  if (preset) {
+    const { zip, warning } = await checkPresetZip(preset);
+    const key = `${preset.kind}:${zip}`;
+    if (warning && zipConfirmedFor !== key) {
+      zipConfirmedFor = key;
+      els.btnStart.textContent = 'Start anyway';
+      return;
+    }
+    els.btnStart.textContent = 'Start';
+    resp = await sendSwMessage({
+      type: 'SW_START_PRESET',
+      kind: preset.kind,
+      settings: {
+        concurrentWorkers: settings.concurrentWorkers,
+        collectionMode: settings.collectionMode,
+        requestTimeoutMs: settings.requestTimeoutMs,
+        queueCapacity: settings.queueCapacity,
+        detailStrategy: settings.detailStrategy,
+      },
+    });
+  } else {
+    resp = await sendSwMessage({ type: 'SW_START_COLLECTION', settings });
+  }
   if (!resp?.ok) {
     showAlert(resp?.error || 'Failed starting collection');
   } else {
+    zipConfirmedFor = null;
     await refreshState();
   }
 });
@@ -380,8 +545,19 @@ els.btnStop.addEventListener('click', async () => {
   await refreshState();
 });
 
+let clearForceArmed = false;
 els.btnClearSession.addEventListener('click', async () => {
-  await sendSwMessage({ type: 'SW_CLEAR_SESSION', keepProductsHistory: true });
+  const resp = await sendSwMessage({
+    type: 'SW_CLEAR_SESSION',
+    keepProductsHistory: true,
+    force: clearForceArmed,
+  });
+  if (resp && resp.ok === false && resp.code === 'unsent_runs') {
+    clearForceArmed = true;
+    showAlert(resp.error);
+    return;
+  }
+  clearForceArmed = false;
   showAlert(null);
   await refreshState();
 });
@@ -403,13 +579,26 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === 'STATE_BROADCAST' && msg.payload) {
     renderDashboard(msg.payload);
   }
+  if (msg?.type === 'SYNC_STATE_CHANGED') {
+    loadPresets();
+  }
 });
 
+try {
+  els.extVersion.textContent = chrome.runtime.getManifest().version;
+  const storedPreset = localStorage.getItem(PRESET_STORAGE_KEY);
+  if (storedPreset && els.selectPreset.querySelector(`option[value="${storedPreset}"]`)) {
+    els.selectPreset.value = storedPreset;
+  }
+} catch (_) {}
+
+loadPresets();
 refreshState();
 pollTimer = setInterval(() => {
   if (!latestSnapshot?.job || !latestSnapshot.job.isFinished) {
     refreshState();
   }
+  updateWorkerCap();
 }, 1000);
 
 window.addEventListener('unload', () => {

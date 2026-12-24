@@ -110,7 +110,7 @@ export function extractBoughtPastMonthInt(card) {
   return null;
 }
 
-function detectDeliveryZipcode(doc) {
+export function detectDeliveryZipcode(doc) {
   const zipNodes = doc.querySelectorAll(
     '#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine, #glow-ingress-block'
   );
@@ -465,6 +465,9 @@ export function parseListingDocument(doc, options = {}) {
   let position = 0;
 
   for (const card of candidateCards) {
+    // `position` counts every result card of the page from 1, sponsored and unusable ones included, like
+    // `enumerate(cards, start=1)` in merch-research `apps/crawler/app/parser.py`.
+    position += 1;
     const asin = extractCardAsin(card);
     if (!asin) {
       invalidFilteredCount += 1;
@@ -480,7 +483,6 @@ export function parseListingDocument(doc, options = {}) {
       continue;
     }
 
-    position += 1;
     if (seenOnPage.has(asin)) {
       duplicateCountOnPage += 1;
     } else {

@@ -1,0 +1,135 @@
+{
+  "manifest": {
+    "schema_version": "1.0.0",
+    "contract_id": "amazon-best-sale-collector-contract",
+    "exported_at": "2026-12-24T06:16:10.000Z",
+    "crawl_job_id": "crawl-best-sellers-20261224T061500Z-c3d4",
+    "source": "amazon_ext",
+    "marketplace": "US",
+    "zipcode": "93210",
+    "crawl_profile_key": "best_sellers",
+    "source_url": "https://www.amazon.com/s?i=fashion-novelty&s=exact-aware-popularity-rank&page=1",
+    "started_at": "2026-12-24T06:15:00.000Z",
+    "finished_at": null,
+    "collection_status": "blocked",
+    "stop_reason": "ACCESS_RESTRICTED",
+    "error_summary": "SERP Auto-paused: CAPTCHA challenge detected (/errors/validateCaptcha)",
+    "page_start": 1,
+    "page_end": 3,
+    "pages_planned": 3,
+    "completeness": {
+      "pages_total": 2,
+      "pages_succeeded": 1,
+      "pages_failed": 1,
+      "collected_page_numbers": [1],
+      "missing_page_numbers": [2, 3],
+      "row_count": 2,
+      "organic_row_count": 2,
+      "sponsored_row_count": 0,
+      "unique_asins": 2,
+      "unique_titles": 2,
+      "repeat_rate_rows": 0,
+      "repeat_rate_asins": 0,
+      "detail_target_count": 2,
+      "detail_completed_count": 1,
+      "detail_failed_count": 1,
+      "detail_pending_count": 0,
+      "confirmed_asin_mismatch_count": 1,
+      "is_complete_snapshot": false
+    }
+  },
+  "page_messages": [
+    {
+      "crawl_job_id": "crawl-best-sellers-20261224T061500Z-c3d4",
+      "crawl_time": "2026-12-24T06:15:08.000Z",
+      "source": "amazon_ext",
+      "zipcode": "93210",
+      "page_number": 1,
+      "source_url": "https://www.amazon.com/s?i=fashion-novelty&s=exact-aware-popularity-rank&page=1",
+      "crawl_profile_key": "best_sellers",
+      "status": "success",
+      "error": "",
+      "items": [
+        {
+          "position": 1,
+          "asin": "B0POD00011",
+          "title": "Retro Hiking Mountain Sunset Graphic T-Shirt",
+          "image_url": "https://m.media-amazon.com/images/I/71MountainTee._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00011",
+          "is_sponsored": false,
+          "rating": 4.6,
+          "review_count": 74,
+          "bought_past_month": 200
+        },
+        {
+          "position": 2,
+          "asin": "B0POD00012",
+          "title": "Variation Redirected Hoodie Sample",
+          "image_url": "https://m.media-amazon.com/images/I/71RedirectHoodie._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00012",
+          "is_sponsored": false,
+          "rating": 4.4,
+          "review_count": 19,
+          "bought_past_month": 100
+        }
+      ],
+      "pages_planned": 3,
+      "page_start": 1,
+      "page_end": 3
+    },
+    {
+      "crawl_job_id": "crawl-best-sellers-20261224T061500Z-c3d4",
+      "crawl_time": "2026-12-24T06:15:42.000Z",
+      "source": "amazon_ext",
+      "zipcode": "93210",
+      "page_number": 2,
+      "source_url": "https://www.amazon.com/s?i=fashion-novelty&s=exact-aware-popularity-rank&page=2",
+      "crawl_profile_key": "best_sellers",
+      "status": "blocked",
+      "error": "CAPTCHA challenge detected (/errors/validateCaptcha)",
+      "items": [],
+      "pages_planned": 3,
+      "page_start": 1,
+      "page_end": 3
+    }
+  ],
+  "detail_records": [
+    {
+      "asin": "B0POD00011",
+      "confirmed_asin": "B0POD00011",
+      "captured_at": "2026-12-24T06:15:20.000Z",
+      "detail_status": "ok",
+      "error_type": null,
+      "http_status": 200,
+      "date_first_available": "2025-04-10",
+      "bsr_rank": 15300,
+      "bsr_category": "Clothing, Shoes & Jewelry",
+      "sub_bsrs": [
+        {
+          "category": "Men's Novelty T-Shirts",
+          "rank": 67
+        }
+      ],
+      "image_url": "https://m.media-amazon.com/images/I/B1mtn._CLa%7C2140%2C2000%7C81ArtB0POD00011.png%7C0%2C0%2C2140%2C2000_AC_SL1500_.png",
+      "artwork_url": "https://m.media-amazon.com/images/I/81ArtB0POD00011.png",
+      "rating": 4.6,
+      "review_count": 74
+    },
+    {
+      "asin": "B0POD00012",
+      "confirmed_asin": "B0OTHER777",
+      "captured_at": "2026-12-24T06:15:25.000Z",
+      "detail_status": "asin_mismatch",
+      "error_type": "asin_mismatch",
+      "http_status": 200,
+      "date_first_available": null,
+      "bsr_rank": null,
+      "bsr_category": null,
+      "sub_bsrs": [],
+      "image_url": null,
+      "artwork_url": null,
+      "rating": null,
+      "review_count": null
+    }
+  ]
+}

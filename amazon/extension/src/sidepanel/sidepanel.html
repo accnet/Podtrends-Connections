@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Amazon Collector V1 — Best Sale Side Panel</title>
+  <link rel="stylesheet" href="./flyui-lite.css">
+</head>
+<body>
+  <div class="fly-shell">
+    <!-- Top Header -->
+    <header class="fly-topbar">
+      <div class="fly-brand">
+        <img src="../../icons/icon-48.png" alt="Logo" class="fly-brand-icon">
+        <div>
+          <div class="fly-brand-title">Amazon Collector <span style="color:var(--fly-primary);font-size:10px;">V1</span></div>
+          <div id="contractProfileMeta" class="fly-brand-sub">Best Sale Contract · US · 93210</div>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:5px;">
+        <span id="backpressureBadge" class="fly-badge fly-badge-paused" style="display:none;">Backpressure</span>
+        <span id="jobStatusBadge" class="fly-badge fly-badge-idle">IDLE</span>
+      </div>
+    </header>
+
+    <!-- Rate Limit / Error / High-Concurrency Warning Banners -->
+    <div id="alertBanner" class="fly-alert fly-alert-danger"></div>
+    <div id="concurrencyWarning" class="fly-alert fly-alert-warning">
+      High concurrency (&gt;5 workers) is intended for Mock Server / authorized benchmark testing only.
+    </div>
+
+    <!-- Actions -->
+    <section class="fly-card" aria-label="Actions">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Actions</span>
+        <span id="stopReasonText" style="font-size:10px;color:var(--fly-text-muted);"></span>
+      </div>
+      <div class="fly-btn-grid">
+        <button id="btnStart" class="fly-btn fly-btn-primary" type="button">Start</button>
+        <button id="btnPause" class="fly-btn" type="button" disabled>Pause</button>
+        <button id="btnResume" class="fly-btn fly-btn-success" type="button" disabled>Resume</button>
+        <button id="btnStop" class="fly-btn fly-btn-danger" type="button" disabled>Stop</button>
+      </div>
+      <div class="fly-btn-row">
+        <button id="btnExportCsv" class="fly-btn fly-btn-xs" type="button" title="Export BestSellerService Snapshot CSV">Snapshot CSV</button>
+        <button id="btnExportJson" class="fly-btn fly-btn-xs" type="button" title="Export Normalized Best Sale Contract Package JSON">Package JSON</button>
+        <button id="btnExportBenchmark" class="fly-btn fly-btn-xs" type="button">Benchmark MD</button>
+        <button id="btnClearSession" class="fly-btn fly-btn-xs fly-btn-danger" type="button">Clear Session</button>
+      </div>
+    </section>
+
+    <!-- Collection Settings (Strictly Contract-Scoped — Mandatory Best Sale fields locked ON) -->
+    <section class="fly-card" aria-label="Collection Settings">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Best Sale Collection Settings</span>
+        <span style="font-size:10px;color:var(--fly-accent);">Contract Locked</span>
+      </div>
+
+      <div class="fly-form-grid">
+        <div class="fly-field fly-field-full">
+          <label class="fly-label" for="inputWorkersRange">
+            <span>Concurrent Workers (1–50)</span>
+            <span id="workersLiveHint" style="font-family:var(--fly-mono);color:var(--fly-primary);">2 workers</span>
+          </label>
+          <div class="fly-slider-wrap">
+            <input id="inputWorkersRange" class="fly-range" type="range" min="1" max="50" value="2">
+            <input id="inputWorkersNum" class="fly-input fly-input-num-sm" type="number" min="1" max="50" value="2">
+          </div>
+        </div>
+
+        <div class="fly-field">
+          <label class="fly-label" for="selectCrawlProfile">Crawl Profile</label>
+          <select id="selectCrawlProfile" class="fly-select">
+            <option value="auto">Auto (Infer URL)</option>
+            <option value="best_sellers_main">best_sellers_main</option>
+            <option value="best_sellers">best_sellers</option>
+            <option value="newest_products">newest_products</option>
+          </select>
+        </div>
+
+        <div class="fly-field">
+          <label class="fly-label" for="inputZipcode">US Zipcode</label>
+          <input id="inputZipcode" class="fly-input" type="text" maxlength="10" value="93210">
+        </div>
+
+        <div class="fly-field">
+          <label class="fly-label" for="inputMaxPages">Maximum Pages</label>
+          <input id="inputMaxPages" class="fly-input" type="number" min="1" max="400" value="5">
+        </div>
+
+        <div class="fly-field">
+          <label class="fly-label" for="inputMaxListings">Maximum Listings</label>
+          <input id="inputMaxListings" class="fly-input" type="number" min="1" max="50000" value="500">
+        </div>
+
+        <div class="fly-field fly-field-full">
+          <label class="fly-label" for="selectCollectionMode">Collection Mode</label>
+          <select id="selectCollectionMode" class="fly-select">
+            <option value="pipeline">Pipeline Mode (Overlap Pagination + Queue)</option>
+            <option value="sequential">Sequential Mode (Finish Page Details First)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="fly-toggles">
+        <label class="fly-switch" style="grid-column: 1 / -1;">
+          <span>Auto Pagination</span>
+          <input id="toggleAutoPagination" type="checkbox">
+        </label>
+      </div>
+
+      <details class="fly-details">
+        <summary>Advanced Worker Pool &amp; Strategy Options</summary>
+        <div class="fly-form-grid">
+          <div class="fly-field">
+            <label class="fly-label" for="inputStartPage">Start Page</label>
+            <input id="inputStartPage" class="fly-input" type="number" min="1" max="400" value="1">
+          </div>
+          <div class="fly-field">
+            <label class="fly-label" for="inputTimeoutMs">Timeout (ms)</label>
+            <input id="inputTimeoutMs" class="fly-input" type="number" min="1000" max="120000" step="500" value="15000">
+          </div>
+          <div class="fly-field">
+            <label class="fly-label" for="inputQueueCapacity">Queue Capacity</label>
+            <input id="inputQueueCapacity" class="fly-input" type="number" min="5" max="10000" value="250">
+          </div>
+          <div class="fly-field">
+            <label class="fly-label" for="inputMaxRequests">Max Requests</label>
+            <input id="inputMaxRequests" class="fly-input" type="number" min="1" max="100000" value="2000">
+          </div>
+          <div class="fly-field fly-field-full">
+            <label class="fly-label" for="selectDetailStrategy">Background Detail Strategy</label>
+            <select id="selectDetailStrategy" class="fly-select">
+              <option value="sw_fetch_offscreen">SW Fetch + Offscreen DOMParser (Primary)</option>
+              <option value="offscreen_fetch">Offscreen Direct Fetch + DOMParser (Low IPC)</option>
+              <option value="background_tab">Background Tab (Control Baseline)</option>
+            </select>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Collection Progress -->
+    <section class="fly-card" aria-label="Collection Progress">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Session Progress</span>
+        <span id="progressPctText" style="font-family:var(--fly-mono);font-size:10.5px;color:var(--fly-text-muted);">0%</span>
+      </div>
+      <div class="fly-progress-track">
+        <div id="progressBarFill" class="fly-progress-bar"></div>
+      </div>
+      <div class="fly-stats-grid-4">
+        <div class="fly-stat">
+          <div class="fly-stat-label">Current Page</div>
+          <div id="statCurrentPage" class="fly-stat-value">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Pages Done</div>
+          <div id="statPagesCollected" class="fly-stat-value">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Total Listings</div>
+          <div id="statTotalListings" class="fly-stat-value">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Session ASINs</div>
+          <div id="statUniqueAsins" class="fly-stat-value text-accent">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Completed</div>
+          <div id="statCompleted" class="fly-stat-value text-success">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Pending</div>
+          <div id="statPending" class="fly-stat-value text-warning">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Failed</div>
+          <div id="statFailed" class="fly-stat-value text-danger">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Active Workers</div>
+          <div id="statActiveWorkers" class="fly-stat-value">0</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Performance Monitor -->
+    <section class="fly-card" aria-label="Performance Monitor">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Performance &amp; Contract Coverage</span>
+        <span id="dupRateLabel" style="font-size:10px;color:var(--fly-text-muted);">Dup: 0% | Limits: 0</span>
+      </div>
+      <div class="fly-stats-grid-3">
+        <div class="fly-stat">
+          <div class="fly-stat-label">ASIN / min</div>
+          <div id="perfAsinPerMin" class="fly-stat-value text-accent">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Requests / sec</div>
+          <div id="perfReqPerSec" class="fly-stat-value">0</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Elapsed Time</div>
+          <div id="perfElapsed" class="fly-stat-value">00:00</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Avg Latency</div>
+          <div id="perfAvgLatency" class="fly-stat-value">0 ms</div>
+        </div>
+        <div class="fly-stat" title="P50 / P95 / P99 response latency">
+          <div class="fly-stat-label">P95 Latency</div>
+          <div id="perfP95Latency" class="fly-stat-value">0 ms</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Success Rate</div>
+          <div id="perfSuccessRate" class="fly-stat-value text-success">0%</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">BSR Coverage</div>
+          <div id="perfBsrCoverage" class="fly-stat-value">0%</div>
+        </div>
+        <div class="fly-stat" title="Valid Merch .png artwork_url on m.media-amazon.com/images/I/">
+          <div class="fly-stat-label">Artwork (.png)</div>
+          <div id="perfArtworkCoverage" class="fly-stat-value">0%</div>
+        </div>
+        <div class="fly-stat">
+          <div class="fly-stat-label">Network Usage</div>
+          <div id="perfNetworkUsage" class="fly-stat-value">0 KB</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Operational Logs -->
+    <section class="fly-card" aria-label="Live Logs">
+      <div class="fly-card-header">
+        <span class="fly-card-title">Operational Logs</span>
+        <label style="display:flex;align-items:center;gap:4px;font-size:10px;color:var(--fly-text-muted);cursor:pointer;">
+          <input id="toggleErrorsOnly" type="checkbox" style="margin:0;">
+          <span>Errors only</span>
+        </label>
+      </div>
+      <div class="fly-log-box">
+        <table class="fly-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>ASIN</th>
+              <th>Task</th>
+              <th>HTTP</th>
+              <th>ms</th>
+              <th>Result / Error</th>
+            </tr>
+          </thead>
+          <tbody id="logsTableBody">
+            <tr>
+              <td colspan="6" class="fly-empty">No session activity yet. Open an Amazon Best Sale page and click Start.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./sidepanel.js"></script>
+</body>
+</html>

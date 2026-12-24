@@ -1,0 +1,247 @@
+{
+  "manifest": {
+    "schema_version": "1.0.0",
+    "contract_id": "amazon-best-sale-collector-contract",
+    "exported_at": "2026-12-24T06:02:15.000Z",
+    "crawl_job_id": "crawl-best-sellers-main-20261224T060000Z-a1b2",
+    "source": "amazon_ext",
+    "marketplace": "US",
+    "zipcode": "93210",
+    "crawl_profile_key": "best_sellers_main",
+    "source_url": "https://www.amazon.com/s?i=fashion-novelty&bbn=12035955011&rh=n%3A7141123011%2Cn%3A12035955011%2Cp_6%3AATVPDKIKX0DER&s=exact-aware-popularity-rank&page=1",
+    "started_at": "2026-12-24T06:00:00.000Z",
+    "finished_at": "2026-12-24T06:02:10.000Z",
+    "collection_status": "success",
+    "stop_reason": "MAX_PAGES_REACHED",
+    "error_summary": "",
+    "page_start": 1,
+    "page_end": 2,
+    "pages_planned": 2,
+    "completeness": {
+      "pages_total": 2,
+      "pages_succeeded": 2,
+      "pages_failed": 0,
+      "collected_page_numbers": [1, 2],
+      "missing_page_numbers": [],
+      "row_count": 6,
+      "organic_row_count": 5,
+      "sponsored_row_count": 1,
+      "unique_asins": 5,
+      "unique_titles": 5,
+      "repeat_rate_rows": 0.1667,
+      "repeat_rate_asins": 0.2,
+      "detail_target_count": 5,
+      "detail_completed_count": 5,
+      "detail_failed_count": 0,
+      "detail_pending_count": 0,
+      "confirmed_asin_mismatch_count": 0,
+      "is_complete_snapshot": true
+    }
+  },
+  "page_messages": [
+    {
+      "crawl_job_id": "crawl-best-sellers-main-20261224T060000Z-a1b2",
+      "crawl_time": "2026-12-24T06:00:12.000Z",
+      "source": "amazon_ext",
+      "zipcode": "93210",
+      "page_number": 1,
+      "source_url": "https://www.amazon.com/s?i=fashion-novelty&bbn=12035955011&rh=n%3A7141123011%2Cn%3A12035955011%2Cp_6%3AATVPDKIKX0DER&s=exact-aware-popularity-rank&page=1",
+      "crawl_profile_key": "best_sellers_main",
+      "status": "success",
+      "error": "",
+      "items": [
+        {
+          "position": 1,
+          "asin": "B0POD00001",
+          "title": "Funny Retro Cat Ramen Sunset Graphic T-Shirt",
+          "image_url": "https://m.media-amazon.com/images/I/71CatRamenThumb._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00001",
+          "is_sponsored": true,
+          "rating": 4.7,
+          "review_count": 342,
+          "bought_past_month": 1000
+        },
+        {
+          "position": 2,
+          "asin": "B0POD00001",
+          "title": "Funny Retro Cat Ramen Sunset Graphic T-Shirt",
+          "image_url": "https://m.media-amazon.com/images/I/71CatRamenThumb._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00001",
+          "is_sponsored": false,
+          "rating": 4.7,
+          "review_count": 342,
+          "bought_past_month": 1000
+        },
+        {
+          "position": 3,
+          "asin": "B0POD00002",
+          "title": "Sarcastic Introvert Camping Bear Pullover Hoodie",
+          "image_url": "https://m.media-amazon.com/images/I/71CampBearThumb._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00002",
+          "is_sponsored": false,
+          "rating": 4.6,
+          "review_count": 128,
+          "bought_past_month": 400
+        }
+      ],
+      "pages_planned": 2,
+      "page_start": 1,
+      "page_end": 2
+    },
+    {
+      "crawl_job_id": "crawl-best-sellers-main-20261224T060000Z-a1b2",
+      "crawl_time": "2026-12-24T06:01:05.000Z",
+      "source": "amazon_ext",
+      "zipcode": "93210",
+      "page_number": 2,
+      "source_url": "https://www.amazon.com/s?i=fashion-novelty&bbn=12035955011&rh=n%3A7141123011%2Cn%3A12035955011%2Cp_6%3AATVPDKIKX0DER&s=exact-aware-popularity-rank&page=2",
+      "crawl_profile_key": "best_sellers_main",
+      "status": "success",
+      "error": "",
+      "items": [
+        {
+          "position": 1,
+          "asin": "B0POD00003",
+          "title": "Vintage 1986 Birthday Cassette Tape Retro Tee T-Shirt",
+          "image_url": "https://m.media-amazon.com/images/I/71Cassette86._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00003",
+          "is_sponsored": false,
+          "rating": 4.8,
+          "review_count": 89,
+          "bought_past_month": 300
+        },
+        {
+          "position": 2,
+          "asin": "B0POD00004",
+          "title": "skeleton drinking iced coffee sarcastic morning mug",
+          "image_url": "https://m.media-amazon.com/images/I/71SkelMug._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00004",
+          "is_sponsored": false,
+          "rating": 4.5,
+          "review_count": 54,
+          "bought_past_month": 200
+        },
+        {
+          "position": 3,
+          "asin": "B0POD00005",
+          "title": "Fresh Upload Minimalist Pickleball Paddle Graphic T-Shirt",
+          "image_url": "https://m.media-amazon.com/images/I/71PickleTee._AC_UL320_.jpg",
+          "product_url": "https://www.amazon.com/dp/B0POD00005",
+          "is_sponsored": false,
+          "rating": null,
+          "review_count": null,
+          "bought_past_month": 50
+        }
+      ],
+      "pages_planned": 2,
+      "page_start": 1,
+      "page_end": 2
+    }
+  ],
+  "detail_records": [
+    {
+      "asin": "B0POD00001",
+      "confirmed_asin": "B0POD00001",
+      "captured_at": "2026-12-24T06:00:25.000Z",
+      "detail_status": "ok",
+      "error_type": null,
+      "http_status": 200,
+      "date_first_available": "2024-09-14",
+      "bsr_rank": 4820,
+      "bsr_category": "Clothing, Shoes & Jewelry",
+      "sub_bsrs": [
+        {
+          "category": "Men's Novelty T-Shirts",
+          "rank": 19
+        },
+        {
+          "category": "Women's Novelty T-Shirts",
+          "rank": 31
+        }
+      ],
+      "image_url": "https://m.media-amazon.com/images/I/B1pppR4gVKL._CLa%7C2140%2C2000%7C81ArtB0POD00001.png%7C0%2C0%2C2140%2C2000_AC_SL1500_.png",
+      "artwork_url": "https://m.media-amazon.com/images/I/81ArtB0POD00001.png",
+      "rating": 4.7,
+      "review_count": 342
+    },
+    {
+      "asin": "B0POD00002",
+      "confirmed_asin": "B0POD00002",
+      "captured_at": "2026-12-24T06:00:30.000Z",
+      "detail_status": "ok",
+      "error_type": null,
+      "http_status": 200,
+      "date_first_available": "2025-02-03",
+      "bsr_rank": 12450,
+      "bsr_category": "Clothing, Shoes & Jewelry",
+      "sub_bsrs": [
+        {
+          "category": "Men's Novelty Hoodies",
+          "rank": 42
+        }
+      ],
+      "image_url": "https://m.media-amazon.com/images/I/B1hoodieMock._CLa%7C2140%2C2000%7C81ArtB0POD00002.png%7C0%2C0%2C2140%2C2000_AC_SL1500_.png",
+      "artwork_url": "https://m.media-amazon.com/images/I/81ArtB0POD00002.png",
+      "rating": 4.6,
+      "review_count": 128
+    },
+    {
+      "asin": "B0POD00003",
+      "confirmed_asin": "B0POD00003",
+      "captured_at": "2026-12-24T06:01:22.000Z",
+      "detail_status": "ok",
+      "error_type": null,
+      "http_status": 200,
+      "date_first_available": "2025-06-18",
+      "bsr_rank": 18900,
+      "bsr_category": "Clothing, Shoes & Jewelry",
+      "sub_bsrs": [
+        {
+          "category": "Men's Novelty T-Shirts",
+          "rank": 94
+        }
+      ],
+      "image_url": "https://m.media-amazon.com/images/I/B1retro86._CLa%7C2140%2C2000%7C81ArtB0POD00003.png%7C0%2C0%2C2140%2C2000_AC_SL1500_.png",
+      "artwork_url": "https://m.media-amazon.com/images/I/81ArtB0POD00003.png",
+      "rating": 4.8,
+      "review_count": 89
+    },
+    {
+      "asin": "B0POD00004",
+      "confirmed_asin": "B0POD00004",
+      "captured_at": "2026-12-24T06:01:35.000Z",
+      "detail_status": "ok",
+      "error_type": null,
+      "http_status": 200,
+      "date_first_available": "2025-08-21",
+      "bsr_rank": 29100,
+      "bsr_category": "Kitchen & Dining",
+      "sub_bsrs": [
+        {
+          "category": "Novelty Coffee Mugs",
+          "rank": 115
+        }
+      ],
+      "image_url": "https://m.media-amazon.com/images/I/71SkelMugFull._AC_SL1500_.jpg",
+      "artwork_url": null,
+      "rating": 4.5,
+      "review_count": 54
+    },
+    {
+      "asin": "B0POD00005",
+      "confirmed_asin": "B0POD00005",
+      "captured_at": "2026-12-24T06:01:48.000Z",
+      "detail_status": "ok",
+      "error_type": null,
+      "http_status": 200,
+      "date_first_available": "2026-12-19",
+      "bsr_rank": null,
+      "bsr_category": null,
+      "sub_bsrs": [],
+      "image_url": "https://m.media-amazon.com/images/I/B1pickle._CLa%7C2140%2C2000%7C81ArtB0POD00005.png%7C0%2C0%2C2140%2C2000_AC_SL1500_.png",
+      "artwork_url": "https://m.media-amazon.com/images/I/81ArtB0POD00005.png",
+      "rating": null,
+      "review_count": null
+    }
+  ]
+}

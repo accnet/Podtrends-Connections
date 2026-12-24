@@ -1,0 +1,404 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "amazon-best-sale-export.v1.schema.json",
+  "title": "Amazon Collector V1 — Normalized Best Sale Export Package",
+  "description": "Strict Data-Contract-First export package produced by Amazon Collector V1 for integration with accnet/merch-research Amazon Best Sale pipeline.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest",
+    "page_messages",
+    "detail_records"
+  ],
+  "properties": {
+    "manifest": {
+      "$ref": "#/$defs/SessionManifest"
+    },
+    "page_messages": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PageMessage"
+      }
+    },
+    "detail_records": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ProductDetailRecord"
+      }
+    }
+  },
+  "$defs": {
+    "Asin": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{10}$"
+    },
+    "IsoUtcTimestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "IsoDate": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "CrawlProfileKey": {
+      "type": "string",
+      "enum": [
+        "best_sellers_main",
+        "best_sellers",
+        "newest_products",
+        "unknown",
+        "mixed"
+      ]
+    },
+    "SessionManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "contract_id",
+        "exported_at",
+        "crawl_job_id",
+        "source",
+        "marketplace",
+        "zipcode",
+        "crawl_profile_key",
+        "source_url",
+        "started_at",
+        "finished_at",
+        "collection_status",
+        "stop_reason",
+        "error_summary",
+        "page_start",
+        "page_end",
+        "pages_planned",
+        "completeness"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.0.0"
+        },
+        "contract_id": {
+          "type": "string",
+          "const": "amazon-best-sale-collector-contract"
+        },
+        "exported_at": {
+          "$ref": "#/$defs/IsoUtcTimestamp"
+        },
+        "crawl_job_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "marketplace": {
+          "type": "string",
+          "const": "US"
+        },
+        "zipcode": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "crawl_profile_key": {
+          "$ref": "#/$defs/CrawlProfileKey"
+        },
+        "source_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "started_at": {
+          "$ref": "#/$defs/IsoUtcTimestamp"
+        },
+        "finished_at": {
+          "anyOf": [
+            { "$ref": "#/$defs/IsoUtcTimestamp" },
+            { "type": "null" }
+          ]
+        },
+        "collection_status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "success",
+            "partial",
+            "blocked",
+            "stopped",
+            "failed"
+          ]
+        },
+        "stop_reason": {
+          "type": "string"
+        },
+        "error_summary": {
+          "type": "string"
+        },
+        "page_start": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "page_end": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pages_planned": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "completeness": {
+          "$ref": "#/$defs/SnapshotCompleteness"
+        }
+      }
+    },
+    "SnapshotCompleteness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pages_total",
+        "pages_succeeded",
+        "pages_failed",
+        "collected_page_numbers",
+        "missing_page_numbers",
+        "row_count",
+        "organic_row_count",
+        "sponsored_row_count",
+        "unique_asins",
+        "unique_titles",
+        "repeat_rate_rows",
+        "repeat_rate_asins",
+        "detail_target_count",
+        "detail_completed_count",
+        "detail_failed_count",
+        "detail_pending_count",
+        "confirmed_asin_mismatch_count",
+        "is_complete_snapshot"
+      ],
+      "properties": {
+        "pages_total": { "type": "integer", "minimum": 0 },
+        "pages_succeeded": { "type": "integer", "minimum": 0 },
+        "pages_failed": { "type": "integer", "minimum": 0 },
+        "collected_page_numbers": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "missing_page_numbers": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "row_count": { "type": "integer", "minimum": 0 },
+        "organic_row_count": { "type": "integer", "minimum": 0 },
+        "sponsored_row_count": { "type": "integer", "minimum": 0 },
+        "unique_asins": { "type": "integer", "minimum": 0 },
+        "unique_titles": { "type": "integer", "minimum": 0 },
+        "repeat_rate_rows": { "type": "number", "minimum": 0, "maximum": 1 },
+        "repeat_rate_asins": { "type": "number", "minimum": 0, "maximum": 1 },
+        "detail_target_count": { "type": "integer", "minimum": 0 },
+        "detail_completed_count": { "type": "integer", "minimum": 0 },
+        "detail_failed_count": { "type": "integer", "minimum": 0 },
+        "detail_pending_count": { "type": "integer", "minimum": 0 },
+        "confirmed_asin_mismatch_count": { "type": "integer", "minimum": 0 },
+        "is_complete_snapshot": { "type": "boolean" }
+      }
+    },
+    "ProductPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "position",
+        "asin",
+        "title",
+        "image_url",
+        "product_url",
+        "is_sponsored",
+        "rating",
+        "review_count",
+        "bought_past_month"
+      ],
+      "properties": {
+        "position": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "asin": {
+          "$ref": "#/$defs/Asin"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "image_url": {
+          "type": "string"
+        },
+        "product_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "is_sponsored": {
+          "type": "boolean"
+        },
+        "rating": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 5
+        },
+        "review_count": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "bought_past_month": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "PageMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "crawl_job_id",
+        "crawl_time",
+        "source",
+        "zipcode",
+        "page_number",
+        "source_url",
+        "crawl_profile_key",
+        "status",
+        "error",
+        "items",
+        "pages_planned",
+        "page_start",
+        "page_end"
+      ],
+      "properties": {
+        "crawl_job_id": { "type": "string", "minLength": 1 },
+        "crawl_time": { "$ref": "#/$defs/IsoUtcTimestamp" },
+        "source": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "zipcode": { "type": "string" },
+        "page_number": { "type": "integer", "minimum": 1 },
+        "source_url": { "type": "string", "minLength": 1 },
+        "crawl_profile_key": { "$ref": "#/$defs/CrawlProfileKey" },
+        "status": {
+          "type": "string",
+          "enum": ["success", "empty", "blocked", "error"]
+        },
+        "error": { "type": "string" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProductPayload" }
+        },
+        "pages_planned": { "type": ["integer", "null"], "minimum": 1 },
+        "page_start": { "type": ["integer", "null"], "minimum": 1 },
+        "page_end": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "SubBsrItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "rank"],
+      "properties": {
+        "category": { "type": "string", "minLength": 1 },
+        "rank": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "ProductDetailRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "asin",
+        "confirmed_asin",
+        "captured_at",
+        "detail_status",
+        "error_type",
+        "http_status",
+        "date_first_available",
+        "bsr_rank",
+        "bsr_category",
+        "sub_bsrs",
+        "image_url",
+        "artwork_url",
+        "rating",
+        "review_count"
+      ],
+      "properties": {
+        "asin": { "$ref": "#/$defs/Asin" },
+        "confirmed_asin": {
+          "anyOf": [
+            { "$ref": "#/$defs/Asin" },
+            { "type": "null" }
+          ]
+        },
+        "captured_at": { "$ref": "#/$defs/IsoUtcTimestamp" },
+        "detail_status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_found",
+            "empty_detail",
+            "blocked",
+            "timeout",
+            "asin_mismatch",
+            "error"
+          ]
+        },
+        "error_type": {
+          "type": ["string", "null"],
+          "enum": [
+            null,
+            "http_404",
+            "dog_page",
+            "empty_detail",
+            "timeout",
+            "rate_limit",
+            "blocked_captcha",
+            "asin_mismatch",
+            "network_error"
+          ]
+        },
+        "http_status": {
+          "type": ["integer", "null"]
+        },
+        "date_first_available": {
+          "anyOf": [
+            { "$ref": "#/$defs/IsoDate" },
+            { "type": "null" }
+          ]
+        },
+        "bsr_rank": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "bsr_category": {
+          "type": ["string", "null"]
+        },
+        "sub_bsrs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SubBsrItem" }
+        },
+        "image_url": {
+          "type": ["string", "null"]
+        },
+        "artwork_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^https://m\\.media-amazon\\.com/images/I/[A-Za-z0-9_+\\-]+\\.png$"
+            },
+            { "type": "null" }
+          ]
+        },
+        "rating": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 5
+        },
+        "review_count": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

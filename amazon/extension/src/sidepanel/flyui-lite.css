@@ -1,0 +1,495 @@
+/**
+ * FlyUI Lite v1.0 — Lightweight Semantic Admin Component Stylesheet
+ * Tailored for compact Chrome Manifest V3 Side Panels (320px–480px width).
+ * Zero external runtime or CDN dependencies (strictly MV3 CSP-safe).
+ */
+
+:root {
+  --fly-bg: #0b1120;
+  --fly-surface: #111827;
+  --fly-surface-alt: #1e293b;
+  --fly-border: #263348;
+  --fly-border-strong: #334155;
+  --fly-text: #f1f5f9;
+  --fly-text-muted: #94a3b8;
+  --fly-text-dim: #64748b;
+
+  --fly-primary: #f59e0b;
+  --fly-primary-hover: #d97706;
+  --fly-primary-fg: #090d16;
+
+  --fly-accent: #38bdf8;
+  --fly-success: #10b981;
+  --fly-warning: #f59e0b;
+  --fly-danger: #ef4444;
+
+  --fly-radius-sm: 6px;
+  --fly-radius: 8px;
+  --fly-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --fly-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--fly-bg);
+  color: var(--fly-text);
+  font-family: var(--fly-font);
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.fly-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  min-height: 100vh;
+}
+
+/* Header */
+.fly-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: linear-gradient(135deg, #111827 0%, #172033 100%);
+  border: 1px solid var(--fly-border);
+  border-radius: var(--fly-radius);
+}
+
+.fly-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fly-brand-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.fly-brand-title {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--fly-text);
+}
+
+.fly-brand-sub {
+  font-size: 10px;
+  color: var(--fly-text-muted);
+}
+
+/* Badges */
+.fly-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.fly-badge-idle {
+  background: rgba(100, 116, 139, 0.16);
+  color: #cbd5e1;
+  border-color: rgba(100, 116, 139, 0.35);
+}
+
+.fly-badge-running {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.4);
+}
+
+.fly-badge-paused {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.fly-badge-danger {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.fly-badge-completed {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+/* Alert Banner */
+.fly-alert {
+  padding: 7px 9px;
+  border-radius: var(--fly-radius-sm);
+  font-size: 11px;
+  border: 1px solid;
+  display: none;
+}
+
+.fly-alert.is-visible {
+  display: block;
+}
+
+.fly-alert-warning {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.fly-alert-danger {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+}
+
+/* Card Sections */
+.fly-card {
+  background: var(--fly-surface);
+  border: 1px solid var(--fly-border);
+  border-radius: var(--fly-radius);
+  padding: 9px 10px;
+}
+
+.fly-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 7px;
+}
+
+.fly-card-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--fly-text-muted);
+}
+
+/* Buttons */
+.fly-btn-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+
+.fly-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.fly-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 8px;
+  font-family: var(--fly-font);
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--fly-radius-sm);
+  border: 1px solid var(--fly-border-strong);
+  background: var(--fly-surface-alt);
+  color: var(--fly-text);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  flex: 1 1 auto;
+}
+
+.fly-btn:hover:not(:disabled) {
+  background: #27354d;
+  border-color: #475569;
+}
+
+.fly-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.fly-btn-primary {
+  background: var(--fly-primary);
+  border-color: var(--fly-primary);
+  color: var(--fly-primary-fg);
+  font-weight: 700;
+}
+
+.fly-btn-primary:hover:not(:disabled) {
+  background: var(--fly-primary-hover);
+  border-color: var(--fly-primary-hover);
+}
+
+.fly-btn-success {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.5);
+  color: #6ee7b7;
+}
+
+.fly-btn-danger {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.fly-btn-xs {
+  padding: 4px 7px;
+  font-size: 10.5px;
+}
+
+/* Form Controls */
+.fly-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px 8px;
+}
+
+.fly-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fly-field-full {
+  grid-column: 1 / -1;
+}
+
+.fly-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--fly-text-muted);
+  font-weight: 500;
+}
+
+.fly-input,
+.fly-select {
+  width: 100%;
+  padding: 5px 7px;
+  background: var(--fly-bg);
+  color: var(--fly-text);
+  border: 1px solid var(--fly-border-strong);
+  border-radius: var(--fly-radius-sm);
+  font-family: var(--fly-font);
+  font-size: 11.5px;
+}
+
+.fly-input:focus,
+.fly-select:focus {
+  outline: none;
+  border-color: var(--fly-accent);
+}
+
+.fly-slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fly-range {
+  flex: 1;
+  accent-color: var(--fly-primary);
+  cursor: pointer;
+}
+
+.fly-input-num-sm {
+  width: 56px;
+  text-align: center;
+  font-family: var(--fly-mono);
+}
+
+/* Switch Toggles */
+.fly-toggles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--fly-border);
+}
+
+.fly-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  background: rgba(30, 41, 59, 0.55);
+  border-radius: var(--fly-radius-sm);
+  border: 1px solid rgba(51, 65, 85, 0.5);
+  cursor: pointer;
+  user-select: none;
+}
+
+.fly-switch span {
+  font-size: 11px;
+  color: var(--fly-text);
+}
+
+.fly-switch input[type='checkbox'] {
+  accent-color: var(--fly-primary);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+/* Collapsible Advanced Settings */
+.fly-details {
+  margin-top: 7px;
+  border-top: 1px dashed var(--fly-border);
+  padding-top: 6px;
+}
+
+.fly-details summary {
+  font-size: 10.5px;
+  color: var(--fly-accent);
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+}
+
+.fly-details[open] summary {
+  margin-bottom: 7px;
+}
+
+/* Progress Bar */
+.fly-progress-track {
+  width: 100%;
+  height: 6px;
+  background: var(--fly-bg);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: 8px;
+  border: 1px solid var(--fly-border);
+}
+
+.fly-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--fly-primary) 0%, var(--fly-success) 100%);
+  transition: width 0.2s ease;
+}
+
+/* Stat Grids */
+.fly-stats-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+
+.fly-stats-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.fly-stat {
+  background: var(--fly-bg);
+  border: 1px solid var(--fly-border);
+  border-radius: var(--fly-radius-sm);
+  padding: 5px 6px;
+}
+
+.fly-stat-label {
+  font-size: 9.5px;
+  color: var(--fly-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fly-stat-value {
+  font-family: var(--fly-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fly-text);
+  margin-top: 1px;
+}
+
+.fly-stat-value.text-success {
+  color: #34d399;
+}
+.fly-stat-value.text-warning {
+  color: #fbbf24;
+}
+.fly-stat-value.text-danger {
+  color: #f87171;
+}
+.fly-stat-value.text-accent {
+  color: #38bdf8;
+}
+
+/* Live Logs Table */
+.fly-log-box {
+  max-height: 215px;
+  overflow-y: auto;
+  border: 1px solid var(--fly-border);
+  border-radius: var(--fly-radius-sm);
+  background: var(--fly-bg);
+}
+
+.fly-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--fly-mono);
+  font-size: 10px;
+}
+
+.fly-table th {
+  position: sticky;
+  top: 0;
+  background: #162032;
+  color: var(--fly-text-muted);
+  text-align: left;
+  padding: 4px 5px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--fly-border);
+}
+
+.fly-table td {
+  padding: 3.5px 5px;
+  border-bottom: 1px solid rgba(38, 51, 72, 0.55);
+  vertical-align: top;
+  color: #cbd5e1;
+}
+
+.fly-table tr.log-err td {
+  background: rgba(239, 68, 68, 0.08);
+  color: #fecaca;
+}
+
+.fly-table tr.log-ok td .status-pill {
+  color: #34d399;
+}
+
+.fly-table tr.log-err td .status-pill {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.fly-empty {
+  padding: 14px;
+  text-align: center;
+  color: var(--fly-text-dim);
+  font-size: 11px;
+}

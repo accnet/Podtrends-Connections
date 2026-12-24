@@ -1,0 +1,1246 @@
+/**
+ * V1 Job Controller orchestrating Session-Scoped Best Sale Listing Collection,
+ * Mandatory Detail Enrichment, Auto Pagination (Sequential & Pipeline with Backpressure),
+ * Runtime Concurrency Scaling, Crash Recovery, and Normalized Contract Exports.
+ */
+
+import {
+  COLLECTION_MODE,
+  DEFAULT_SOURCE,
+  DETAIL_STATUS,
+  JOB_STATUS,
+  PAGE_STATUS,
+  STOP_REASON,
+  TASK_STATUS,
+  inferCrawlProfile,
+} from '../shared/constants.js';
+import {
+  addRequestLog,
+  clearSessionData,
+  getAllBenchmarkResults,
+  getLatestJob,
+  getPageMessagesByJob,
+  getQueueCounts,
+  getRequestLogsByJob,
+  getSessionDetailsByJob,
+  getSettings,
+  getTasksByJob,
+  persistPageObservationBatch,
+  persistSessionDetailOutcome,
+  resetInProgressTasksForJob,
+  saveBenchmarkResult,
+  saveJob,
+  saveSettings,
+  updateTaskStatus,
+} from '../shared/db.js';
+import {
+  buildSnapshotCsvFilename,
+  exportBenchmarkReportMarkdown,
+  exportBestSellerSnapshotCsv,
+  exportNormalizedBestSalePackageJson,
+} from '../shared/exporters.js';
+import { computeJobMetrics, createEmptyMetrics, sampleSelfMemory } from '../shared/metrics.js';
+import {
+  buildCrawlJobId,
+  buildSessionDetailRecord,
+  normalizeSettings,
+} from '../shared/models.js';
+import { closeOffscreenDocumentSafe, executeDetailStrategy } from './fetch-strategies.js';
+import { AsyncWorkerPool, POOL_STATE } from './worker-pool.js';
+
+const KEEPALIVE_ALARM = 'amz_collector_keepalive';
+
+export class JobController {
+  constructor() {
+    this.job = null;
+    this.workerPool = null;
+    this.seenAsinsInSession = new Set();
+    this.backpressureActive = false;
+    this.lastMemorySample = sampleSelfMemory();
+    this.initialized = false;
+    this._initPromise = null;
+    this._pauseGateResolvers = [];
+    this._jobDoneResolvers = [];
+    this._lastBroadcastMs = 0;
+  }
+
+  async init() {
+    if (this.initialized) return;
+    if (this._initPromise) return this._initPromise;
+
+    this._initPromise = (async () => {
+      await this._recoverInterruptedJobIfAny();
+      this.initialized = true;
+    })();
+
+    return this._initPromise;
+  }
+
+  async _recoverInterruptedJobIfAny() {
+    const latest = await getLatestJob();
+    if (!latest) return;
+
+    this.job = latest;
+    const pageMessages = await getPageMessagesByJob(latest.jobId);
+    const seen = new Set();
+    for (const pm of pageMessages) {
+      for (const item of pm.items || []) {
+        seen.add(item.asin);
+      }
+    }
+    this.seenAsinsInSession = seen;
+
+    const recoverableStatuses = [
+      JOB_STATUS.RUNNING,
+      JOB_STATUS.PAUSED,
+      JOB_STATUS.PAUSED_RATE_LIMIT,
+    ];
+    if (!recoverableStatuses.includes(latest.status) || latest.isFinished) {
+      return;
+    }
+
+    const resetTasks = await resetInProgressTasksForJob(latest.jobId);
+    const pendingTasks = await getTasksByJob(latest.jobId, TASK_STATUS.PENDING);
+    const counts = await getQueueCounts(latest.jobId);
+
+    this.job.completedTasks = counts.completed;
+    this.job.failedTasks = counts.failed;
+    this.job.pendingTasks = counts.pending;
+    await saveJob(this.job);
+
+    if (
+      pendingTasks.length === 0 &&
+      (latest.paginationComplete || (!latest.settings?.autoPagination && latest.pagesCollected >= 1))
+    ) {
+      this.job.status = JOB_STATUS.COMPLETED;
+      this.job.isFinished = true;
+      this.job.endedAt = new Date().toISOString();
+      this.job.endedAtMs = Date.now();
+      await saveJob(this.job);
+      return;
+    }
+
+    this._buildWorkerPool(this.job.settings);
+    this.workerPool.completedCount = counts.completed;
+    this.workerPool.failedCount = counts.failed;
+    this.workerPool.enqueueMany(pendingTasks);
+
+    await addRequestLog({
+      jobId: latest.jobId,
+      asin: '-',
+      taskType: 'SW_RECOVERY',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: `Recovered ${pendingTasks.length} session tasks (${resetTasks.length} reset from in-flight)`,
+      errorReason: null,
+    });
+
+    if (latest.status === JOB_STATUS.RUNNING) {
+      this._startKeepaliveAlarm();
+      this.workerPool.start();
+      this.workerPool.waitForIdle().then(async () => {
+        if (this.job && this.job.jobId === latest.jobId && this.job.status === JOB_STATUS.RUNNING) {
+          await this._finalizeJob(this.job.stopReason || STOP_REASON.COMPLETED_SINGLE_PAGE);
+        }
+      });
+    } else if (latest.status === JOB_STATUS.PAUSED_RATE_LIMIT) {
+      this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
+    } else {
+      this.workerPool.pause(POOL_STATE.PAUSED);
+    }
+  }
+
+  _buildWorkerPool(settings) {
+    const norm = normalizeSettings(settings);
+    this.workerPool = new AsyncWorkerPool({
+      concurrency: norm.concurrentWorkers,
+      requestTimeoutMs: norm.requestTimeoutMs,
+      queueCapacity: norm.queueCapacity,
+      maxRequestsPerCollection: norm.maxRequestsPerCollection,
+      maxRetries: norm.maxRetries,
+      retryBaseDelayMs: norm.retryBaseDelayMs,
+
+      executeTaskFn: async (task, { signal, timeoutMs }) => {
+        const res = await executeDetailStrategy(this.job.settings.detailStrategy, {
+          url: task.productUrl,
+          asin: task.asin,
+          timeoutMs,
+          externalSignal: signal,
+        });
+        if (res.memory && res.memory.measurableInExtension) {
+          this.lastMemorySample = res.memory;
+        }
+        return res;
+      },
+
+      onTaskStart: async (task) => {
+        await updateTaskStatus(task.taskId, {
+          status: TASK_STATUS.IN_PROGRESS,
+          startedAtMs: Date.now(),
+        });
+      },
+
+      onTaskSuccess: async ({ task, result, attempt }) => {
+        const capturedAt = new Date().toISOString();
+        const detailRecord = buildSessionDetailRecord({
+          crawlJobId: this.job.jobId,
+          asin: task.asin,
+          httpStatus: result.httpStatus,
+          detailParsed: result.parsed,
+          capturedAt,
+        });
+
+        const isOk =
+          detailRecord.detail_status === DETAIL_STATUS.OK ||
+          detailRecord.detail_status === DETAIL_STATUS.EMPTY_DETAIL;
+
+        const bsrSummary = detailRecord.bsr_rank ? `BSR #${detailRecord.bsr_rank}` : 'No BSR';
+        const artSummary = detailRecord.artwork_url ? 'artwork.png' : 'no-art';
+
+        await persistSessionDetailOutcome({
+          crawlJobId: this.job.jobId,
+          taskId: task.taskId,
+          asin: task.asin,
+          detailRecord,
+          taskCompleted: isOk,
+          attempts: attempt,
+          errorReason: isOk ? null : detailRecord.error_type,
+          logEntry: {
+            taskType: 'DETAIL_FETCH',
+            httpStatus: result.httpStatus,
+            responseTimeMs: result.responseTimeMs,
+            fetchTimeMs: result.fetchTimeMs,
+            parseTimeMs: result.parseTimeMs,
+            responseBytes: result.responseBytes,
+            attempt,
+            ok: isOk,
+            isNetworkRequest: true,
+            result: isOk
+              ? `OK (${bsrSummary}, ${artSummary})`
+              : `REJECTED (${detailRecord.detail_status})`,
+            errorReason: isOk ? null : detailRecord.error_type,
+          },
+        });
+
+        if (!isOk) {
+          // Adjust pool counters if a 200 HTML turned out to be soft-404 dog page or ASIN mismatch
+          this.workerPool.completedCount = Math.max(0, this.workerPool.completedCount - 1);
+          this.workerPool.failedCount += 1;
+        }
+
+        this._syncJobCountersFromPool();
+        this._broadcastStateThrottled();
+      },
+
+      onTaskRetry: async ({ task, result, attempt, maxAttempts }) => {
+        await addRequestLog({
+          jobId: this.job.jobId,
+          asin: task.asin,
+          taskType: 'DETAIL_RETRY',
+          httpStatus: result.httpStatus,
+          responseTimeMs: result.responseTimeMs,
+          responseBytes: result.responseBytes || 0,
+          attempt,
+          ok: false,
+          isNetworkRequest: true,
+          result: `Retry ${attempt}/${maxAttempts - 1}`,
+          errorReason: result.errorReason,
+        });
+        this._broadcastStateThrottled();
+      },
+
+      onTaskFailure: async ({ task, result, attempt }) => {
+        const capturedAt = new Date().toISOString();
+        const isTimeout = result.httpStatus === 'TIMEOUT';
+        const detailRecord = buildSessionDetailRecord({
+          crawlJobId: this.job.jobId,
+          asin: task.asin,
+          httpStatus: typeof result.httpStatus === 'number' ? result.httpStatus : null,
+          detailParsed: null,
+          capturedAt,
+          isTimeout,
+        });
+
+        await persistSessionDetailOutcome({
+          crawlJobId: this.job.jobId,
+          taskId: task.taskId,
+          asin: task.asin,
+          detailRecord,
+          taskCompleted: false,
+          attempts: attempt,
+          errorReason: result.errorReason,
+          logEntry: {
+            taskType: 'DETAIL_FETCH',
+            httpStatus: result.httpStatus,
+            responseTimeMs: result.responseTimeMs,
+            responseBytes: result.responseBytes || 0,
+            attempt,
+            ok: false,
+            isNetworkRequest: true,
+            result: 'FAILED',
+            errorReason: result.errorReason,
+          },
+        });
+        this._syncJobCountersFromPool();
+        this._broadcastStateThrottled();
+      },
+
+      onAccessRestricted: async ({ task, result, attempt }) => {
+        if (!this.job) return;
+        this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
+        this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
+        this.job.lastAlert = `Auto-paused: ${result.errorReason} on ASIN ${task.asin}`;
+
+        await persistSessionDetailOutcome({
+          crawlJobId: this.job.jobId,
+          taskId: task.taskId,
+          asin: task.asin,
+          detailRecord: null,
+          taskCompleted: false,
+          requeueAsPending: true,
+          attempts: attempt,
+          errorReason: result.errorReason,
+          logEntry: {
+            taskType: 'RATE_LIMIT_PAUSE',
+            httpStatus: result.httpStatus,
+            responseTimeMs: result.responseTimeMs,
+            responseBytes: result.responseBytes || 0,
+            attempt,
+            ok: false,
+            isNetworkRequest: true,
+            result: 'AUTO_PAUSED',
+            errorReason: `${result.accessSignal}: ${result.errorReason}`,
+          },
+        });
+
+        this._syncJobCountersFromPool();
+        await saveJob(this.job);
+        this._broadcastStateImmediate();
+      },
+
+      onMaxRequestsReached: async (count) => {
+        if (!this.job) return;
+        this.job.stopReason = STOP_REASON.MAX_REQUESTS_REACHED;
+        await addRequestLog({
+          jobId: this.job.jobId,
+          asin: '-',
+          taskType: 'LIMIT_CAP',
+          httpStatus: 'INFO',
+          responseTimeMs: null,
+          isNetworkRequest: false,
+          ok: true,
+          result: `Reached maxRequestsPerCollection (${count})`,
+          errorReason: null,
+        });
+      },
+
+      onStateChange: () => {
+        this._syncJobCountersFromPool();
+        this._broadcastStateThrottled();
+      },
+    });
+  }
+
+  _syncJobCountersFromPool() {
+    if (!this.job || !this.workerPool) return;
+    const st = this.workerPool.getStats();
+    this.job.completedTasks = st.completed;
+    this.job.failedTasks = st.failed;
+    this.job.pendingTasks = st.pending;
+    this.job.peakQueueSize = Math.max(this.job.peakQueueSize || 0, st.peakQueueSize);
+    this.job.peakActiveWorkers = Math.max(this.job.peakActiveWorkers || 0, st.peakActiveWorkers);
+  }
+
+  async startCollection({ settingsOverride = null, tabId = null, startUrl = null, label = null } = {}) {
+    await this.init();
+
+    if (this.job && this.job.status === JOB_STATUS.RUNNING && !this.job.isFinished) {
+      throw new Error('A collection session is already running. Pause or Stop it first.');
+    }
+
+    const savedSettings = await getSettings();
+    const settings = normalizeSettings({ ...savedSettings, ...(settingsOverride || {}) });
+    if (!settingsOverride) {
+      await saveSettings(settings);
+    }
+
+    const resolvedTab = await this._resolveTargetTab(tabId, startUrl);
+    if (!resolvedTab) {
+      throw new Error(
+        'No active Amazon US (or localhost test) tab found. Open an Amazon Best Sale page first.'
+      );
+    }
+
+    if (startUrl) {
+      await this._navigateTabAndWait(resolvedTab.id, startUrl);
+    }
+
+    const initialUrl = startUrl || resolvedTab.url || '';
+    const resolvedProfileKey = inferCrawlProfile(initialUrl, settings.crawlProfileKey);
+    const now = new Date();
+    const crawlJobId = buildCrawlJobId(resolvedProfileKey, now);
+    const pageStart = settings.startPage || 1;
+    const pagesPlanned = settings.autoPagination ? settings.maxPages : 1;
+    const pageEnd = pageStart + pagesPlanned - 1;
+
+    this.seenAsinsInSession = new Set();
+    this.backpressureActive = false;
+    this.job = {
+      jobId: crawlJobId,
+      label: label || null,
+      source: DEFAULT_SOURCE,
+      marketplace: 'US',
+      crawlProfileKey: resolvedProfileKey,
+      zipcode: settings.zipcode || '93210',
+      tabId: resolvedTab.id,
+      initialUrl,
+      status: JOB_STATUS.RUNNING,
+      isFinished: false,
+      paginationComplete: false,
+      settings,
+      pageStart,
+      pageEnd,
+      pagesPlanned,
+      currentPage: pageStart,
+      pagesCollected: 0,
+      totalListings: 0,
+      uniqueAsins: 0,
+      completedTasks: 0,
+      pendingTasks: 0,
+      failedTasks: 0,
+      peakQueueSize: 0,
+      peakActiveWorkers: 0,
+      accessLimitCount: 0,
+      pageSignatures: [],
+      pageTimingsMs: [],
+      stopReason: null,
+      lastAlert: null,
+      startedAt: now.toISOString(),
+      startedAtMs: now.getTime(),
+      endedAt: null,
+      endedAtMs: null,
+    };
+
+    await saveJob(this.job);
+    this._buildWorkerPool(settings);
+    this._startKeepaliveAlarm();
+
+    await addRequestLog({
+      jobId: crawlJobId,
+      asin: '-',
+      taskType: 'JOB_START',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: `Started (${resolvedProfileKey}, ${settings.collectionMode}, ${settings.concurrentWorkers}w)`,
+      errorReason: null,
+    });
+
+    this._broadcastStateImmediate();
+
+    this._executeJobLifecycle(crawlJobId, resolvedTab.id).catch(async (err) => {
+      if (this.job && this.job.jobId === crawlJobId) {
+        this.job.status = JOB_STATUS.ERROR;
+        this.job.lastAlert = err?.message || String(err);
+        this.job.isFinished = true;
+        this.job.endedAt = new Date().toISOString();
+        this.job.endedAtMs = Date.now();
+        await saveJob(this.job);
+        this._resolveJobDoneWaiters();
+        this._broadcastStateImmediate();
+      }
+    });
+
+    return { ok: true, jobId: crawlJobId, job: this.job };
+  }
+
+  async _executeJobLifecycle(jobId, tabId) {
+    const settings = this.job.settings;
+
+    if (settings.startPage > 1) {
+      const tab = await chrome.tabs.get(tabId);
+      const jumpUrl = this._buildStartPageUrl(tab.url, settings.startPage);
+      if (jumpUrl && jumpUrl !== tab.url) {
+        await this._navigateTabAndWait(tabId, jumpUrl);
+      }
+    }
+
+    // Mandatory Best Sale details are ALWAYS collected for current-session ASINs
+    this.workerPool.start();
+
+    while (this.job && this.job.jobId === jobId) {
+      if (this.job.status === JOB_STATUS.STOPPED) break;
+      if (
+        this.job.status === JOB_STATUS.PAUSED ||
+        this.job.status === JOB_STATUS.PAUSED_RATE_LIMIT
+      ) {
+        await this._waitWhileJobPaused();
+        if (!this.job || this.job.jobId !== jobId || this.job.status === JOB_STATUS.STOPPED) break;
+      }
+
+      const pageT0 = performance.now();
+      const extractResp = await this._extractListingsFromTab(tabId, this.job.crawlProfileKey);
+
+      if (!extractResp.success) {
+        this.job.stopReason = STOP_REASON.NAVIGATION_ERROR;
+        this.job.lastAlert = `Failed reading page DOM: ${extractResp.error}`;
+        await addRequestLog({
+          jobId,
+          asin: '-',
+          taskType: 'LISTING_ERROR',
+          httpStatus: 'DOM_ERR',
+          responseTimeMs: null,
+          isNetworkRequest: false,
+          ok: false,
+          result: 'ERROR',
+          errorReason: extractResp.error,
+        });
+        break;
+      }
+
+      const pageData = extractResp.data;
+      const pageNumber = pageData.pageContext?.pageNumber || this.job.pagesCollected + 1;
+      this.job.currentPage = pageNumber;
+
+      // Adopt live delivery zipcode detected from Amazon header (`#glow-ingress-line2`) if present
+      if (pageData.pageContext?.detectedZipcode) {
+        this.job.zipcode = pageData.pageContext.detectedZipcode;
+      }
+
+      // 1. Handle SERP Access Restriction / CAPTCHA (recording blocked PageMessage per contract)
+      if (pageData.restricted) {
+        await persistPageObservationBatch({
+          crawlJobId: jobId,
+          crawlTime: pageData.crawlTime,
+          source: this.job.source,
+          zipcode: this.job.zipcode,
+          pageNumber,
+          sourceUrl: pageData.pageContext?.sourceUrl || this.job.initialUrl,
+          crawlProfileKey: this.job.crawlProfileKey,
+          pageStatus: PAGE_STATUS.BLOCKED,
+          error: pageData.errorReason || 'Blocked',
+          items: [],
+          pagesPlanned: this.job.pagesPlanned,
+          pageStart: this.job.pageStart,
+          pageEnd: this.job.pageEnd,
+          seenAsinsInSession: this.seenAsinsInSession,
+        });
+
+        this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
+        this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
+        this.job.stopReason = STOP_REASON.ACCESS_RESTRICTED;
+        this.job.lastAlert = `SERP Auto-paused: ${pageData.errorReason}`;
+        if (this.workerPool) {
+          this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
+        }
+        await addRequestLog({
+          jobId,
+          asin: '-',
+          taskType: 'SERP_BLOCKED',
+          httpStatus: pageData.accessSignal || 'BLOCKED',
+          responseTimeMs: null,
+          isNetworkRequest: false,
+          ok: false,
+          result: 'AUTO_PAUSED',
+          errorReason: pageData.errorReason,
+        });
+        await saveJob(this.job);
+        this._broadcastStateImmediate();
+        await this._waitWhileJobPaused();
+        if (!this.job || this.job.status === JOB_STATUS.STOPPED) break;
+        continue;
+      }
+
+      // 2. Check Abnormal Duplicate Page on page >= 2
+      if (this.job.pagesCollected > 0) {
+        const exactRepeat =
+          Boolean(pageData.pageSignature) &&
+          this.job.pageSignatures.includes(pageData.pageSignature);
+
+        const freshOnPage = pageData.uniqueAsinsOnPage.filter(
+          (asin) => !this.seenAsinsInSession.has(asin)
+        ).length;
+        const allRepeatedNonTrivial =
+          pageData.uniqueAsinsOnPage.length >= 3 && freshOnPage === 0;
+
+        if (exactRepeat || allRepeatedNonTrivial) {
+          this.job.stopReason = STOP_REASON.ABNORMAL_DUPLICATE_PAGE;
+          // Adjust planned end page to actual collected scope when pagination hits abnormal repeat
+          this.job.pagesPlanned = Math.max(1, this.job.pagesCollected);
+          this.job.pageEnd = this.job.pageStart + this.job.pagesPlanned - 1;
+          await addRequestLog({
+            jobId,
+            asin: '-',
+            taskType: 'PAGINATION_STOP',
+            httpStatus: 'WARN',
+            responseTimeMs: null,
+            isNetworkRequest: false,
+            ok: true,
+            result: `Stopped: Page ${pageNumber} repeated already-seen ASINs`,
+            errorReason: STOP_REASON.ABNORMAL_DUPLICATE_PAGE,
+          });
+          break;
+        }
+      }
+
+      // 3. Enforce Maximum Listings cap cleanly
+      const remainingListingsBudget = Math.max(
+        0,
+        this.job.settings.maxListings - this.job.totalListings
+      );
+      const slicedItems = (pageData.items || []).slice(0, remainingListingsBudget);
+
+      const batch = await persistPageObservationBatch({
+        crawlJobId: jobId,
+        crawlTime: pageData.crawlTime,
+        source: this.job.source,
+        zipcode: this.job.zipcode,
+        pageNumber,
+        sourceUrl: pageData.pageContext?.sourceUrl || this.job.initialUrl,
+        crawlProfileKey: this.job.crawlProfileKey,
+        pageStatus: slicedItems.length > 0 ? PAGE_STATUS.SUCCESS : PAGE_STATUS.EMPTY,
+        error: slicedItems.length > 0 ? '' : pageData.errorReason || 'No product rows parsed',
+        items: slicedItems,
+        pagesPlanned: this.job.pagesPlanned,
+        pageStart: this.job.pageStart,
+        pageEnd: this.job.pageEnd,
+        seenAsinsInSession: this.seenAsinsInSession,
+      });
+
+      this.job.pagesCollected += 1;
+      this.job.totalListings += batch.acceptedListings;
+      this.job.uniqueAsins = this.seenAsinsInSession.size;
+      if (pageData.pageSignature) {
+        this.job.pageSignatures.push(pageData.pageSignature);
+      }
+
+      await addRequestLog({
+        jobId,
+        asin: '-',
+        taskType: `PAGE_${pageNumber}`,
+        httpStatus: 200,
+        responseTimeMs: Math.round(performance.now() - pageT0),
+        isNetworkRequest: false,
+        ok: slicedItems.length > 0,
+        result: `${batch.acceptedListings} items (${batch.newUniqueCount} session-new, ${batch.duplicateCount} dup, ${pageData.invalidFilteredCount} invalid)`,
+        errorReason: slicedItems.length > 0 ? null : 'Empty listing page',
+      });
+
+      // 4. Dispatch session-scoped detail tasks (Sequential vs Pipeline Mode)
+      if (batch.newTasks.length > 0) {
+        if (this.job.settings.collectionMode === COLLECTION_MODE.SEQUENTIAL) {
+          this.workerPool.enqueueMany(batch.newTasks);
+          this.workerPool.start();
+          this._syncJobCountersFromPool();
+          await saveJob(this.job);
+          this._broadcastStateImmediate();
+          await this.workerPool.waitForIdle();
+        } else {
+          let offset = 0;
+          while (offset < batch.newTasks.length) {
+            if (this.job.status === JOB_STATUS.STOPPED) break;
+            if (
+              this.job.status === JOB_STATUS.PAUSED ||
+              this.job.status === JOB_STATUS.PAUSED_RATE_LIMIT
+            ) {
+              await this._waitWhileJobPaused();
+              if (this.job.status === JOB_STATUS.STOPPED) break;
+            }
+
+            const availableSlots = Math.max(
+              0,
+              this.workerPool.queueCapacity - this.workerPool.currentQueueLoad
+            );
+
+            if (availableSlots === 0) {
+              this.backpressureActive = true;
+              this._broadcastStateImmediate();
+              const ok = await this.workerPool.waitForBackpressureRelief();
+              this.backpressureActive = false;
+              if (!ok || this.job.status === JOB_STATUS.STOPPED) break;
+              continue;
+            }
+
+            const chunk = batch.newTasks.slice(offset, offset + availableSlots);
+            this.workerPool.enqueueMany(chunk);
+            this.workerPool.start();
+            offset += chunk.length;
+            this._syncJobCountersFromPool();
+            this._broadcastStateThrottled();
+          }
+
+          if (
+            this.job.status === JOB_STATUS.RUNNING &&
+            this.workerPool.currentQueueLoad >= this.workerPool.queueCapacity
+          ) {
+            this.backpressureActive = true;
+            this._broadcastStateImmediate();
+            await this.workerPool.waitForBackpressureRelief();
+            this.backpressureActive = false;
+          }
+        }
+      }
+
+      const pageDurationMs = Math.round((performance.now() - pageT0) * 100) / 100;
+      this.job.pageTimingsMs.push(pageDurationMs);
+      this._syncJobCountersFromPool();
+      await saveJob(this.job);
+      this._broadcastStateImmediate();
+
+      // 5. Evaluate Pagination Termination Conditions
+      if (this.job.status === JOB_STATUS.STOPPED) {
+        this.job.stopReason = STOP_REASON.USER_STOPPED;
+        break;
+      }
+      if (this.workerPool?.maxRequestsTriggered) {
+        this.job.stopReason = STOP_REASON.MAX_REQUESTS_REACHED;
+        break;
+      }
+      if (!this.job.settings.autoPagination) {
+        this.job.stopReason = STOP_REASON.COMPLETED_SINGLE_PAGE;
+        break;
+      }
+      if (this.job.totalListings >= this.job.settings.maxListings) {
+        this.job.stopReason = STOP_REASON.MAX_LISTINGS_REACHED;
+        this.job.pagesPlanned = Math.max(1, this.job.pagesCollected);
+        this.job.pageEnd = this.job.pageStart + this.job.pagesPlanned - 1;
+        break;
+      }
+      if (this.job.pagesCollected >= this.job.settings.maxPages) {
+        this.job.stopReason = STOP_REASON.MAX_PAGES_REACHED;
+        break;
+      }
+      if (!pageData.pageContext?.hasNextPage || !pageData.pageContext?.nextPageUrl) {
+        this.job.stopReason = STOP_REASON.NO_NEXT_PAGE;
+        // Natural end of available Amazon pages -> update planned range to actual exhausted page
+        this.job.pagesPlanned = Math.max(1, this.job.pagesCollected);
+        this.job.pageEnd = this.job.pageStart + this.job.pagesPlanned - 1;
+        break;
+      }
+
+      if (
+        this.job.status === JOB_STATUS.PAUSED ||
+        this.job.status === JOB_STATUS.PAUSED_RATE_LIMIT
+      ) {
+        await this._waitWhileJobPaused();
+        if (this.job.status === JOB_STATUS.STOPPED) break;
+      }
+
+      await this._navigateTabAndWait(tabId, pageData.pageContext.nextPageUrl);
+    }
+
+    if (!this.job || this.job.jobId !== jobId) return;
+    this.job.paginationComplete = true;
+    await saveJob(this.job);
+
+    if (this.workerPool && this.job.status !== JOB_STATUS.STOPPED) {
+      await this.workerPool.waitForIdle();
+    }
+
+    if (this.job && this.job.jobId === jobId) {
+      const finalReason =
+        this.job.status === JOB_STATUS.STOPPED
+          ? STOP_REASON.USER_STOPPED
+          : this.job.stopReason || STOP_REASON.COMPLETED_SINGLE_PAGE;
+      await this._finalizeJob(finalReason);
+    }
+  }
+
+  async _finalizeJob(stopReason) {
+    if (!this.job) return;
+    this._syncJobCountersFromPool();
+    this.backpressureActive = false;
+    this.job.stopReason = stopReason;
+    if (this.job.status !== JOB_STATUS.STOPPED && this.job.status !== JOB_STATUS.ERROR) {
+      this.job.status = JOB_STATUS.COMPLETED;
+    }
+    this.job.isFinished = true;
+    this.job.endedAt = new Date().toISOString();
+    this.job.endedAtMs = Date.now();
+
+    await saveJob(this.job);
+    this._stopKeepaliveAlarm();
+
+    await addRequestLog({
+      jobId: this.job.jobId,
+      asin: '-',
+      taskType: 'JOB_END',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: `Finished (${this.job.status}, reason: ${stopReason})`,
+      errorReason: null,
+    });
+
+    await closeOffscreenDocumentSafe();
+    this._resolveJobDoneWaiters();
+    this._broadcastStateImmediate();
+  }
+
+  async pauseCollection() {
+    await this.init();
+    if (!this.job || this.job.status !== JOB_STATUS.RUNNING) {
+      return { ok: false, error: 'No running collection job to pause' };
+    }
+    this.job.status = JOB_STATUS.PAUSED;
+    if (this.workerPool) {
+      this.workerPool.pause(POOL_STATE.PAUSED);
+    }
+    await saveJob(this.job);
+    await addRequestLog({
+      jobId: this.job.jobId,
+      asin: '-',
+      taskType: 'USER_PAUSE',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: 'Paused by user',
+      errorReason: null,
+    });
+    this._broadcastStateImmediate();
+    return { ok: true, status: this.job.status };
+  }
+
+  async resumeCollection() {
+    await this.init();
+    if (
+      !this.job ||
+      (this.job.status !== JOB_STATUS.PAUSED && this.job.status !== JOB_STATUS.PAUSED_RATE_LIMIT)
+    ) {
+      return { ok: false, error: 'No paused collection job to resume' };
+    }
+    this.job.status = JOB_STATUS.RUNNING;
+    this.job.lastAlert = null;
+    await saveJob(this.job);
+    this._startKeepaliveAlarm();
+
+    if (this.workerPool) {
+      this.workerPool.resume();
+      if (this.job.paginationComplete) {
+        const currentJobId = this.job.jobId;
+        this.workerPool.waitForIdle().then(async () => {
+          if (
+            this.job &&
+            this.job.jobId === currentJobId &&
+            this.job.status === JOB_STATUS.RUNNING
+          ) {
+            await this._finalizeJob(this.job.stopReason || STOP_REASON.COMPLETED_SINGLE_PAGE);
+          }
+        });
+      }
+    }
+
+    this._wakePauseGate();
+    await addRequestLog({
+      jobId: this.job.jobId,
+      asin: '-',
+      taskType: 'USER_RESUME',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: 'Resumed collection',
+      errorReason: null,
+    });
+    this._broadcastStateImmediate();
+    return { ok: true, status: this.job.status };
+  }
+
+  async stopCollection() {
+    await this.init();
+    if (!this.job || this.job.isFinished) {
+      return { ok: true, status: this.job?.status || JOB_STATUS.IDLE };
+    }
+    this.job.status = JOB_STATUS.STOPPED;
+    this.job.stopReason = STOP_REASON.USER_STOPPED;
+    if (this.workerPool) {
+      this.workerPool.stop();
+    }
+    this._wakePauseGate();
+    await this._finalizeJob(STOP_REASON.USER_STOPPED);
+    return { ok: true, status: JOB_STATUS.STOPPED };
+  }
+
+  async updateSettingsLive(partial = {}) {
+    await this.init();
+    const updated = await saveSettings(partial);
+
+    if (this.job && !this.job.isFinished) {
+      const prevWorkers = this.job.settings.concurrentWorkers;
+      this.job.settings = normalizeSettings({ ...this.job.settings, ...partial });
+      if (this.workerPool) {
+        this.workerPool.updateConfig(this.job.settings);
+      }
+      await saveJob(this.job);
+
+      if (
+        partial.concurrentWorkers !== undefined &&
+        this.job.settings.concurrentWorkers !== prevWorkers
+      ) {
+        await addRequestLog({
+          jobId: this.job.jobId,
+          asin: '-',
+          taskType: 'RUNTIME_SCALE',
+          httpStatus: 'INFO',
+          responseTimeMs: null,
+          isNetworkRequest: false,
+          ok: true,
+          result: `Scaled workers: ${prevWorkers} -> ${this.job.settings.concurrentWorkers}`,
+          errorReason: null,
+        });
+      }
+    }
+
+    this._broadcastStateImmediate();
+    return { ok: true, settings: updated };
+  }
+
+  waitForCurrentJobCompletion(timeoutMs = 600000) {
+    if (!this.job || this.job.isFinished) {
+      return Promise.resolve(this.job);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for job ${this.job?.jobId} after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this._jobDoneResolvers.push(() => {
+        clearTimeout(timer);
+        resolve(this.job);
+      });
+    });
+  }
+
+  async runSingleBenchmark({
+    label = 'Benchmark Run',
+    startUrl,
+    tabId = null,
+    settings = {},
+    isolated = true,
+    timeoutMs = 300000,
+  }) {
+    await this.init();
+    if (this.job && !this.job.isFinished) {
+      await this.stopCollection();
+    }
+    if (isolated) {
+      await clearSessionData({
+        keepProductsHistory: false,
+        keepSettings: true,
+        keepBenchmarks: true,
+      });
+      this.job = null;
+      this.seenAsinsInSession = new Set();
+    }
+
+    const startRes = await this.startCollection({
+      settingsOverride: settings,
+      tabId,
+      startUrl,
+      label,
+    });
+
+    await this.waitForCurrentJobCompletion(timeoutMs);
+    const snapshot = await this.getFullDashboardState({ logLimit: 0 });
+
+    const benchmarkRecord = {
+      benchmarkId: `bm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      jobId: startRes.jobId,
+      settings: this.job?.settings || settings,
+      metrics: snapshot.metrics,
+      createdAt: new Date().toISOString(),
+      createdAtMs: Date.now(),
+    };
+    await saveBenchmarkResult(benchmarkRecord);
+    return benchmarkRecord;
+  }
+
+  async clearSession({ keepProductsHistory = false, keepBenchmarks = true } = {}) {
+    await this.init();
+    if (this.job && !this.job.isFinished) {
+      await this.stopCollection();
+    }
+    await clearSessionData({
+      keepProductsHistory,
+      keepSettings: true,
+      keepBenchmarks,
+    });
+    this.job = null;
+    this.workerPool = null;
+    this.seenAsinsInSession = new Set();
+    this.backpressureActive = false;
+    this._broadcastStateImmediate();
+    return { ok: true };
+  }
+
+  async getFullDashboardState({ logLimit = 120 } = {}) {
+    await this.init();
+    const settings = await getSettings();
+    const job = this.job || (await getLatestJob());
+
+    if (!job) {
+      return {
+        ok: true,
+        settings,
+        job: null,
+        backpressureActive: false,
+        metrics: createEmptyMetrics(),
+        logs: [],
+      };
+    }
+
+    const [allLogs, sessionDetails, queueCounts] = await Promise.all([
+      getRequestLogsByJob(job.jobId, 0),
+      getSessionDetailsByJob(job.jobId),
+      getQueueCounts(job.jobId),
+    ]);
+
+    const poolStats = this.workerPool ? this.workerPool.getStats() : null;
+    const runtimeState = {
+      concurrentWorkers: poolStats?.targetConcurrency ?? job.settings?.concurrentWorkers,
+      activeWorkers: poolStats?.activeWorkers ?? 0,
+      completed: poolStats?.completed ?? queueCounts.completed,
+      pending: poolStats?.pending ?? queueCounts.pending,
+      failed: poolStats?.failed ?? queueCounts.failed,
+      memoryTelemetry: this.lastMemorySample,
+    };
+
+    const metrics = computeJobMetrics({
+      job,
+      requestLogs: allLogs,
+      sessionDetails,
+      runtimeState,
+    });
+
+    const recentLogs =
+      logLimit > 0 && allLogs.length > logLimit
+        ? allLogs.slice(allLogs.length - logLimit).reverse()
+        : [...allLogs].reverse();
+
+    return {
+      ok: true,
+      settings,
+      job,
+      backpressureActive: this.backpressureActive,
+      metrics,
+      logs: recentLogs,
+    };
+  }
+
+  async buildExportPayload(format = 'csv') {
+    await this.init();
+    const state = await this.getFullDashboardState({ logLimit: 0 });
+    const job = state.job;
+    const jobId = job?.jobId || null;
+
+    if (format === 'benchmark_md') {
+      const benchmarkResults = await getAllBenchmarkResults();
+      return {
+        ok: true,
+        filename: `amazon-collector-benchmark-${Date.now()}.md`,
+        mimeType: 'text/markdown;charset=utf-8',
+        content: exportBenchmarkReportMarkdown({
+          currentMetrics: state.metrics,
+          benchmarkResults,
+        }),
+      };
+    }
+
+    const [pageMessages, detailRecords, queueCounts] = await Promise.all([
+      getPageMessagesByJob(jobId),
+      getSessionDetailsByJob(jobId),
+      jobId ? getQueueCounts(jobId) : Promise.resolve({ pending: 0, inProgress: 0 }),
+    ]);
+
+    if (format === 'csv') {
+      return {
+        ok: true,
+        filename: buildSnapshotCsvFilename(job?.crawlProfileKey || 'best_sellers_main'),
+        mimeType: 'text/csv;charset=utf-8',
+        content: exportBestSellerSnapshotCsv(pageMessages),
+      };
+    }
+
+    // Default `json`: Normalized Data-Contract-First Best Sale Export Package
+    const pendingDetailCount = (queueCounts.pending || 0) + (queueCounts.inProgress || 0);
+    return {
+      ok: true,
+      filename: `${jobId || 'amazon-bestsale-session'}_package.json`,
+      mimeType: 'application/json;charset=utf-8',
+      content: exportNormalizedBestSalePackageJson({
+        job,
+        pageMessages,
+        detailRecords,
+        pendingDetailCount,
+      }),
+    };
+  }
+
+  // ---------- Tab & Content Script Helpers ----------
+
+  async _resolveTargetTab(explicitTabId, startUrl) {
+    if (explicitTabId) {
+      try {
+        return await chrome.tabs.get(explicitTabId);
+      } catch (_) {}
+    }
+
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const isSupportedUrl = (u = '') =>
+      /^https?:\/\/(?:www\.)?amazon\.com\//i.test(u) ||
+      /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(u);
+
+    const activeSupported = tabs.find((t) => t.active && isSupportedUrl(t.url));
+    if (activeSupported) return activeSupported;
+
+    const anySupported = tabs.find((t) => isSupportedUrl(t.url));
+    if (anySupported) return anySupported;
+
+    if (startUrl) {
+      return chrome.tabs.create({ url: startUrl, active: true });
+    }
+    return null;
+  }
+
+  _buildStartPageUrl(currentUrl, startPage) {
+    try {
+      const u = new URL(currentUrl);
+      const existingPage = Number.parseInt(
+        u.searchParams.get('page') || u.searchParams.get('pg') || '1',
+        10
+      );
+      if (existingPage === startPage) return currentUrl;
+      if (u.pathname.includes('/bestsellers') || u.pathname.includes('/zgbs')) {
+        u.searchParams.set('pg', String(startPage));
+      } else {
+        u.searchParams.set('page', String(startPage));
+      }
+      return u.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async _navigateTabAndWait(tabId, targetUrl, timeoutMs = 25000) {
+    await chrome.tabs.update(tabId, { url: targetUrl });
+
+    await new Promise((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        done = true;
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+      };
+      const onUpdated = (id, changeInfo) => {
+        if (id === tabId && changeInfo.status === 'complete' && !done) {
+          cleanup();
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => {
+        if (!done) {
+          cleanup();
+          reject(new Error(`Navigation timeout (${timeoutMs}ms) loading ${targetUrl}`));
+        }
+      }, timeoutMs);
+
+      chrome.tabs.onUpdated.addListener(onUpdated);
+      chrome.tabs
+        .get(tabId)
+        .then((t) => {
+          if (t && t.status === 'complete' && t.url === targetUrl && !done) {
+            cleanup();
+            resolve();
+          }
+        })
+        .catch(() => {});
+    });
+  }
+
+  async _extractListingsFromTab(tabId, crawlProfileKey = '') {
+    try {
+      const resp = await chrome.tabs.sendMessage(tabId, {
+        type: 'CS_EXTRACT_LISTINGS',
+        crawlProfileKey,
+      });
+      if (resp && resp.success) return resp;
+    } catch (_) {}
+
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['src/content/content-script.js'],
+      });
+      const retryResp = await chrome.tabs.sendMessage(tabId, {
+        type: 'CS_EXTRACT_LISTINGS',
+        crawlProfileKey,
+      });
+      return retryResp || { success: false, error: 'Empty response from content script' };
+    } catch (err) {
+      return {
+        success: false,
+        error: err?.message || String(err),
+      };
+    }
+  }
+
+  _waitWhileJobPaused() {
+    if (
+      !this.job ||
+      (this.job.status !== JOB_STATUS.PAUSED && this.job.status !== JOB_STATUS.PAUSED_RATE_LIMIT)
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this._pauseGateResolvers.push(resolve);
+    });
+  }
+
+  _wakePauseGate() {
+    const waiters = this._pauseGateResolvers.splice(0, this._pauseGateResolvers.length);
+    for (const resolve of waiters) resolve();
+  }
+
+  _resolveJobDoneWaiters() {
+    const waiters = this._jobDoneResolvers.splice(0, this._jobDoneResolvers.length);
+    for (const resolve of waiters) resolve();
+  }
+
+  _startKeepaliveAlarm() {
+    try {
+      chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+    } catch (_) {}
+  }
+
+  _stopKeepaliveAlarm() {
+    try {
+      chrome.alarms.clear(KEEPALIVE_ALARM);
+    } catch (_) {}
+  }
+
+  _broadcastStateThrottled() {
+    const now = Date.now();
+    if (now - this._lastBroadcastMs < 200) return;
+    this._lastBroadcastMs = now;
+    this._broadcastStateImmediate();
+  }
+
+  _broadcastStateImmediate() {
+    this._lastBroadcastMs = Date.now();
+    this.getFullDashboardState({ logLimit: 80 })
+      .then((snapshot) => {
+        chrome.runtime
+          .sendMessage({
+            type: 'STATE_BROADCAST',
+            payload: snapshot,
+          })
+          .catch(() => {});
+      })
+      .catch(() => {});
+  }
+}

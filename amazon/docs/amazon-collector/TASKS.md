@@ -1,0 +1,26 @@
+# Danh sách Công việc Hoàn thiện Amazon Collector V1 (`TASKS.md`)
+
+- [x] **T1 — Nghiên cứu mã nguồn `accnet/merch-research`**:
+  - Đọc và đối chiếu `apps/shared/contracts.py`, `crawl_profiles.py`, `parser.py`, `detail_parser.py`, `crawl_details.py`, `crawl_50_pages.py`, `ingest_worker`, `best_sellers` (`service.py`, `store.py`, `merch_bsr.py`, `surge_builder.py`, `daily_signals.py`, `new_top.py`), `sales_estimator.py`, PostgreSQL migrations (`001`..`134`) và ClickHouse migrations (`001`..`134` / `001`..`003`).
+- [x] **T2 — Thiết lập Data Contract & Mapping chuẩn**:
+  - Soạn thảo `docs/amazon-collector/DATA-CONTRACT.md`.
+  - Soạn thảo `docs/amazon-collector/DATA-MAPPING.md`.
+  - Định nghĩa JSON Schema `docs/amazon-collector/schemas/amazon-best-sale-export.v1.schema.json`.
+- [x] **T3 — Refactor Listing Parser & Detail Parser theo Contract**:
+  - Cập nhật `listing-parser.js` trả đúng trường `ProductPayload` (`bought_past_month` kiểu integer, phantom rating guard, `img[alt]` fallback, đọc `zipcode` từ `#glow-ingress-line2`, suy luận `crawl_profile_key`); loại bỏ `brand`, `price`, `currency`, `searchKeyword`, `listingCategory`.
+  - Cập nhật `detail-parser.js` cài đặt chính xác thuật toán `image_url` vs `artwork_url` (`.png` gốc trên `m.media-amazon.com/images/I/`, từ chối `.jpg` mockup và URL resize), `date_first_available` (`YYYY-MM-DD`), `bsr_rank`, `bsr_category`, `sub_bsrs`, `rating`, `review_count`, `confirmed_asin`; loại bỏ `parent_asin`, `brand`, `product_type`, `category_hierarchy`, `hi_res_image_urls`.
+- [x] **T4 — Refactor Data Models, IndexedDB & Quy tắc Cập nhật Phiên**:
+  - Cập nhật `constants.js`, `models.js`, `db.js` (`DB_VERSION = 2`), `job-controller.js` tách biệt dữ liệu contract theo phiên (`page_messages`, `session_details`, `products`) với dữ liệu vận hành (`collection_jobs`, `task_queue`, `request_logs`, `benchmark_results`, `extension_settings`).
+  - Đảm bảo chỉ đưa ASIN của phiên hiện tại vào `task_queue`, chống fetch trùng trong phiên, bảo toàn `date_first_available` write-once và lưu đủ listing appearances trên từng trang.
+- [x] **T5 — Cập nhật Exporters & Giao diện Side Panel V1**:
+  - Cập nhật `exporters.js` xuất Normalized Export Package JSON (`manifest` + `completeness` + `page_messages` + `detail_records`) và Best Sellers Snapshot CSV tương thích `BestSellerService`.
+  - Cập nhật `sidepanel.html` & `sidepanel.js`: bỏ công tắc tắt trường bắt buộc (`Collect BSR`, `Collect Hi-Res Images`), thêm cấu hình `Crawl Profile` & `US Zipcode`, hiển thị `BSR Coverage` / `Artwork (.png) Coverage` / `DFA Coverage`.
+- [x] **T6 — Sinh Sample Export Packages & Kiểm thử Xác thực Contract**:
+  - Tạo sample packages hợp lệ & partial/blocked tại `docs/amazon-collector/samples/`.
+  - Xây dựng `tests/test_data_contract_validation.py` và cập nhật bộ regression tests (`test_js_unit_and_integration.py`, `test_extension_e2e.py`).
+- [x] **T7 — Chạy Kiểm thử Hồi quy & Cập nhật Benchmark V1**:
+  - Chạy toàn bộ `pytest` đạt **15/15 passed (100%)**.
+  - Chạy `scripts/run_benchmarks.py` đo lại toàn bộ thông số V1 và cập nhật `docs/amazon-collector/benchmark-report.md` + `docs/amazon-collector/README.md`.
+- [x] **T8 — Viết Integration Guide & Báo cáo Trường Giữ lại / Loại bỏ**:
+  - Soạn thảo `docs/amazon-collector/INTEGRATION-GUIDE.md` hướng dẫn mapping vào `merch-research`.
+  - Soạn thảo `docs/amazon-collector/FIELD-RETENTION-REPORT.md` giải trình chi tiết từng trường giữ lại, loại bỏ và trường do backend tính toán.

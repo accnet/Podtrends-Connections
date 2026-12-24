@@ -405,6 +405,9 @@ function renderPreset() {
   const preset = selectedPreset();
   for (const id of PRESET_LOCKED_CONTROLS) {
     els[id].disabled = Boolean(preset);
+    // The preset decides these values, so the manual ones are not shown next to it.
+    const holder = els[id].closest('.fly-field, .fly-switch');
+    if (holder) holder.style.display = preset ? 'none' : '';
   }
   if (!preset) {
     els.presetSummary.style.display = 'none';

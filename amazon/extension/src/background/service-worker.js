@@ -9,6 +9,8 @@ import { getJob, getPageMessagesByJob, getSessionDetailsByJob } from '../shared/
 import { saveSyncSettings } from '../shared/sync-store.js';
 
 const controller = new JobController();
+/** Changes at every start of the worker; shows (and lets tests check) that a restarted worker took over. */
+const WORKER_STARTED_AT = new Date().toISOString();
 
 function broadcastSyncState() {
   chrome.runtime.sendMessage({ type: 'SYNC_STATE_CHANGED' }).catch(() => {});
@@ -105,7 +107,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
 
         case 'SYNC_GET_STATE': {
-          sendResponse({ ok: true, view: await readSyncView({ running: Boolean(syncClient.running) }) });
+          const view = await readSyncView({ running: Boolean(syncClient.running) });
+          sendResponse({ ok: true, view: { ...view, worker_started_at: WORKER_STARTED_AT } });
           return;
         }
 

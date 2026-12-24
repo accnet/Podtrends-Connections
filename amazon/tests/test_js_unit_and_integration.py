@@ -1,6 +1,6 @@
 """
 Comprehensive V1 Data-Contract-First Unit & Integration Tests executing real ES Modules
-inside headless Chromium (DOMParser + IndexedDB DB_VERSION=2 + Parsers + Session Update Rules +
+inside headless Chromium (DOMParser + IndexedDB DB_VERSION=3 + Parsers + Session Update Rules +
 Dynamic Worker Pool + Normalized Exporters).
 """
 
@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import pytest
 from playwright.sync_api import Page, sync_playwright
+
+from tests.conftest import NO_REAL_AMAZON
 
 
 EXPECTED_PRODUCT_PAYLOAD_KEYS = {
@@ -45,7 +47,7 @@ FORBIDDEN_REMOVED_KEYS = {
 @pytest.fixture(scope="module")
 def unit_page(esm_static_server_url: str):
     pw = sync_playwright().start()
-    browser = pw.chromium.launch(headless=True)
+    browser = pw.chromium.launch(headless=True, args=[NO_REAL_AMAZON])
     page = browser.new_page()
     page.goto(f"{esm_static_server_url}/extension/src/offscreen/offscreen.html")
     yield page, esm_static_server_url

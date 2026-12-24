@@ -118,6 +118,8 @@ def _fresh(panel: Page) -> None:
 
 
 def _run_preset(panel: Page, kind: str) -> dict:
+    preset = _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["presets"][kind]
+    assert preset["source_url"].startswith("http://127.0.0.1:"), "tests must never run a preset against amazon.com"
     resp = _rpc(panel, {"type": "SW_START_PRESET", "kind": kind, "settings": {"concurrentWorkers": 4}})
     assert resp["ok"] is True, resp
     done = _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})
@@ -270,4 +272,281 @@ def test_presets_from_hello_batches_within_limits_and_manual_sync(
     refreshed = _rpc(panel, {"type": "SYNC_REFRESH_SESSION", "jobId": job["jobId"]})
     assert refreshed["session"]["snapshot"]["eligible"] is True
     assert [r for r in _fake(fake_url)["requests"] if r["kind"] == "get"]
+    panel.close()
+
+
+def test_retry_same_bytes_session_expired_and_incomplete(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    _configure(
+        mock_url,
+        fake_url,
+        fail={"batch:1": [503, 503]},
+        expire_session_once=True,
+        forget_batches_once=[0],
+    )
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+    _connect(panel, fake_url)
+    state = _run_preset(panel, "new_arrivals_90d")
+    assert state["job"]["kind"] == "new_arrivals_90d"
+    assert state["metrics"]["uniqueAsins"] == 12
+
+    _rpc(panel, {"type": "SYNC_NOW"})
+    view = _rpc(panel, {"type": "SYNC_WAIT_IDLE"})["view"]
+    assert view["sessions"][0]["status"] == "finalized", view["sessions"][0]
+
+    fake = _fake(fake_url)
+    (session,) = fake["sessions"].values()
+    assert session["body"]["kind"] == "new_arrivals_90d"
+    assert session["body"]["crawl_profile_key"] == "best_sellers"
+    # 410 session_expired: registered again, then the same batch was sent again.
+    assert session["registrations"] >= 2
+    # 503 twice on seq 1, then imported: three attempts with the very same bytes.
+    assert len(session["attempts"]["1"]) == 3 and len(set(session["attempts"]["1"])) == 1
+    # Seq 0: 410, imported, then asked for again by 409 incomplete. Always the same bytes.
+    assert len(session["attempts"]["0"]) == 3 and len(set(session["attempts"]["0"])) == 1
+    finals = [r for r in fake["requests"] if r["kind"] == "finalize"]
+    assert len(finals) == 2
+    assert finals[-1]["body"]["expected"]["details"] == 12
+    assert finals[-1]["body"]["expected"]["items"] == 16
+
+    (entry,) = _outbox(panel)
+    by_seq = {b["seq"]: b for b in entry["batches"]}
+    assert by_seq[0]["sha256"] == session["attempts"]["0"][0]
+    assert by_seq[1]["sha256"] == session["attempts"]["1"][0]
+    assert by_seq[1]["attempts"] == 3
+    assert all(b["status"] == "confirmed" for b in entry["batches"])
+    panel.close()
+
+
+def test_outbox_survives_service_worker_restart(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    # Four 503s on batch 1: the old worker sees some of them, the new one the rest (fewer than 5 in a row in all).
+    _configure(mock_url, fake_url, fail={"batch:1": [503] * 4})
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+    _connect(panel, fake_url)
+    _run_preset(panel, "best_sellers_main")
+
+    _rpc(panel, {"type": "SYNC_NOW"})
+    _wait(
+        lambda: len(next(iter(_fake(fake_url)["sessions"].values()), {}).get("attempts", {}).get("1", [])) >= 2,
+        what="batch 1 being retried",
+    )
+    before = {b["seq"]: b for b in _outbox(panel)[0]["batches"]}
+    assert before[0]["status"] == "confirmed" and before[1]["status"] == "stored"
+
+    # Stop the service worker in the middle of the retries, like the browser does.
+    first_start = _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["worker_started_at"]
+    time.sleep(0.01)
+    cdp = context.new_cdp_session(panel)
+    workers = [t for t in cdp.send("Target.getTargets")["targetInfos"] if t["type"] == "service_worker" and ext_id in t["url"]]
+    assert workers
+    for t in workers:
+        cdp.send("Target.closeTarget", {"targetId": t["targetId"]})
+    sends_before_restart = len(next(iter(_fake(fake_url)["sessions"].values()))["attempts"]["0"])
+
+    # Any event starts a new worker; at its start it continues the stored sync.
+    cdp.detach()
+    restarted = _wait(lambda: (_rpc(panel, {"type": "SYNC_GET_STATE"}) or {}).get("view"), what="new service worker")
+    assert restarted["worker_started_at"] > first_start
+    _wait(lambda: [r for r in _fake(fake_url)["requests"] if r["kind"] == "finalize"], timeout=30, what="finalize after restart")
+
+    (session,) = _fake(fake_url)["sessions"].values()
+    assert session["status"] == "finalized"
+    # Batch 0 was confirmed before the restart and is not sent again; batch 1 went out with the stored bytes.
+    assert len(session["attempts"]["0"]) == sends_before_restart == 1
+    assert set(session["attempts"]["1"]) == {before[1]["sha256"]}
+    after = _outbox(panel)[0]
+    assert after["session"]["status"] == "finalized"
+    assert {b["seq"]: b["sha256"] for b in after["batches"]} == {s: b["sha256"] for s, b in before.items()}
+    panel.close()
+
+
+def test_automatic_sync_only_when_allowed_and_switched_on(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    _configure(mock_url, fake_url)
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+    _connect(panel, fake_url)
+
+    # Switched on here, but the server does not allow it: the run ends and nothing is sent.
+    panel.check("#toggleAutoSync")
+    _wait(lambda: _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["automatic"] is True, what="switch saved")
+    _run_preset(panel, "new_arrivals_90d")
+    time.sleep(1.5)
+    assert not [r for r in _fake(fake_url)["requests"] if r["kind"] in ("session", "batch")]
+
+    # The server allows it and the last hello says so: the next run is sent by itself.
+    httpx.post(f"{fake_url}/api/fake/config", json={"sync": {"manual": True, "automatic": True}})
+    _connect(panel, fake_url)
+    assert "automatic on" in (panel.text_content("#connectionResult") or "")
+    state = _run_preset(panel, "new_arrivals_90d")
+    job_id = state["job"]["jobId"]
+    _wait(lambda: [r for r in _fake(fake_url)["requests"] if r["kind"] == "finalize"], what="automatic finalize")
+    sessions = [s for s in _fake(fake_url)["sessions"].values() if s["body"]["crawl_job_id"] == job_id]
+    assert len(sessions) == 1
+    assert sessions[0]["body"]["trigger"] == "automatic"
+    assert sessions[0]["status"] == "finalized"
+    # The earlier run that ended while automatic sync was refused stays local until a person sends it.
+    view = _rpc(panel, {"type": "SYNC_WAIT_IDLE"})["view"]
+    statuses = {row["job_id"]: row["status"] for row in view["sessions"]}
+    assert statuses[job_id] == "finalized"
+    assert sorted(statuses.values()) == ["finalized", "pending"]
+    panel.close()
+
+
+def test_conflict_update_required_zip_warning_and_clear_guard(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    presets = _configure(mock_url, fake_url, minimum_extension_version="9.0.0")
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+
+    # 426 extension_outdated: shown by its error code, as "update required".
+    if not panel.is_visible("#inputBaseUrl"):
+        panel.locator("#connectionDetails summary").click()
+    panel.fill("#inputBaseUrl", fake_url)
+    panel.fill("#inputToken", TOKEN)
+    panel.click("#btnTestConnection")
+    _wait(lambda: panel.get_attribute("#connectionResult", "data-state") == "error", what="connection error")
+    assert panel.get_attribute("#connectionResult", "data-error-code") == "extension_outdated"
+    assert "Update required" in (panel.text_content("#connectionResult") or "")
+
+    httpx.post(f"{fake_url}/api/fake/config", json={"minimum_extension_version": "1.1.0", "seed_batches": {"0": "0" * 64}})
+    panel.click("#btnTestConnection")
+    _wait(lambda: panel.get_attribute("#connectionResult", "data-state") == "ok", what="connection ok")
+
+    _run_preset(panel, "new_arrivals_90d")
+    _rpc(panel, {"type": "SYNC_NOW"})
+    view = _rpc(panel, {"type": "SYNC_WAIT_IDLE"})["view"]
+    row = view["sessions"][0]
+    assert row["status"] == "blocked"
+    assert row["problem"]["code"] == "batch_conflict"
+    assert row["problem"]["details"]["seq"] == 0
+    _wait(lambda: panel.locator('#syncSessions [data-role="problem"][data-code="batch_conflict"]').count() == 1, what="conflict shown")
+    assert not [r for r in _fake(fake_url)["requests"] if r["kind"] == "finalize"]
+
+    # Clear Session keeps an unsent preset run unless the person insists.
+    refused = _rpc(panel, {"type": "SW_CLEAR_SESSION"})
+    assert refused["ok"] is False and refused["code"] == "unsent_runs"
+    assert _rpc(panel, {"type": "SW_CLEAR_SESSION", "force": True})["ok"] is True
+
+    # ZIP check before Start: the open Amazon page shows 93210, this preset needs 10001.
+    httpx.post(f"{fake_url}/api/fake/config", json={"presets": {**presets, "best_sellers_main": {**presets["best_sellers_main"], "zipcode": "10001"}}})
+    _connect(panel, fake_url)
+    page = context.new_page()
+    page.goto(f"{mock_url}/s?k=zip+check&page=1")
+    panel.bring_to_front()
+    panel.select_option("#selectPreset", "best_sellers_main")
+    _wait(lambda: "93210" in (panel.text_content("#zipWarning") or ""), what="zip warning")
+    assert "10001" in (panel.text_content("#zipWarning") or "")
+    panel.click("#btnStart")
+    _wait(lambda: (panel.text_content("#btnStart") or "").strip() == "Start anyway", what="confirmation asked")
+    assert _rpc(panel, {"type": "SW_GET_STATE", "logLimit": 0})["job"] is None
+    panel.select_option("#selectPreset", "manual")
+    page.close()
+    panel.close()
+
+
+def test_paginated_preset_run_resumes_after_worker_restart(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    """A worker that stops after page 1 of an auto-paginated run continues with page 2 when it starts again."""
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    presets = _configure(mock_url, fake_url)
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+    _connect(panel, fake_url)  # the presets of hello point at the mock server
+    _run_preset(panel, "best_sellers_main")
+    next_url = f"{mock_url}/s?k=preset+main&s=exact-aware-popularity-rank&page=2"
+
+    result = panel.evaluate(
+        """async (nextUrl) => {
+          const db = await import('/src/shared/db.js');
+          const job = await db.getLatestJob();
+          const pages = await db.getPageMessagesByJob(job.jobId);
+          const idb = await db.openDatabase();
+          const tx = idb.transaction(['page_messages'], 'readwrite');
+          for (const pm of pages.filter((p) => p.page_number > 1)) tx.objectStore('page_messages').delete(pm.page_message_key);
+          await new Promise((ok) => { tx.oncomplete = ok; });
+          // As the worker left it right after page 1.
+          Object.assign(job, {
+            status: 'running', isFinished: false, paginationComplete: false, pagesCollected: 1,
+            totalListings: pages[0].items.length, currentPage: 1, nextPageUrl: nextUrl, stopReason: null,
+            endedAt: null, endedAtMs: null, pageSignatures: job.pageSignatures.slice(0, 1),
+          });
+          await db.saveJob(job);
+
+          const { JobController } = await import('/src/background/job-controller.js');
+          const restarted = new JobController();
+          await restarted.init();
+          await restarted.waitForCurrentJobCompletion(30000);
+          const after = await db.getPageMessagesByJob(job.jobId);
+          const state = await restarted.getFullDashboardState({ logLimit: 50 });
+          return { pages: after.map((p) => p.page_number), job: state.job, logs: state.logs.map((l) => l.result) };
+        }""",
+        next_url,
+    )
+    assert result["pages"] == [1, 2, 3]
+    assert result["job"]["status"] == "completed"
+    assert result["job"]["pagesCollected"] == 3
+    assert result["job"]["kind"] == "best_sellers_main"
+    assert any("Resumed pagination" in (line or "") for line in result["logs"])
+    assert presets["best_sellers_main"]["page_end"] == 3
+    panel.close()
+
+
+def test_sync_now_during_a_run_sends_progress_and_finalizes_only_after_the_end(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    _configure(mock_url, fake_url)
+    # Slow details so the run is still going when Sync now is pressed.
+    httpx.post(f"{mock_url}/api/mock/config", json={"detail_delay_min_ms": 250, "detail_delay_max_ms": 300})
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+    _connect(panel, fake_url)
+    assert _rpc(panel, {"type": "SW_START_PRESET", "kind": "best_sellers_main", "settings": {"concurrentWorkers": 1}})["ok"]
+    _wait(lambda: (_rpc(panel, {"type": "SW_GET_STATE", "logLimit": 0})["metrics"].get("completedTasks") or 0) >= 3, what="some details")
+
+    _rpc(panel, {"type": "SYNC_NOW"})
+    view = _rpc(panel, {"type": "SYNC_WAIT_IDLE"})["view"]
+    assert view["sessions"][0]["status"] == "partial"
+    fake = _fake(fake_url)
+    (session,) = fake["sessions"].values()
+    assert session["body"]["collection_status"] == "running" and session["body"]["finished_at"] is None
+    assert not [r for r in fake["requests"] if r["kind"] == "finalize"]
+    first_batches = {k: v["sha256"] for k, v in session["batches"].items()}
+    assert first_batches
+
+    done = _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})
+    assert done["state"]["job"]["status"] == "completed"
+    _rpc(panel, {"type": "SYNC_NOW"})
+    view = _rpc(panel, {"type": "SYNC_WAIT_IDLE"})["view"]
+    assert view["sessions"][0]["status"] == "finalized"
+
+    fake = _fake(fake_url)
+    (session,) = fake["sessions"].values()
+    assert session["body"]["collection_status"] == "completed" and session["body"]["finished_at"]
+    # What went out during the run was not sent again; only new pages and details followed.
+    for seq, sha in first_batches.items():
+        assert session["attempts"][seq] == [sha]
+    fin = [r for r in fake["requests"] if r["kind"] == "finalize"]
+    assert len(fin) == 1
+    assert fin[0]["body"]["expected"]["details"] == 18
+    assert fin[0]["body"]["expected"]["pages"] >= 3
     panel.close()

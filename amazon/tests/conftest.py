@@ -25,6 +25,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 EXTENSION_DIR = ROOT_DIR / "extension"
 
 
+# Tests never reach the real Amazon: any amazon.com name resolves to nothing inside the test browsers.
+NO_REAL_AMAZON = "--host-resolver-rules=MAP amazon.com ~NOTFOUND, MAP *.amazon.com ~NOTFOUND"
+
+
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -132,6 +136,7 @@ def mv3_extension_context() -> Generator[tuple[BrowserContext, str], None, None]
                 f"--load-extension={ext_path}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                NO_REAL_AMAZON,
             ],
         )
 

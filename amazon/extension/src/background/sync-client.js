@@ -239,14 +239,14 @@ export class CollectorSyncClient {
       const hello = await this.retrying(job, () => this.hello(target));
       this.checkAllowed(hello, job.trigger);
       const context = { ...target, hello, job };
-      // Asked again after every session, so a run that ends meanwhile is sent too.
+      // Asked again after every session, so a run that ends meanwhile is sent (and finalized) too.
       const tried = new Set();
       for (;;) {
-        const next = (await this.candidates(job)).find((r) => !tried.has(r.job_id));
+        const next = (await this.candidates(job)).find((c) => !tried.has(c.key));
         if (!next) break;
-        tried.add(next.job_id);
-        await this.patchJob(job, { current_job_id: next.job_id });
-        await this.syncSession(context, next);
+        tried.add(next.key);
+        await this.patchJob(job, { current_job_id: next.record.job_id });
+        await this.syncSession(context, next.record);
         this.notify();
       }
       await this.finishJob(null);
@@ -276,11 +276,10 @@ export class CollectorSyncClient {
     for (const record of await listOutboxSessions()) {
       if (DONE_STATUSES.includes(record.status) || record.status === OUTBOX_STATUS.BLOCKED) continue;
       if (job.job_ids && !job.job_ids.includes(record.job_id)) continue;
-      if (job.trigger === 'automatic') {
-        const local = await this.data.getJob(record.job_id);
-        if (!local?.isFinished) continue;
-      }
-      out.push(record);
+      const ended = Boolean((await this.data.getJob(record.job_id))?.isFinished);
+      if (job.trigger === 'automatic' && !ended) continue;
+      // A session is tried once while its run goes on and once more after the run ended.
+      out.push({ record, key: `${record.job_id}:${ended}` });
     }
     // Oldest first.
     return out.reverse();
@@ -422,10 +421,13 @@ export class CollectorSyncClient {
       const batch = (await getOutboxBatches(jobId)).find((b) => b.status === BATCH_STATUS.STORED);
       if (!batch) return 'open';
       try {
-        batch.attempts = (batch.attempts || 0) + 1;
-        await saveOutboxBatch(batch);
-        const answer = await this.call(context, 'PUT', `${pathOf(record.session_id)}/batches/${batch.seq}`, batch.body, {
-          'X-Content-SHA256': batch.sha256,
+        // Every request counts, retries included; the body is always the stored text.
+        const answer = await this.retrying(context.job, async () => {
+          batch.attempts = (batch.attempts || 0) + 1;
+          await saveOutboxBatch(batch);
+          return this.request(context, 'PUT', `${pathOf(record.session_id)}/batches/${batch.seq}`, batch.body, {
+            'X-Content-SHA256': batch.sha256,
+          });
         });
         if (!confirmsBatch(answer, batch.sha256)) {
           throw new SyncError('batch_not_confirmed', 'The server did not confirm this batch');

@@ -1,6 +1,6 @@
 # Amazon Collector V1 — Chrome Manifest V3 (Data Contract First)
 
-**Amazon Collector V1** (`v1.0.0`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+**Amazon Collector** (`v1.1.0`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 Extension chỉ thu thập đúng các trường dữ liệu được backend Best Sale sử dụng (`ProductPayload`, `PageMessage`, `detail_records`, `SnapshotCompleteness`), không thu thập dữ liệu dư thừa, không tính toán trước các chỉ số thuộc trách nhiệm backend (`Merch BSR`, `Rank Surge`, `Sales Estimate`, `Daily Signals`), và tách biệt hoàn toàn metadata vận hành/logs/benchmark khỏi gói dữ liệu sản phẩm xuất sang backend.
 
@@ -27,15 +27,19 @@ Extension được viết bằng **Native ES Modules** chuẩn Manifest V3, khô
 amazon/
 ├── README.md                                       # Tổng quan & Quickstart thư mục amazon/
 ├── .gitignore
-├── extension/                                      # Thư mục cài đặt trực tiếp qua Load Unpacked (v1.0.0)
+├── extension/                                      # Thư mục cài đặt trực tiếp qua Load Unpacked (v1.1.0)
 │   ├── manifest.json                               # Chrome Manifest V3
 │   ├── icons/                                      # Icon 16 / 32 / 48 / 128 px
 │   └── src/
 │       ├── shared/
-│       │   ├── constants.js                        # Contract ID, DB_VERSION=2, Crawl Profiles, Status Enums
+│       │   ├── constants.js                        # Contract ID, DB_VERSION=3, Crawl Profiles, Status Enums
 │       │   ├── models.js                           # Chuẩn hóa ProductPayload, PageMessage, Session Detail Merge
-│       │   ├── db.js                               # IndexedDB: 3 Contract Stores tách biệt 5 Operational Stores
+│       │   ├── db.js                               # IndexedDB: 3 Contract Stores, 5 Operational Stores, 2 Sync Outbox Stores
 │       │   ├── metrics.js                          # P50/P95/P99 latency, RPS, BSR/Artwork/DFA Coverage
+│       │   ├── presets.js                          # Preset MAIN / New Arrivals 90D, giới hạn worker & pause theo host
+│       │   ├── sync-contract.js                    # Sync API Merch Research: địa chỉ, cấu hình, cắt batch, SHA-256, lỗi
+│       │   ├── outbox.js                           # Outbox IndexedDB (sync_sessions, sync_batches)
+│       │   ├── sync-store.js                       # chrome.storage.local: địa chỉ, token, collector_id, hello
 │       │   ├── exporters.js                        # Xuất Normalized Package JSON, Snapshot CSV & Benchmark MD
 │       │   └── parsers/
 │       │       ├── access-detector.js              # Phát hiện CAPTCHA, HTTP 429/403/503, Robot Check
@@ -44,6 +48,8 @@ amazon/
 │       ├── background/
 │       │   ├── service-worker.js                   # Entrypoint MV3 Service Worker & RPC Router
 │       │   ├── job-controller.js                   # Điều phối Session Queue, Auto Pagination, Crash Recovery
+│       │   ├── sync-client.js                      # hello → session → batches → finalize, retry, resume
+│       │   ├── sync-view.js                        # Trạng thái sync cho Side Panel (không bao giờ trả token)
 │       │   ├── worker-pool.js                      # Worker Pool bất đồng bộ (1–50 workers, runtime scaling, backpressure)
 │       │   └── fetch-strategies.js                 # SW Fetch + Offscreen, Offscreen Direct, Background Tab
 │       ├── offscreen/
@@ -54,10 +60,12 @@ amazon/
 │       └── sidepanel/
 │           ├── flyui-lite.css                      # Hệ thống giao diện nhỏ gọn FlyUI Lite
 │           ├── sidepanel.html                      # Giao diện Contract-Locked Best Sale Side Panel
-│           └── sidepanel.js                        # Bộ điều khiển Side Panel thời gian thực
+│           ├── sidepanel.js                        # Bộ điều khiển Side Panel thời gian thực + preset
+│           └── sync-panel.js                       # Kết nối Merch Research, Sync now, kết quả snapshot
 ├── mock_server/
 │   ├── fixtures_gen.py                             # Sinh HTML đa layout (Merch _CLa .png, .jpg mockup, zipcode, phantom rating)
-│   └── server.py                                   # FastAPI/Uvicorn Mock Amazon US Server phục vụ test & benchmark
+│   ├── server.py                                   # FastAPI/Uvicorn Mock Amazon US Server phục vụ test & benchmark
+│   └── fake_collector.py                           # Fake Merch Research Collector Sync API (Amazon) cho test sync
 ├── tests/
 │   ├── fixtures/                                   # HTML fixtures tĩnh đa cấu trúc
 │   ├── test_data_contract_validation.py            # Kiểm thử JSON Schema, Invariants & tương thích trực tiếp merch-research
@@ -89,7 +97,7 @@ amazon/
 
 1. Mở trang **Amazon US Best Sale** (`s=exact-aware-popularity-rank`, `s=date-desc-rank` hoặc `/gp/bestsellers/...`) và đảm bảo địa chỉ giao hàng trên Amazon đang đặt tại US (extension tự động đọc mã ZIP từ `#glow-ingress-line2` nếu hiển thị trên header).
 2. Mở **Side Panel** của **Amazon Collector V1**:
-   - **Concurrent Workers (`1–50`)**: Mặc định `2` cho phiên duyệt thực tế; có thể thay đổi trực tiếp khi đang thu thập. Các mức `10–50` dành riêng cho Mock Server / môi trường benchmark được cấp phép.
+   - **Concurrent Workers**: Mặc định `2`. Trên amazon.com tối đa `4` worker và mỗi worker nghỉ ngẫu nhiên 0,8–1,6 s trước mỗi request (trừ request đầu); `1–50` chỉ dành cho Mock Server (127.0.0.1/localhost). Thanh trượt hiển thị đúng giới hạn của host.
    - **Crawl Profile**: `Auto (Infer URL)` tự động suy luận `best_sellers` / `newest_products` theo đúng `apps/shared/crawl_profiles.py`, hoặc chọn tường minh `best_sellers_main` cho luồng quét Best Sellers chính.
    - **US Zipcode**: Mặc định `93210` (tự động cập nhật nếu DOM Amazon hiển thị mã ZIP giao hàng).
    - **Collection Mode**: `Pipeline Mode` (chuyển trang song song hàng đợi với backpressure) hoặc `Sequential Mode`.
@@ -101,12 +109,21 @@ amazon/
 
 ---
 
-## 4. Chạy Kiểm thử Xác thực Contract, Regression Tests và Benchmark
+## 4. Preset và đồng bộ Merch Research (1.1.0)
+
+1. **Preset**: chọn *Best Sellers MAIN* (trang 1–200) hoặc *New Arrivals 90D* (trang 1–40) trong thẻ *Run*. Giá trị lấy từ `hello.amazon.presets`; khi chưa kết nối được server thì dùng bản sao tích hợp sẵn (bằng giá trị trong integration guide). Run preset tự mở URL preset trong một tab nền riêng, tự phân trang, mỗi ASIN chỉ lấy detail một lần. Nếu ZIP giao hàng trên trang Amazon khác ZIP của preset, Start hiện cảnh báo và cần bấm lần hai (*Start anyway*).
+2. **Kết nối**: mở *Merch Research connection*, dán cấu hình (*Paste configuration*) hoặc nhập địa chỉ + token, bấm *Test connection* (gọi `hello`, xin quyền truy cập đúng host đó). Token chỉ lưu trong `chrome.storage.local`.
+3. **Sync**: *Sync now* gửi phần đã thu thập; finalize chỉ khi run đã kết thúc. Batch được lưu nguyên byte + SHA-256 trong outbox IndexedDB và gửi lại y nguyên cho tới khi server xác nhận; service worker khởi động lại sẽ tiếp tục. Sau finalize, Side Panel hiển thị kết quả snapshot của server (`eligible`, `reasons`, `business_day`, `primary`, `detail_coverage`), nút *Refresh* đọc lại. Tự động sync sau run mặc định tắt, chỉ chạy khi bật công tắc và `hello` gần nhất trả `sync.automatic: true`.
+4. Chỉ run preset được sync; run thủ công chỉ xuất file.
+
+---
+
+## 5. Chạy Kiểm thử Xác thực Contract, Regression Tests và Benchmark
 
 ```powershell
 # 1. Sinh lại HTML fixtures tĩnh và chạy toàn bộ bộ kiểm thử (Contract + Unit/Integration + MV3 E2E)
 python tests/generate_static_fixtures.py
-python -m pytest -v
+python -m pytest -p no:cacheprovider -q
 
 # 2. Chạy toàn bộ hệ thống Benchmark hiệu năng (1–50 workers, Sequential vs Pipeline, Strategies)
 python scripts/run_benchmarks.py

@@ -482,6 +482,8 @@ export class JobController {
           }
         : null,
       nextPageUrl: null,
+      // A preset run reads in a tab the extension opened; it is closed when the run ends.
+      ownsTab: Boolean(preset),
       status: JOB_STATUS.RUNNING,
       isFinished: false,
       paginationComplete: false,
@@ -560,6 +562,7 @@ export class JobController {
     }
     const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
     this.job.tabId = tab.id;
+    this.job.ownsTab = true;
     await saveJob(this.job);
     return tab.id;
   }
@@ -881,6 +884,9 @@ export class JobController {
 
     await saveJob(this.job);
     this._stopKeepaliveAlarm();
+    if (this.job.ownsTab && this.job.tabId) {
+      chrome.tabs.remove(this.job.tabId).catch(() => {});
+    }
 
     await addRequestLog({
       jobId: this.job.jobId,

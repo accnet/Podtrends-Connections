@@ -363,6 +363,8 @@ def main() -> None:
             "--enable-precise-memory-info",
             "--no-first-run",
             "--no-default-browser-check",
+            # Benchmarks run against the mock server only; amazon.com resolves to nothing.
+            "--host-resolver-rules=MAP amazon.com ~NOTFOUND, MAP *.amazon.com ~NOTFOUND",
         ],
     )
 

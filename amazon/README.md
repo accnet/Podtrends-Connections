@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.0.0`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.1.0`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -17,7 +17,7 @@ Chrome Manifest V3 Extension (`v1.0.0`) built under a strict **Data Contract Fir
 
 ## Directory Layout
 
-- `extension/` — Chrome Manifest V3 unpacked extension (Native ES Modules, Service Worker, Offscreen `DOMParser`, IndexedDB `DB_VERSION = 2`, Contract-Locked FlyUI Side Panel).
+- `extension/` — Chrome Manifest V3 unpacked extension (Native ES Modules, Service Worker, Offscreen `DOMParser`, IndexedDB `DB_VERSION = 3` with the sync outbox, Contract-Locked FlyUI Side Panel).
 - `docs/amazon-collector/` — Complete V1 specification, contract mapping, schema, samples, integration guide, and benchmark reports:
   - [`DATA-CONTRACT.md`](docs/amazon-collector/DATA-CONTRACT.md) — V1 Data Contract specification (`SessionManifest`, `SnapshotCompleteness`, `PageMessage`, `ProductPayload`, `ProductDetailRecord`).
   - [`DATA-MAPPING.md`](docs/amazon-collector/DATA-MAPPING.md) — Field-by-field mapping to `merch-research` PostgreSQL, ClickHouse, Redis Stream, and `BestSellerService`.
@@ -27,9 +27,19 @@ Chrome Manifest V3 Extension (`v1.0.0`) built under a strict **Data Contract Fir
   - [`samples/`](docs/amazon-collector/samples/) — Valid & partial/blocked sample export packages and Snapshot CSV.
   - [`benchmark-report.md`](docs/amazon-collector/benchmark-report.md) — Concurrency (`1–50` workers), mode (`Sequential` vs `Pipeline`), and strategy benchmark report.
   - [`PLAN.md`](docs/amazon-collector/PLAN.md) & [`TASKS.md`](docs/amazon-collector/TASKS.md) — V1 architecture plan and task checklist.
-- `mock_server/` — FastAPI/Uvicorn Mock Amazon US server for deterministic testing & concurrency benchmarking.
+- `mock_server/` — FastAPI/Uvicorn Mock Amazon US server (`server.py`) and a fake Merch Research Collector Sync API (`fake_collector.py`) for tests.
 - `tests/` — Data Contract validation tests, ES Module unit/integration tests, and real Chromium MV3 E2E tests.
 - `scripts/` — Icon generator and automated multi-suite benchmark harness.
+
+---
+
+## Presets, sync and rate limits (1.1.0)
+
+- **Presets.** The side panel offers *Best Sellers MAIN* (pages 1–200), *New Arrivals 90D* (pages 1–40) and *Manual*. Values come from `hello.amazon.presets` of Merch Research; built-in copies (equal to the integration guide) are used while the server cannot be reached. A preset run opens the preset URL in a background tab of its own, paginates `page_start..page_end`, raises its caps to ≥ 10,000 requests and ≥ 12,000 listings and fetches the detail of every unique ASIN once. Before Start it compares the delivery ZIP of the open Amazon page with the preset ZIP and asks for a second click when they differ (the server would not accept the run as the day's snapshot).
+- **Connection.** *Merch Research connection* in the side panel: *Paste configuration* (`{"type":"merch-research-collector","version":1,"platform":"amazon",...}`), or address + token, then *Test connection* (= `hello`; asks the browser for permission to that one host). The token stays in `chrome.storage.local`; a random `collector_id` is made once per installation.
+- **Sync.** Only preset runs are synced (`best_sellers_main` / `new_arrivals_90d`). *Sync now* sends what was collected so far; finalize follows once the run ended (completed, stopped, failed). Batches (`pages` + `details`, cut within `hello.limits`) are stored in the IndexedDB outbox with their exact bytes and SHA-256 and re-sent unchanged until confirmed; a restarted service worker continues from the outbox (`chrome.alarms` while work remains). 429/503/network: back-off with jitter, `Retry-After` honoured; 410: register again; 409 `incomplete`: the missing batches are sent again; `batch_conflict`, `count_mismatch`, `session_conflict`: the run is marked *Needs attention*; 401/403/426: sync stops and says why. After finalize the panel shows the server's verdict (`eligible`, `reasons`, `business_day`, `primary`, `detail_coverage`); *Refresh* reads it again. Automatic sync after a run is off by default and works only while the local switch is on and the last `hello` said `sync.automatic: true`.
+- **Rate limits.** amazon.com: at most 4 workers (default 2) and a random 0.8–1.6 s pause per worker before each request after its first (the page reader pauses the same way between pages); auto-pause on CAPTCHA/429/403/503 as before. 127.0.0.1/localhost (mock server): 1–50 workers, no pause. The worker slider shows the cap of the host.
+- **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---
 
@@ -38,10 +48,12 @@ Chrome Manifest V3 Extension (`v1.0.0`) built under a strict **Data Contract Fir
 From the `amazon/` directory:
 
 ```powershell
-# Generate static HTML fixtures & run full automated test suite (15 tests)
+# Generate static HTML fixtures & run full automated test suite (28 tests, mock servers only)
 python tests/generate_static_fixtures.py
-python -m pytest -v
+python -m pytest -p no:cacheprovider -q
 
 # Run full MV3 concurrency, mode & strategy benchmarks
 python scripts/run_benchmarks.py
 ```
+
+The test browsers resolve `amazon.com` to nothing (`--host-resolver-rules`), so no test can reach the real site.

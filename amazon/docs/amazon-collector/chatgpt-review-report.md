@@ -1,3 +1,5 @@
+> **Historical (V1 PoC, before 1.1.0).** Kept for reference only; current behaviour is in [README.md](README.md) and the Merch Research integration guide.
+
 # Báo cáo Tổng hợp Kiểm thử, Audit Log Thực tế & Benchmark — Amazon Collector (Dành cho Review Kiến trúc / ChatGPT)
 
 > **Mục đích tài liệu**: Tài liệu này tổng hợp toàn bộ kết quả triển khai PoC **Amazon Collector** (Chrome Manifest V3), kết quả **kiểm thử tự động (11/11 passed)**, kết quả **benchmark môi trường mô phỏng (1–50 workers)**, và đặc biệt là **kết quả audit 4 file log chạy thực tế trực tiếp trên Amazon US (976 lần xuất hiện / 813 unique POD ASINs trên 19 trang)** cùng các bản vá DOM thực tế đã áp dụng. Tài liệu được cấu trúc để có thể gửi trực tiếp cho ChatGPT / Tech Lead đánh giá trước khi bước sang giai đoạn tích hợp backend **PodTrends**.

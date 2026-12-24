@@ -14,7 +14,7 @@ import asyncio
 import random
 from typing import Any
 from fastapi import FastAPI, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from mock_server.fixtures_gen import (
     build_bestsellers_category_html,
@@ -43,8 +43,9 @@ class MockState:
 
         # Fault-injection controls
         self.rate_limit_after_n: int | None = None
-        self.rate_limit_mode: str = "429"  # "429" | "503" | "captcha_200" | "403"
+        self.rate_limit_mode: str = "429"  # "429" | "503" | "captcha_200" | "403" | "checkpoint"
         self.serp_captcha_on_page: int | None = None
+        self.serp_checkpoint_on_page: int | None = None  # redirect to /checkpoint/continue, as amazon.com does
         self.slow_asins: dict[str, float] = {}  # asin -> delay_ms
         self.transient_fail_remaining: dict[str, int] = {}  # asin -> remaining 502 count
         self.not_found_asins: set[str] = set()
@@ -102,6 +103,7 @@ async def api_config(payload: dict[str, Any]) -> JSONResponse:
         "rate_limit_after_n",
         "rate_limit_mode",
         "serp_captcha_on_page",
+        "serp_checkpoint_on_page",
     ):
         if key in payload:
             setattr(STATE, key, payload[key])
@@ -151,6 +153,10 @@ async def search_results(
         STATE.record_status(200)
         return HTMLResponse(build_captcha_html(), status_code=200)
 
+    if STATE.serp_checkpoint_on_page is not None and page >= STATE.serp_checkpoint_on_page:
+        STATE.record_status(302)
+        return RedirectResponse("/checkpoint/continue?token=v1.secret", status_code=302)
+
     html_doc = build_search_page_html(
         base_url=_base_url(request),
         keyword=k,
@@ -163,6 +169,12 @@ async def search_results(
     )
     STATE.record_status(200)
     return HTMLResponse(html_doc, status_code=200)
+
+
+@app.get("/checkpoint/continue", response_class=HTMLResponse)
+async def checkpoint() -> HTMLResponse:
+    """A CAPTCHA page with none of the texts or forms of the older one: only the address tells what it is."""
+    return HTMLResponse("<html><head><title>Amazon.com</title></head><body><button>Continue</button></body></html>")
 
 
 @app.get("/gp/bestsellers/fashion/{node_id}", response_class=HTMLResponse)
@@ -218,6 +230,9 @@ async def product_detail(request: Request, asin: str, ref_slug: str = "") -> HTM
             if mode == "503":
                 STATE.record_status(503)
                 return HTMLResponse(build_dog_503_html(), status_code=503)
+            if mode == "checkpoint":
+                STATE.record_status(302)
+                return RedirectResponse("/checkpoint/continue?token=v1.secret", status_code=302)
             STATE.record_status(200)
             return HTMLResponse(build_captcha_html(), status_code=200)
 

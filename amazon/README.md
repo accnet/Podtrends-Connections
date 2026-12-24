@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.1.0`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.1.1`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -38,7 +38,8 @@ Chrome Manifest V3 Extension (`v1.1.0`) built under a strict **Data Contract Fir
 - **Presets.** The side panel offers *Best Sellers MAIN* (pages 1–200), *New Arrivals 90D* (pages 1–40) and *Manual*. Values come from `hello.amazon.presets` of Merch Research; built-in copies (equal to the integration guide) are used while the server cannot be reached. A preset run opens the preset URL in a background tab of its own, paginates `page_start..page_end`, raises its caps to ≥ 10,000 requests and ≥ 12,000 listings and fetches the detail of every unique ASIN once. Before Start it compares the delivery ZIP of the open Amazon page with the preset ZIP and asks for a second click when they differ (the server would not accept the run as the day's snapshot).
 - **Connection.** *Merch Research connection* in the side panel: *Paste configuration* (`{"type":"merch-research-collector","version":1,"platform":"amazon",...}`), or address + token, then *Test connection* (= `hello`; asks the browser for permission to that one host). The token stays in `chrome.storage.local`; a random `collector_id` is made once per installation.
 - **Sync.** Only preset runs are synced (`best_sellers_main` / `new_arrivals_90d`). *Sync now* sends what was collected so far; finalize follows once the run ended (completed, stopped, failed). Batches (`pages` + `details`, cut within `hello.limits`) are stored in the IndexedDB outbox with their exact bytes and SHA-256 and re-sent unchanged until confirmed; a restarted service worker continues from the outbox (`chrome.alarms` while work remains). 429/503/network: back-off with jitter, `Retry-After` honoured; 410: register again; 409 `incomplete`: the missing batches are sent again; `batch_conflict`, `count_mismatch`, `session_conflict`: the run is marked *Needs attention*; 401/403/426: sync stops and says why. After finalize the panel shows the server's verdict (`eligible`, `reasons`, `business_day`, `primary`, `detail_coverage`); *Refresh* reads it again. Automatic sync after a run is off by default and works only while the local switch is on and the last `hello` said `sync.automatic: true`.
-- **Rate limits.** amazon.com: at most 4 workers (default 2) and a random 0.8–1.6 s pause per worker before each request after its first (the page reader pauses the same way between pages); auto-pause on CAPTCHA/429/403/503 as before. 127.0.0.1/localhost (mock server): 1–50 workers, no pause. The worker slider shows the cap of the host.
+- **Rate limits.** amazon.com: at most 4 workers (default 2) and a random 0.8–1.6 s pause per worker before each request after its first (the page reader pauses the same way between pages); auto-pause on CAPTCHA/429/403/503. 127.0.0.1/localhost (mock server): 1–50 workers, no pause. The worker slider shows the cap of the host.
+- **CAPTCHA (1.1.1).** A CAPTCHA form, a redirect to `/checkpoint/...`, or a page without products at another address pauses the list reader and every detail worker at once. The icon shows `!`, and *Open the CAPTCHA page* brings the blocked page to the front. A person solves it and presses *Resume*; the run continues at the blocked page, also after the tab was closed or Chrome restarted the service worker. The extension never solves a CAPTCHA and never resumes by itself. *Stop* ends the run as `stopped`, so the server does not take it as a snapshot.
 - **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---
@@ -48,7 +49,7 @@ Chrome Manifest V3 Extension (`v1.1.0`) built under a strict **Data Contract Fir
 From the `amazon/` directory:
 
 ```powershell
-# Generate static HTML fixtures & run full automated test suite (28 tests, mock servers only)
+# Generate static HTML fixtures & run full automated test suite (35 tests, mock servers only)
 python tests/generate_static_fixtures.py
 python -m pytest -p no:cacheprovider -q
 

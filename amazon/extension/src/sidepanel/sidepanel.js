@@ -16,6 +16,7 @@ const els = {
   btnStart: document.getElementById('btnStart'),
   btnPause: document.getElementById('btnPause'),
   btnResume: document.getElementById('btnResume'),
+  btnShowBlocked: document.getElementById('btnShowBlocked'),
   btnStop: document.getElementById('btnStop'),
   btnExportCsv: document.getElementById('btnExportCsv'),
   btnExportJson: document.getElementById('btnExportJson'),
@@ -216,6 +217,8 @@ function renderActionButtons(job) {
   els.btnPause.disabled = !isRunning;
   els.btnResume.disabled = !isPaused;
   els.btnStop.disabled = !(isRunning || isPaused);
+  els.btnShowBlocked.style.display =
+    status === JOB_STATUS.PAUSED_RATE_LIMIT && !job?.isFinished && job?.blocked ? 'inline-flex' : 'none';
 }
 
 function renderLogs(logs = []) {
@@ -541,6 +544,11 @@ els.btnResume.addEventListener('click', async () => {
   const resp = await sendSwMessage({ type: 'SW_RESUME_COLLECTION' });
   if (!resp?.ok) showAlert(resp?.error);
   await refreshState();
+});
+
+els.btnShowBlocked.addEventListener('click', async () => {
+  const resp = await sendSwMessage({ type: 'SW_SHOW_BLOCKED_PAGE' });
+  if (!resp?.ok) showAlert(resp?.error);
 });
 
 els.btnStop.addEventListener('click', async () => {

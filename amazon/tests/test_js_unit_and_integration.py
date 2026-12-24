@@ -300,6 +300,12 @@ def test_access_restriction_detector(unit_page: tuple[Page, str]) -> None:
               html: normalHtml.replace('Retro Cat', 'Retro Robot Toy'),
             }),
             r404Normal: detectAccessRestriction({ httpStatus: 404, html: '<html><body>Not Found</body></html>' }),
+            rCheckpoint: detectAccessRestriction({
+              httpStatus: 200, url: 'https://www.amazon.com/checkpoint/continue?token=v1.x', html: '<html></html>',
+            }),
+            rCheckpointWordInSearch: detectAccessRestriction({
+              httpStatus: 200, url: 'https://www.amazon.com/s?k=/checkpoint/continue', html: normalHtml,
+            }),
           };
         }""",
         base_url,
@@ -311,6 +317,8 @@ def test_access_restriction_detector(unit_page: tuple[Page, str]) -> None:
     assert res["rCaptcha200"]["restricted"] is True
     assert res["rNormalWithRobotWord"]["restricted"] is False
     assert res["r404Normal"]["restricted"] is False
+    assert res["rCheckpoint"]["restricted"] is True and res["rCheckpoint"]["signal"] == "CAPTCHA_PAGE"
+    assert res["rCheckpointWordInSearch"]["restricted"] is False
 
 
 def test_indexeddb_v1_session_update_rules_isolation_and_recovery(unit_page: tuple[Page, str]) -> None:

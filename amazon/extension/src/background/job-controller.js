@@ -5,6 +5,7 @@
  */
 
 import {
+  ACCESS_SIGNAL,
   COLLECTION_MODE,
   DEFAULT_SOURCE,
   DETAIL_STATUS,
@@ -58,6 +59,16 @@ import { closeOffscreenDocumentSafe, executeDetailStrategy } from './fetch-strat
 import { AsyncWorkerPool, POOL_STATE } from './worker-pool.js';
 
 const KEEPALIVE_ALARM = 'amz_collector_keepalive';
+const SOLVE_HINT = 'Nothing more is requested. Solve the CAPTCHA in the browser, then press Resume.';
+
+function samePath(a, b) {
+  try {
+    const trim = (url) => new URL(url).pathname.replace(/\/+$/, '');
+    return trim(a) === trim(b);
+  } catch (_) {
+    return false;
+  }
+}
 
 export class JobController {
   constructor() {
@@ -71,6 +82,9 @@ export class JobController {
     this._pauseGateResolvers = [];
     this._jobDoneResolvers = [];
     this._lastBroadcastMs = 0;
+    this._badgeText = null;
+    /** The run whose list this service worker reads; null after a restart. */
+    this._lifecycleJobId = null;
     /** Called with the job when a preset run ended (completed, stopped, failed). Set by the service worker. */
     this.onPresetRunEnded = null;
   }
@@ -332,7 +346,13 @@ export class JobController {
         if (!this.job) return;
         this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
         this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
-        this.job.lastAlert = `Auto-paused: ${result.errorReason} on ASIN ${task.asin}`;
+        this.job.blocked = {
+          where: 'detail',
+          url: task.productUrl || new URL(`/dp/${task.asin}`, this.job.initialUrl).toString(),
+          page: null,
+          signal: result.accessSignal,
+        };
+        this.job.lastAlert = `Auto-paused: ${result.errorReason} on ASIN ${task.asin}. ${SOLVE_HINT}`;
 
         await persistSessionDetailOutcome({
           crawlJobId: this.job.jobId,
@@ -536,6 +556,7 @@ export class JobController {
   }
 
   _runLifecycle(jobId, tabId, options = {}) {
+    this._lifecycleJobId = jobId;
     this._executeJobLifecycle(jobId, tabId, options).catch(async (err) => {
       if (this.job && this.job.jobId === jobId) {
         this.job.status = JOB_STATUS.ERROR;
@@ -569,6 +590,9 @@ export class JobController {
 
   async _executeJobLifecycle(jobId, tabId, { resumeUrl = null } = {}) {
     const settings = this.job.settings;
+    // The list page the tab should show now. After a CAPTCHA the run continues here, never at another page.
+    let expectedUrl = resumeUrl || this.job.initialUrl;
+    let resumedAfterBlock = false;
 
     if (resumeUrl) {
       await this._navigateTabAndWait(tabId, resumeUrl);
@@ -576,6 +600,7 @@ export class JobController {
       const tab = await chrome.tabs.get(tabId);
       const jumpUrl = this._buildStartPageUrl(tab.url, settings.startPage);
       if (jumpUrl && jumpUrl !== tab.url) {
+        expectedUrl = jumpUrl;
         await this._navigateTabAndWait(tabId, jumpUrl);
       }
     }
@@ -589,12 +614,30 @@ export class JobController {
         this.job.status === JOB_STATUS.PAUSED ||
         this.job.status === JOB_STATUS.PAUSED_RATE_LIMIT
       ) {
+        if (this.job.status === JOB_STATUS.PAUSED_RATE_LIMIT) resumedAfterBlock = true;
         await this._waitWhileJobPaused();
         if (!this.job || this.job.jobId !== jobId || this.job.status === JOB_STATUS.STOPPED) break;
       }
 
       const pageT0 = performance.now();
       const extractResp = await this._extractListingsFromTab(tabId, this.job.crawlProfileKey);
+      const expectedPage = this.job.pageStart + this.job.pagesCollected;
+
+      if (resumedAfterBlock) {
+        // Solving the CAPTCHA can leave the tab on the page wanted, on another page, or closed. Unless it shows the
+        // page wanted, open that page once; when Amazon blocks again, the run pauses again.
+        resumedAfterBlock = false;
+        const landed =
+          extractResp.success &&
+          !extractResp.data.restricted &&
+          extractResp.data.items.length > 0 &&
+          extractResp.data.pageContext?.pageNumber === expectedPage;
+        if (!landed) {
+          tabId = await this._recoverTab(this.job);
+          await this._navigateTabAndWait(tabId, expectedUrl);
+          continue;
+        }
+      }
 
       if (!extractResp.success) {
         this.job.stopReason = STOP_REASON.NAVIGATION_ERROR;
@@ -614,7 +657,20 @@ export class JobController {
       }
 
       const pageData = extractResp.data;
-      const pageNumber = pageData.pageContext?.pageNumber || this.job.pagesCollected + 1;
+      // No products on an address that is not the list: Amazon sent the tab elsewhere. Not the end of the list.
+      if (
+        !pageData.restricted &&
+        !pageData.items?.length &&
+        !samePath(pageData.pageContext?.sourceUrl, expectedUrl)
+      ) {
+        pageData.restricted = true;
+        pageData.accessSignal = ACCESS_SIGNAL.UNEXPECTED_PAGE;
+        pageData.errorReason = 'Amazon opened another page instead of the list';
+      }
+      // A blocked page does not say its number, so it must not be stored over page 1.
+      const pageNumber = pageData.restricted
+        ? expectedPage
+        : pageData.pageContext?.pageNumber || expectedPage;
       this.job.currentPage = pageNumber;
 
       // Adopt live delivery zipcode detected from Amazon header (`#glow-ingress-line2`) if present
@@ -624,13 +680,22 @@ export class JobController {
 
       // 1. Handle SERP Access Restriction / CAPTCHA (recording blocked PageMessage per contract)
       if (pageData.restricted) {
+        // Pause first, write afterwards: no detail request may start once the block is known.
+        if (this.workerPool) {
+          this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
+        }
+        this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
+        this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
+        this.job.stopReason = STOP_REASON.ACCESS_RESTRICTED;
+        this.job.blocked = { where: 'list', url: expectedUrl, page: pageNumber, signal: pageData.accessSignal };
+        this.job.lastAlert = `Auto-paused at list page ${pageNumber}: ${pageData.errorReason}. ${SOLVE_HINT}`;
         await persistPageObservationBatch({
           crawlJobId: jobId,
           crawlTime: pageData.crawlTime,
           source: this.job.source,
           zipcode: this.job.zipcode,
           pageNumber,
-          sourceUrl: pageData.pageContext?.sourceUrl || this.job.initialUrl,
+          sourceUrl: expectedUrl, // not the block page: its address holds a token
           crawlProfileKey: this.job.crawlProfileKey,
           pageStatus: PAGE_STATUS.BLOCKED,
           error: pageData.errorReason || 'Blocked',
@@ -641,13 +706,6 @@ export class JobController {
           seenAsinsInSession: this.seenAsinsInSession,
         });
 
-        this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
-        this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
-        this.job.stopReason = STOP_REASON.ACCESS_RESTRICTED;
-        this.job.lastAlert = `SERP Auto-paused: ${pageData.errorReason}`;
-        if (this.workerPool) {
-          this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
-        }
         await addRequestLog({
           jobId,
           asin: '-',
@@ -662,7 +720,8 @@ export class JobController {
         await saveJob(this.job);
         this._broadcastStateImmediate();
         await this._waitWhileJobPaused();
-        if (!this.job || this.job.status === JOB_STATUS.STOPPED) break;
+        if (!this.job || this.job.jobId !== jobId || this.job.status === JOB_STATUS.STOPPED) break;
+        resumedAfterBlock = true;
         continue;
       }
 
@@ -848,9 +907,15 @@ export class JobController {
       if (pauseMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, pauseMs));
         if (!this.job || this.job.jobId !== jobId || this.job.status === JOB_STATUS.STOPPED) break;
+        // A detail worker may have been blocked during the pause.
+        if (this.job.status !== JOB_STATUS.RUNNING) {
+          await this._waitWhileJobPaused();
+          if (!this.job || this.job.jobId !== jobId || this.job.status === JOB_STATUS.STOPPED) break;
+        }
       }
 
-      await this._navigateTabAndWait(tabId, pageData.pageContext.nextPageUrl);
+      expectedUrl = pageData.pageContext.nextPageUrl;
+      await this._navigateTabAndWait(tabId, expectedUrl);
     }
 
     if (!this.job || this.job.jobId !== jobId) return;
@@ -948,6 +1013,13 @@ export class JobController {
     }
     this.job.status = JOB_STATUS.RUNNING;
     this.job.lastAlert = null;
+    this.job.blocked = null;
+    if (this.job.stopReason === STOP_REASON.ACCESS_RESTRICTED) this.job.stopReason = null;
+    // Chrome restarted the service worker while the run was paused, so nothing reads the list any more.
+    const readerLost = !this.job.paginationComplete && this._lifecycleJobId !== this.job.jobId;
+    const resumeUrl = this.job.pagesCollected > 0 ? this.job.nextPageUrl : this.job.initialUrl;
+    const morePages = this.job.pagesCollected === 0 || (this.job.settings?.autoPagination && resumeUrl);
+    if (readerLost && !morePages) this.job.paginationComplete = true;
     await saveJob(this.job);
     this._startKeepaliveAlarm();
 
@@ -968,6 +1040,11 @@ export class JobController {
     }
 
     this._wakePauseGate();
+    if (readerLost && morePages) {
+      const currentJobId = this.job.jobId;
+      this._lifecycleJobId = currentJobId;
+      this._runLifecycle(currentJobId, await this._recoverTab(this.job), { resumeUrl });
+    }
     await addRequestLog({
       jobId: this.job.jobId,
       asin: '-',
@@ -981,6 +1058,22 @@ export class JobController {
     });
     this._broadcastStateImmediate();
     return { ok: true, status: this.job.status };
+  }
+
+  /** Shows the person the page Amazon blocked, so that they can solve the CAPTCHA. The extension never solves it. */
+  async showBlockedPage() {
+    await this.init();
+    const blocked = this.job?.blocked;
+    if (!blocked || this.job.status !== JOB_STATUS.PAUSED_RATE_LIMIT) {
+      return { ok: false, error: 'No blocked page to show' };
+    }
+    let tab = null;
+    if (blocked.where === 'list' && this.job.tabId) {
+      tab = await chrome.tabs.update(this.job.tabId, { active: true }).catch(() => null);
+    }
+    if (!tab) tab = await chrome.tabs.create({ url: blocked.url, active: true });
+    if (tab.windowId !== undefined) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    return { ok: true, tabId: tab.id };
   }
 
   async stopCollection() {
@@ -1391,8 +1484,20 @@ export class JobController {
     this._broadcastStateImmediate();
   }
 
+  /** "!" on the toolbar icon while a CAPTCHA waits for the person. */
+  _updateBadge() {
+    const text = this.job?.status === JOB_STATUS.PAUSED_RATE_LIMIT && !this.job.isFinished ? '!' : '';
+    if (text === this._badgeText) return;
+    this._badgeText = text;
+    try {
+      chrome.action.setBadgeText({ text }).catch(() => {});
+      if (text) chrome.action.setBadgeBackgroundColor({ color: '#b91c1c' }).catch(() => {});
+    } catch (_) {}
+  }
+
   _broadcastStateImmediate() {
     this._lastBroadcastMs = Date.now();
+    this._updateBadge();
     this.getFullDashboardState({ logLimit: 80 })
       .then((snapshot) => {
         chrome.runtime

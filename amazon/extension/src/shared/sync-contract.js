@@ -223,6 +223,8 @@ export function toDetailPayload(dr) {
 /** `collection_status` of the API for a local job. Null while the run has not ended. */
 export function collectionStatusOf(job) {
   if (!job || !job.isFinished) return null;
+  // The run ended because its tab could not be read, not because the list ended.
+  if (job.status === 'completed' && job.stopReason === 'NAVIGATION_ERROR') return 'failed';
   if (job.status === 'completed') return 'completed';
   if (job.status === 'stopped') return 'stopped';
   return 'failed';

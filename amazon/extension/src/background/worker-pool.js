@@ -168,7 +168,9 @@ export class AsyncWorkerPool {
     });
   }
 
+  /** Starts an idle or stopped pool. A paused pool stays paused: only `resume()` (a person's click) continues it. */
   start() {
+    if (this.state === POOL_STATE.PAUSED || this.state === POOL_STATE.PAUSED_RATE_LIMIT) return;
     if (this.state === POOL_STATE.RUNNING) {
       this._ensureWorkersSpawned();
       return;

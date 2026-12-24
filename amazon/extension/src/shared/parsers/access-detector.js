@@ -27,6 +27,14 @@ const ACCESS_DENIED_MARKERS = [
   'you don\'t have permission to access',
 ];
 
+function isCheckpointUrl(url) {
+  try {
+    return /^\/checkpoint(?:\/|$)/i.test(new URL(String(url || '')).pathname);
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
  * Inspects HTTP status, final URL, raw HTML string, and/or parsed Document
  * for access restrictions or rate-limiting signals.
@@ -59,6 +67,16 @@ export function detectAccessRestriction({
       restricted: true,
       signal: ACCESS_SIGNAL.CAPTCHA_PAGE,
       reason: 'Redirected to Amazon CAPTCHA validation page',
+    };
+  }
+
+  // Amazon also answers a request with a redirect to `/checkpoint/continue?token=...`: a CAPTCHA page without the
+  // `validateCaptcha` form (seen on 2026-12-24 at page 13 of Best Sellers MAIN).
+  if (isCheckpointUrl(url)) {
+    return {
+      restricted: true,
+      signal: ACCESS_SIGNAL.CAPTCHA_PAGE,
+      reason: 'Redirected to an Amazon checkpoint (CAPTCHA) page',
     };
   }
 

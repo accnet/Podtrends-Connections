@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.1.1`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.1.2`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -40,6 +40,7 @@ Chrome Manifest V3 Extension (`v1.1.1`) built under a strict **Data Contract Fir
 - **Sync.** Only preset runs are synced (`best_sellers_main` / `new_arrivals_90d`). *Sync now* sends what was collected so far; finalize follows once the run ended (completed, stopped, failed). Batches (`pages` + `details`, cut within `hello.limits`) are stored in the IndexedDB outbox with their exact bytes and SHA-256 and re-sent unchanged until confirmed; a restarted service worker continues from the outbox (`chrome.alarms` while work remains). 429/503/network: back-off with jitter, `Retry-After` honoured; 410: register again; 409 `incomplete`: the missing batches are sent again; `batch_conflict`, `count_mismatch`, `session_conflict`: the run is marked *Needs attention*; 401/403/426: sync stops and says why. After finalize the panel shows the server's verdict (`eligible`, `reasons`, `business_day`, `primary`, `detail_coverage`); *Refresh* reads it again. Automatic sync after a run is off by default and works only while the local switch is on and the last `hello` said `sync.automatic: true`.
 - **Rate limits.** amazon.com: at most 4 workers (default 2) and a random 0.8–1.6 s pause per worker before each request after its first (the page reader pauses the same way between pages); auto-pause on CAPTCHA/429/403/503. 127.0.0.1/localhost (mock server): 1–50 workers, no pause. The worker slider shows the cap of the host.
 - **CAPTCHA (1.1.1).** A CAPTCHA form, a redirect to `/checkpoint/...`, or a page without products at another address pauses the list reader and every detail worker at once. The icon shows `!`, and *Open the CAPTCHA page* brings the blocked page to the front. A person solves it and presses *Resume*; the run continues at the blocked page, also after the tab was closed or Chrome restarted the service worker. The extension never solves a CAPTCHA and never resumes by itself. *Stop* ends the run as `stopped`, so the server does not take it as a snapshot.
+- **Repeated pages and automatic sync (1.1.2).** Amazon repeats a whole list page now and then and the list goes on: such a page is kept and the run continues. Only 3 repeated pages in a row end the run as a pagination loop (`ABNORMAL_DUPLICATE_PAGE`); 1.1.1 ended at the first one. Automatic sync no longer depends on the answer stored at the last *Test connection*: turning the switch on asks the server at once, and a run that ends while the stored answer says "off" asks once more before it stays local.
 - **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---

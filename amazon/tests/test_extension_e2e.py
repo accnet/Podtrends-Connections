@@ -280,9 +280,69 @@ def test_e2e_abnormal_duplicate_page_detection(
 
     done = _sw_rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 20000})
     m = done["state"]["metrics"]
-    assert m["pagesCollected"] == 1
+    # Page 1, then pages 2 and 3 repeat it and are kept; the third repeat in a row (page 4) ends the run as a loop.
+    assert m["pagesCollected"] == 3
     assert m["uniqueAsins"] == 5
     assert m["stopReason"] == "ABNORMAL_DUPLICATE_PAGE"
+
+    panel.close()
+    tab.close()
+
+
+@pytest.mark.parametrize(
+    ("repeat_pages", "max_pages"),
+    [([3], 5), ([3, 4], 6), ([2, 5, 6], 7)],
+    ids=["one-repeated-page", "two-in-a-row", "apart-and-two-in-a-row"],
+)
+def test_e2e_repeated_page_inside_the_list_does_not_end_the_run(
+    mv3_extension_context: tuple[BrowserContext, str],
+    reset_mock_server: str,
+    repeat_pages: list[int],
+    max_pages: int,
+) -> None:
+    """Amazon repeats a whole page now and then and the list goes on (2026-12-25: a 200-page run ended at page 137)."""
+    context, ext_id = mv3_extension_context
+    mock_url = reset_mock_server
+
+    httpx.post(
+        f"{mock_url}/api/mock/config",
+        json={
+            "reset": True,
+            "max_pages": max_pages,
+            "per_page_unique": 5,
+            "sponsored_duplicates": 0,
+            "repeat_pages": repeat_pages,
+            "detail_delay_min_ms": 5,
+            "detail_delay_max_ms": 10,
+            "detail_payload_kb": 16,
+        },
+    )
+
+    tab = context.new_page()
+    tab.goto(f"{mock_url}/s?k=repeated+page+test&page=1")
+    panel = _open_sidepanel(context, ext_id)
+    _sw_rpc(panel, {"type": "SW_CLEAR_SESSION"})
+
+    _sw_rpc(
+        panel,
+        {
+            "type": "SW_START_COLLECTION",
+            "startUrl": f"{mock_url}/s?k=repeated+page+test&page=1",
+            "settings": {
+                "concurrentWorkers": 4,
+                "autoPagination": True,
+                "maxPages": max_pages,
+                "collectionMode": "pipeline",
+            },
+        },
+    )
+
+    done = _sw_rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})
+    m = done["state"]["metrics"]
+    assert m["pagesCollected"] == max_pages
+    assert m["uniqueAsins"] == 5 * (max_pages - len(repeat_pages))
+    assert m["completedTasks"] == m["uniqueAsins"] and m["failedTasks"] == 0
+    assert m["stopReason"] == "MAX_PAGES_REACHED"
 
     panel.close()
     tab.close()

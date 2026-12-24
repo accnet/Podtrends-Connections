@@ -136,9 +136,12 @@ export class CollectorSyncClient {
         getSyncConnection(),
         getSyncJob().then((j) => Boolean(j?.active)),
       ]);
-      // Only while the person turned it on here and the last hello allowed it.
-      if (active || !settings.automatic || !connection?.ok || !connection.automatic_allowed) {
-        return { started: false, reason: 'automatic_off' };
+      // Only while the person turned it on here and the server allows it.
+      if (active || !settings.automatic) return { started: false, reason: 'automatic_off' };
+      if (!connection?.ok || !connection.automatic_allowed) {
+        // The stored answer may be older than a change in Merch Research: ask once more before giving up.
+        const fresh = await this.testConnection();
+        if (!fresh?.ok || !fresh.automatic_allowed) return { started: false, reason: 'automatic_off' };
       }
     }
     if (this.running) return { started: false, reason: 'running' };

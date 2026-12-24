@@ -167,7 +167,7 @@ def test_presets_from_hello_batches_within_limits_and_manual_sync(
     state = _fake(fake_url)
     assert state["collector_id"] == view["collector_id"]
     hello = [r for r in state["requests"] if r["kind"] == "hello"][-1]
-    assert hello["body"]["extension_version"] == "1.1.1"
+    assert hello["body"]["extension_version"] == "1.1.2"
 
     view = _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]
     assert view["presets"]["best_sellers_main"]["origin"] == "server"
@@ -386,10 +386,10 @@ def test_automatic_sync_only_when_allowed_and_switched_on(
     time.sleep(1.5)
     assert not [r for r in _fake(fake_url)["requests"] if r["kind"] in ("session", "batch")]
 
-    # The server allows it and the last hello says so: the next run is sent by itself.
+    # The server allows it from now on. Nobody presses Test connection: the stored answer still says "off", and the
+    # run asks again when it ends (2026-12-25: a live run stayed local because of the answer stored hours before).
     httpx.post(f"{fake_url}/api/fake/config", json={"sync": {"manual": True, "automatic": True}})
-    _connect(panel, fake_url)
-    assert "automatic on" in (panel.text_content("#connectionResult") or "")
+    assert _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["connection"]["automatic_allowed"] is False
     state = _run_preset(panel, "new_arrivals_90d")
     job_id = state["job"]["jobId"]
     _wait(lambda: [r for r in _fake(fake_url)["requests"] if r["kind"] == "finalize"], what="automatic finalize")
@@ -402,6 +402,39 @@ def test_automatic_sync_only_when_allowed_and_switched_on(
     statuses = {row["job_id"]: row["status"] for row in view["sessions"]}
     assert statuses[job_id] == "finalized"
     assert sorted(statuses.values()) == ["finalized", "pending"]
+    assert view["connection"]["automatic_allowed"] is True
+    panel.close()
+
+
+def test_turning_automatic_sync_on_asks_the_server_again(
+    mv3_extension_context: tuple[BrowserContext, str], reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    context, ext_id = mv3_extension_context
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    _configure(mock_url, fake_url)
+    panel = _open_panel(context, ext_id)
+    _fresh(panel)
+    _connect(panel, fake_url)
+    # The switch is kept between runs of the same browser profile: start from "off".
+    panel.uncheck("#toggleAutoSync")
+    _wait(lambda: _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["automatic"] is False, what="switch off")
+    assert _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["connection"]["automatic_allowed"] is False
+
+    # Allowed in Merch Research after the last check: the switch shows the server's answer of now.
+    httpx.post(f"{fake_url}/api/fake/config", json={"sync": {"manual": True, "automatic": True}})
+    hellos = len([r for r in _fake(fake_url)["requests"] if r["kind"] == "hello"])
+    panel.check("#toggleAutoSync")
+    _wait(
+        lambda: _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["connection"]["automatic_allowed"] is True,
+        what="permission read again",
+    )
+    assert len([r for r in _fake(fake_url)["requests"] if r["kind"] == "hello"]) == hellos + 1
+
+    # Turning it off asks nothing, and no collected data was sent by either click.
+    panel.uncheck("#toggleAutoSync")
+    _wait(lambda: _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]["automatic"] is False, what="switch saved")
+    assert len([r for r in _fake(fake_url)["requests"] if r["kind"] == "hello"]) == hellos + 1
+    assert not [r for r in _fake(fake_url)["requests"] if r["kind"] in ("session", "batch")]
     panel.close()
 
 

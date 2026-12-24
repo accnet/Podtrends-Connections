@@ -165,6 +165,12 @@ export const STOP_REASON = Object.freeze({
   NAVIGATION_ERROR: 'NAVIGATION_ERROR',
 });
 
+/**
+ * Repeated listing pages in a row that end a run as a pagination loop. Amazon's lists repeat a whole page now and then
+ * and go on (the Best Sellers list of 2026-12-24 had three such pages among 200), so one repeated page ends nothing.
+ */
+export const REPEATED_PAGES_BEFORE_STOP = 3;
+
 export const ACCESS_SIGNAL = Object.freeze({
   NONE: 'NONE',
   HTTP_429: 'HTTP_429',

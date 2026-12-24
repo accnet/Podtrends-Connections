@@ -1,6 +1,6 @@
 # Amazon Collector V1 — Chrome Manifest V3 (Data Contract First)
 
-**Amazon Collector** (`v1.1.1`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+**Amazon Collector** (`v1.1.2`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 Extension chỉ thu thập đúng các trường dữ liệu được backend Best Sale sử dụng (`ProductPayload`, `PageMessage`, `detail_records`, `SnapshotCompleteness`), không thu thập dữ liệu dư thừa, không tính toán trước các chỉ số thuộc trách nhiệm backend (`Merch BSR`, `Rank Surge`, `Sales Estimate`, `Daily Signals`), và tách biệt hoàn toàn metadata vận hành/logs/benchmark khỏi gói dữ liệu sản phẩm xuất sang backend.
 
@@ -116,6 +116,7 @@ amazon/
 3. **Sync**: *Sync now* gửi phần đã thu thập; finalize chỉ khi run đã kết thúc. Batch được lưu nguyên byte + SHA-256 trong outbox IndexedDB và gửi lại y nguyên cho tới khi server xác nhận; service worker khởi động lại sẽ tiếp tục. Sau finalize, Side Panel hiển thị kết quả snapshot của server (`eligible`, `reasons`, `business_day`, `primary`, `detail_coverage`), nút *Refresh* đọc lại. Tự động sync sau run mặc định tắt, chỉ chạy khi bật công tắc và `hello` gần nhất trả `sync.automatic: true`.
 4. Chỉ run preset được sync; run thủ công chỉ xuất file.
 5. **CAPTCHA (1.1.1)**: gặp form CAPTCHA, bị chuyển tới `/checkpoint/...` hoặc bị mở sang trang khác không có sản phẩm thì extension dừng ngay cả trình đọc danh sách lẫn mọi worker. Icon hiện `!`, nút *Open the CAPTCHA page* đưa trang bị chặn ra trước. Người dùng tự giải rồi bấm *Resume*; run tiếp tục đúng trang bị chặn, kể cả khi tab đã đóng hoặc service worker đã khởi động lại. Extension không tự giải CAPTCHA và không tự chạy lại. Bấm *Stop* thì run được ghi là `stopped`.
+6. **Trang lặp và sync tự động (1.1.2)**: Amazon thỉnh thoảng lặp lại nguyên một trang rồi danh sách vẫn tiếp tục; trang đó được giữ và run chạy tiếp. Chỉ khi 3 trang liên tiếp đều lặp thì run mới dừng vì vòng lặp phân trang (`ABNORMAL_DUPLICATE_PAGE`); bản 1.1.1 dừng ngay ở trang lặp đầu tiên. Sync tự động không còn phụ thuộc vào câu trả lời lưu từ lần *Test connection* gần nhất: bật công tắc là hỏi lại server ngay, và run kết thúc khi câu trả lời đã lưu còn là "tắt" sẽ hỏi lại một lần trước khi để dữ liệu ở máy.
 
 ---
 

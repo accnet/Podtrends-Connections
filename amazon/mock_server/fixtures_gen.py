@@ -51,6 +51,7 @@ def build_search_page_html(
     per_page_unique: int = 20,
     sponsored_duplicates: int = 4,
     repeat_page_1_abnormally: bool = False,
+    repeated_pages: tuple[int, ...] = (),
     detail_origins: list[str] | None = None,
     serp_path: str = "/s",
     sort: str = "exact-aware-popularity-rank",
@@ -65,7 +66,9 @@ def build_search_page_html(
       - 2 invalid promo/banner cards (empty or malformed ASIN) to test parser filtering
       - Realistic pagination bar (`a.s-pagination-next` or `.s-pagination-disabled` on final page)
     """
-    effective_page = 1 if (repeat_page_1_abnormally and page > 1) else page
+    # `repeated_pages` show page 1's products again while the pagination bar goes on (Amazon does this now and then).
+    repeats = page > 1 and (repeat_page_1_abnormally or page in repeated_pages)
+    effective_page = 1 if repeats else page
     start_idx = (effective_page - 1) * per_page_unique + 1
 
     cards_html: list[str] = []

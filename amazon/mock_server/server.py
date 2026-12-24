@@ -40,6 +40,7 @@ class MockState:
         self.serp_delay_ms: float = 20.0
         self.detail_payload_kb: int = 180
         self.repeat_page_abnormally: bool = False
+        self.repeat_pages: list[int] = []
 
         # Fault-injection controls
         self.rate_limit_after_n: int | None = None
@@ -100,6 +101,7 @@ async def api_config(payload: dict[str, Any]) -> JSONResponse:
         "serp_delay_ms",
         "detail_payload_kb",
         "repeat_page_abnormally",
+        "repeat_pages",
         "rate_limit_after_n",
         "rate_limit_mode",
         "serp_captcha_on_page",
@@ -165,6 +167,7 @@ async def search_results(
         per_page_unique=STATE.per_page_unique,
         sponsored_duplicates=STATE.sponsored_duplicates,
         repeat_page_1_abnormally=STATE.repeat_page_abnormally,
+        repeated_pages=tuple(int(p) for p in STATE.repeat_pages or ()),
         detail_origins=STATE.detail_origins or None,
     )
     STATE.record_status(200)

@@ -126,6 +126,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
         case 'SYNC_SET_AUTOMATIC': {
           await saveSyncSettings({ automatic: Boolean(message.automatic) });
+          // The panel shows at once whether the server allows it now, not what it said at the last check.
+          if (message.automatic) await syncClient.testConnection();
           broadcastSyncState();
           sendResponse({ ok: true, view: await readSyncView() });
           return;

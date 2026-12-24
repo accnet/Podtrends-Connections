@@ -11,6 +11,7 @@ import {
   DETAIL_STATUS,
   JOB_STATUS,
   PAGE_STATUS,
+  REPEATED_PAGES_BEFORE_STOP,
   STOP_REASON,
   TASK_STATUS,
   inferCrawlProfile,
@@ -522,6 +523,7 @@ export class JobController {
       peakActiveWorkers: 0,
       accessLimitCount: 0,
       pageSignatures: [],
+      repeatedPagesInRow: 0,
       pageTimingsMs: [],
       stopReason: null,
       lastAlert: null,
@@ -725,7 +727,7 @@ export class JobController {
         continue;
       }
 
-      // 2. Check Abnormal Duplicate Page on page >= 2
+      // 2. Repeated page on page >= 2: only REPEATED_PAGES_BEFORE_STOP in a row are read as a pagination loop
       if (this.job.pagesCollected > 0) {
         const exactRepeat =
           Boolean(pageData.pageSignature) &&
@@ -737,7 +739,25 @@ export class JobController {
         const allRepeatedNonTrivial =
           pageData.uniqueAsinsOnPage.length >= 3 && freshOnPage === 0;
 
-        if (exactRepeat || allRepeatedNonTrivial) {
+        const repeated = exactRepeat || allRepeatedNonTrivial;
+        this.job.repeatedPagesInRow = repeated ? (this.job.repeatedPagesInRow || 0) + 1 : 0;
+
+        if (repeated && this.job.repeatedPagesInRow < REPEATED_PAGES_BEFORE_STOP) {
+          // A list repeats a whole page now and then and goes on: the page is kept like any other.
+          await addRequestLog({
+            jobId,
+            asin: '-',
+            taskType: 'PAGINATION_REPEAT',
+            httpStatus: 'WARN',
+            responseTimeMs: null,
+            isNetworkRequest: false,
+            ok: true,
+            result: `Page ${pageNumber} repeated already-seen ASINs (${this.job.repeatedPagesInRow} in a row); going on`,
+            errorReason: null,
+          });
+        }
+
+        if (repeated && this.job.repeatedPagesInRow >= REPEATED_PAGES_BEFORE_STOP) {
           this.job.stopReason = STOP_REASON.ABNORMAL_DUPLICATE_PAGE;
           // Adjust planned end page to actual collected scope when pagination hits abnormal repeat
           this.job.pagesPlanned = Math.max(1, this.job.pagesCollected);
@@ -750,7 +770,7 @@ export class JobController {
             responseTimeMs: null,
             isNetworkRequest: false,
             ok: true,
-            result: `Stopped: Page ${pageNumber} repeated already-seen ASINs`,
+            result: `Stopped: ${this.job.repeatedPagesInRow} pages in a row repeated already-seen ASINs (page ${pageNumber})`,
             errorReason: STOP_REASON.ABNORMAL_DUPLICATE_PAGE,
           });
           break;

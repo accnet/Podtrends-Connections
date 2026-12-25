@@ -94,11 +94,17 @@ const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 /**
  * Worker cap and pause between requests for the host a run reads.
  *
- * - amazon.com: at most 4 workers (2 by default) and a random 0.8-1.6 s pause per worker before every request
- *   after its first one (integration guide, section 7).
+ * - amazon.com: at most 10 workers (2 by default) and a random 0.8-1.6 s pause per worker before every request
+ *   after its first one (integration guide, section 7). A live 136-page run at 4 workers (2026-12-25, 5,153 detail
+ *   requests) met no block; nothing above 4 was measured, hence `workersAfterBlock`.
  * - The local mock server (127.0.0.1 / localhost): 1-50 workers and no pause, for tests and benchmarks.
  * - Any other host is treated like amazon.com.
+ *
+ * `workersAfterBlock`: after the first access block of a run (CAPTCHA, 429, 403, 503) the run goes on with at most
+ * this many workers until it ends, on every host.
  */
+export const WORKERS_AFTER_BLOCK = 4;
+
 export function requestLimitsForUrl(url) {
   let host = '';
   try {
@@ -107,25 +113,40 @@ export function requestLimitsForUrl(url) {
     host = '';
   }
   if (LOCAL_HOSTS.has(host)) {
-    return { host, local: true, maxWorkers: 50, defaultWorkers: 2, pauseMinMs: 0, pauseMaxMs: 0 };
+    return {
+      host,
+      local: true,
+      maxWorkers: 50,
+      defaultWorkers: 2,
+      workersAfterBlock: WORKERS_AFTER_BLOCK,
+      pauseMinMs: 0,
+      pauseMaxMs: 0,
+    };
   }
   return {
     host,
     local: false,
     real: REAL_AMAZON_HOSTS.has(host),
-    maxWorkers: 4,
+    maxWorkers: 10,
     defaultWorkers: 2,
+    workersAfterBlock: WORKERS_AFTER_BLOCK,
     pauseMinMs: 800,
     pauseMaxMs: 1600,
   };
 }
 
+/** The most workers a run may use on this host; `blocked` = the run already met an access block. */
+export function workerCapFor(url, { blocked = false } = {}) {
+  const limits = requestLimitsForUrl(url);
+  return blocked ? Math.min(limits.maxWorkers, limits.workersAfterBlock) : limits.maxWorkers;
+}
+
 /** The worker count a run may use on this host. */
-export function capWorkers(requested, url) {
+export function capWorkers(requested, url, { blocked = false } = {}) {
   const limits = requestLimitsForUrl(url);
   const n = Number.parseInt(requested, 10);
   const wanted = Number.isNaN(n) ? limits.defaultWorkers : n;
-  return Math.min(limits.maxWorkers, Math.max(1, wanted));
+  return Math.min(workerCapFor(url, { blocked }), Math.max(1, wanted));
 }
 
 /** A random pause in milliseconds for this host, 0 when the host needs none. `random` is injectable for tests. */

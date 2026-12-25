@@ -47,7 +47,7 @@ import {
   buildSessionDetailRecord,
   normalizeSettings,
 } from '../shared/models.js';
-import { DONE_STATUSES, createOutboxSession, listOutboxSessions } from '../shared/outbox.js';
+import { DONE_STATUSES, createOutboxSession, getOutboxSession, listOutboxSessions } from '../shared/outbox.js';
 import {
   PRESET_LABELS,
   PRESET_MIN_LISTINGS,
@@ -346,6 +346,7 @@ export class JobController {
       onAccessRestricted: async ({ task, result, attempt }) => {
         if (!this.job) return;
         this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
+        await this._stepDownAfterBlock();
         this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
         this.job.blocked = {
           where: 'detail',
@@ -471,7 +472,7 @@ export class JobController {
     }
 
     const initialUrl = startUrl || resolvedTab.url || '';
-    // amazon.com allows at most 4 workers; the local mock server 1-50.
+    // amazon.com allows at most 10 workers; the local mock server 1-50.
     settings.concurrentWorkers = capWorkers(settings.concurrentWorkers, initialUrl);
     const resolvedProfileKey = inferCrawlProfile(initialUrl, settings.crawlProfileKey);
     const now = new Date();
@@ -687,6 +688,7 @@ export class JobController {
           this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
         }
         this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
+        await this._stepDownAfterBlock();
         this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
         this.job.stopReason = STOP_REASON.ACCESS_RESTRICTED;
         this.job.blocked = { where: 'list', url: expectedUrl, page: pageNumber, signal: pageData.accessSignal };
@@ -1111,6 +1113,109 @@ export class JobController {
     return { ok: true, status: JOB_STATUS.STOPPED };
   }
 
+  /**
+   * Why an ended run cannot be continued at the page after its last one; null when it can.
+   *
+   * Only a preset run that the repeated-page rule ended before the preset's last page (1.1.1 and 1.1.2 did so on
+   * Amazon's lists), whose next page is known, and that Merch Research has not received as ended: a finalized
+   * session cannot take more pages.
+   */
+  async _whyNotContinuable(job = this.job) {
+    if (!job) return 'No run to continue';
+    if (!job.isFinished || job.status !== JOB_STATUS.COMPLETED) return 'The run has not ended';
+    if (!job.kind || !job.preset) return 'Only a preset run can be continued';
+    if (job.stopReason !== STOP_REASON.ABNORMAL_DUPLICATE_PAGE) return 'The run did not end at a repeated page';
+    if (!job.nextPageUrl) return 'The next page of the run is not known';
+    if (job.pageStart + job.pagesCollected > job.preset.page_end) return 'The run already read its last page';
+    const sent = await getOutboxSession(job.jobId);
+    if (sent && (DONE_STATUSES.includes(sent.status) || (sent.finalize && sent.finalize.state !== 'not_sent'))) {
+      return 'The run was already sent to Merch Research as ended';
+    }
+    return null;
+  }
+
+  /**
+   * Opens an ended run again and reads on at the page after its last one, in the same session: the pages and
+   * details read before stay, and their ASINs are not fetched again.
+   */
+  async continueEndedRun() {
+    await this.init();
+    if (this.job && !this.job.isFinished) return { ok: false, error: 'A run is going on' };
+    const whyNot = await this._whyNotContinuable();
+    if (whyNot) return { ok: false, error: whyNot };
+
+    const job = this.job;
+    const fromPage = job.pageStart + job.pagesCollected;
+    const endedBy = job.stopReason;
+    // Time between the end and now is not time the run worked.
+    job.idleMs = (job.idleMs || 0) + Math.max(0, Date.now() - (job.endedAtMs || Date.now()));
+    job.status = JOB_STATUS.RUNNING;
+    job.isFinished = false;
+    job.paginationComplete = false;
+    job.stopReason = null;
+    job.endedAt = null;
+    job.endedAtMs = null;
+    job.lastAlert = null;
+    job.blocked = null;
+    job.repeatedPagesInRow = 0;
+    job.pageEnd = job.preset.page_end;
+    job.pagesPlanned = job.preset.page_end - job.preset.page_start + 1;
+    job.settings.maxPages = job.pagesPlanned;
+    job.settings.concurrentWorkers = capWorkers(job.settings.concurrentWorkers, job.initialUrl, {
+      blocked: (job.accessLimitCount || 0) > 0,
+    });
+    await saveJob(job);
+
+    await resetInProgressTasksForJob(job.jobId);
+    const pendingTasks = await getTasksByJob(job.jobId, TASK_STATUS.PENDING);
+    const counts = await getQueueCounts(job.jobId);
+    this._buildWorkerPool(job.settings);
+    this.workerPool.completedCount = counts.completed;
+    this.workerPool.failedCount = counts.failed;
+    this.workerPool.enqueueMany(pendingTasks);
+
+    await addRequestLog({
+      jobId: job.jobId,
+      asin: '-',
+      taskType: 'RUN_CONTINUED',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: `Continued at page ${fromPage} of ${job.pageEnd} (the run had ended: ${endedBy})`,
+      errorReason: null,
+    });
+    this._startKeepaliveAlarm();
+    const tabId = await this._recoverTab(job);
+    this._runLifecycle(job.jobId, tabId, { resumeUrl: job.nextPageUrl });
+    this._broadcastStateImmediate();
+    return { ok: true, status: job.status, fromPage };
+  }
+
+  /**
+   * After an access block the run goes on with at most the host's `workersAfterBlock` workers, until it ends.
+   * The setting saved for later runs is not touched.
+   */
+  async _stepDownAfterBlock() {
+    if (!this.job) return;
+    const before = this.job.settings.concurrentWorkers;
+    const after = capWorkers(before, this.job.initialUrl, { blocked: true });
+    if (after >= before) return;
+    this.job.settings.concurrentWorkers = after;
+    if (this.workerPool) this.workerPool.setConcurrency(after);
+    await addRequestLog({
+      jobId: this.job.jobId,
+      asin: '-',
+      taskType: 'RUNTIME_SCALE',
+      httpStatus: 'WARN',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: `Scaled workers: ${before} -> ${after} after an access block (kept until the run ends)`,
+      errorReason: null,
+    });
+  }
+
   async updateSettingsLive(partial = {}) {
     await this.init();
     const updated = await saveSettings(partial);
@@ -1118,7 +1223,10 @@ export class JobController {
     if (this.job && !this.job.isFinished) {
       const prevWorkers = this.job.settings.concurrentWorkers;
       this.job.settings = normalizeSettings({ ...this.job.settings, ...partial });
-      this.job.settings.concurrentWorkers = capWorkers(this.job.settings.concurrentWorkers, this.job.initialUrl);
+      // A run that met an access block keeps the lower cap until it ends.
+      this.job.settings.concurrentWorkers = capWorkers(this.job.settings.concurrentWorkers, this.job.initialUrl, {
+        blocked: (this.job.accessLimitCount || 0) > 0,
+      });
       if (this.workerPool) {
         this.workerPool.updateConfig(this.job.settings);
       }
@@ -1279,10 +1387,13 @@ export class JobController {
         ? allLogs.slice(allLogs.length - logLimit).reverse()
         : [...allLogs].reverse();
 
+    const whyNot = await this._whyNotContinuable(job);
     return {
       ok: true,
       settings,
       job,
+      // The page an ended run would continue at, or null when it cannot be continued.
+      continueAtPage: whyNot ? null : job.pageStart + job.pagesCollected,
       backpressureActive: this.backpressureActive,
       metrics,
       logs: recentLogs,

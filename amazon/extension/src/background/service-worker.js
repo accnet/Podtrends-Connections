@@ -164,6 +164,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
+        case 'SW_CONTINUE_RUN': {
+          sendResponse(await controller.continueEndedRun());
+          return;
+        }
+
         case 'SW_SHOW_BLOCKED_PAGE': {
           sendResponse(await controller.showBlockedPage());
           return;

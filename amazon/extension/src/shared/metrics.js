@@ -62,7 +62,8 @@ export function computeJobMetrics({
   const nowMs = Date.now();
   const startedMs = job.startedAtMs || (job.startedAt ? Date.parse(job.startedAt) : nowMs);
   const endedMs = job.endedAtMs || (job.endedAt ? Date.parse(job.endedAt) : nowMs);
-  const elapsedMs = Math.max(1, (job.isFinished ? endedMs : nowMs) - startedMs);
+  // `idleMs`: time an ended run waited before it was continued.
+  const elapsedMs = Math.max(1, (job.isFinished ? endedMs : nowMs) - startedMs - (job.idleMs || 0));
   const elapsedMin = elapsedMs / 60000;
   const elapsedSec = elapsedMs / 1000;
 

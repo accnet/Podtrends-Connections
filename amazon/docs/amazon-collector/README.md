@@ -1,6 +1,6 @@
 # Amazon Collector V1 — Chrome Manifest V3 (Data Contract First)
 
-**Amazon Collector** (`v1.1.2`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+**Amazon Collector** (`v1.1.3`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 Extension chỉ thu thập đúng các trường dữ liệu được backend Best Sale sử dụng (`ProductPayload`, `PageMessage`, `detail_records`, `SnapshotCompleteness`), không thu thập dữ liệu dư thừa, không tính toán trước các chỉ số thuộc trách nhiệm backend (`Merch BSR`, `Rank Surge`, `Sales Estimate`, `Daily Signals`), và tách biệt hoàn toàn metadata vận hành/logs/benchmark khỏi gói dữ liệu sản phẩm xuất sang backend.
 
@@ -97,7 +97,7 @@ amazon/
 
 1. Mở trang **Amazon US Best Sale** (`s=exact-aware-popularity-rank`, `s=date-desc-rank` hoặc `/gp/bestsellers/...`) và đảm bảo địa chỉ giao hàng trên Amazon đang đặt tại US (extension tự động đọc mã ZIP từ `#glow-ingress-line2` nếu hiển thị trên header).
 2. Mở **Side Panel** của **Amazon Collector V1**:
-   - **Concurrent Workers**: Mặc định `2`. Trên amazon.com tối đa `4` worker và mỗi worker nghỉ ngẫu nhiên 0,8–1,6 s trước mỗi request (trừ request đầu); `1–50` chỉ dành cho Mock Server (127.0.0.1/localhost). Thanh trượt hiển thị đúng giới hạn của host.
+   - **Concurrent Workers**: Mặc định `2`. Trên amazon.com tối đa `10` worker (sau lần bị chặn đầu tiên trong một run chỉ còn tối đa `4` cho tới hết run) và mỗi worker nghỉ ngẫu nhiên 0,8–1,6 s trước mỗi request (trừ request đầu); `1–50` chỉ dành cho Mock Server (127.0.0.1/localhost). Thanh trượt hiển thị đúng giới hạn của host.
    - **Crawl Profile**: `Auto (Infer URL)` tự động suy luận `best_sellers` / `newest_products` theo đúng `apps/shared/crawl_profiles.py`, hoặc chọn tường minh `best_sellers_main` cho luồng quét Best Sellers chính.
    - **US Zipcode**: Mặc định `93210` (tự động cập nhật nếu DOM Amazon hiển thị mã ZIP giao hàng).
    - **Collection Mode**: `Pipeline Mode` (chuyển trang song song hàng đợi với backpressure) hoặc `Sequential Mode`.
@@ -117,6 +117,7 @@ amazon/
 4. Chỉ run preset được sync; run thủ công chỉ xuất file.
 5. **CAPTCHA (1.1.1)**: gặp form CAPTCHA, bị chuyển tới `/checkpoint/...` hoặc bị mở sang trang khác không có sản phẩm thì extension dừng ngay cả trình đọc danh sách lẫn mọi worker. Icon hiện `!`, nút *Open the CAPTCHA page* đưa trang bị chặn ra trước. Người dùng tự giải rồi bấm *Resume*; run tiếp tục đúng trang bị chặn, kể cả khi tab đã đóng hoặc service worker đã khởi động lại. Extension không tự giải CAPTCHA và không tự chạy lại. Bấm *Stop* thì run được ghi là `stopped`.
 6. **Trang lặp và sync tự động (1.1.2)**: Amazon thỉnh thoảng lặp lại nguyên một trang rồi danh sách vẫn tiếp tục; trang đó được giữ và run chạy tiếp. Chỉ khi 3 trang liên tiếp đều lặp thì run mới dừng vì vòng lặp phân trang (`ABNORMAL_DUPLICATE_PAGE`); bản 1.1.1 dừng ngay ở trang lặp đầu tiên. Sync tự động không còn phụ thuộc vào câu trả lời lưu từ lần *Test connection* gần nhất: bật công tắc là hỏi lại server ngay, và run kết thúc khi câu trả lời đã lưu còn là "tắt" sẽ hỏi lại một lần trước khi để dữ liệu ở máy.
+7. **Tối đa 10 worker và Continue (1.1.3)**: thanh trượt trên amazon.com lên tới 10. Run live 136 trang ở 4 worker không bị chặn lần nào; trên 4 worker chưa đo, nên lần bị chặn đầu tiên trong một run (CAPTCHA, 429, 403, 503) sẽ hạ run về 4 worker cho tới khi kết thúc, và Side Panel cảnh báo khi chọn trên 4. Nút *Continue at page N* hiện với run preset đã kết thúc ở một trang lặp trước trang cuối và chưa được gửi ở trạng thái kết thúc: run được mở lại và đọc tiếp trong cùng session, không tải lại thứ đã có.
 
 ---
 

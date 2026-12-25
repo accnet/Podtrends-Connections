@@ -3,7 +3,7 @@
  */
 
 import { JOB_STATUS } from '../shared/constants.js';
-import { PRESET_LABELS, requestLimitsForUrl } from '../shared/presets.js';
+import { PRESET_LABELS, requestLimitsForUrl, workerCapFor } from '../shared/presets.js';
 
 const els = {
   contractProfileMeta: document.getElementById('contractProfileMeta'),
@@ -17,6 +17,7 @@ const els = {
   btnPause: document.getElementById('btnPause'),
   btnResume: document.getElementById('btnResume'),
   btnShowBlocked: document.getElementById('btnShowBlocked'),
+  btnContinueRun: document.getElementById('btnContinueRun'),
   btnStop: document.getElementById('btnStop'),
   btnExportCsv: document.getElementById('btnExportCsv'),
   btnExportJson: document.getElementById('btnExportJson'),
@@ -85,6 +86,10 @@ const PRESET_LOCKED_CONTROLS = [
 
 let presets = null;
 let workerCap = 50;
+/** Above this many workers the warning shows (5 on the local test server, the after-block level elsewhere). */
+let warnAboveWorkers = 5;
+/** True while the shown run met an access block: the slider then ends at the lower cap. */
+let runBlocked = false;
 /** `kind:zip` the person already confirmed to start despite a ZIP mismatch. */
 let zipConfirmedFor = null;
 
@@ -134,7 +139,7 @@ function showAlert(msg) {
 }
 
 function updateConcurrencyWarning(workers) {
-  if (Number(workers) > 5) {
+  if (Number(workers) > warnAboveWorkers) {
     els.concurrencyWarning.classList.add('is-visible');
   } else {
     els.concurrencyWarning.classList.remove('is-visible');
@@ -282,6 +287,17 @@ function renderDashboard(snapshot) {
 
   renderStatusBadge(job?.status);
   renderActionButtons(job);
+  // An ended preset run that stopped at a repeated page before its last page can be read on.
+  const continueAt = snapshot.continueAtPage;
+  els.btnContinueRun.style.display = continueAt ? 'inline-flex' : 'none';
+  if (continueAt) els.btnContinueRun.textContent = `Continue at page ${continueAt} of ${job.preset.page_end}`;
+
+  // A run that met an access block goes on with fewer workers: the slider follows it.
+  const blockedNow = Boolean(job && !job.isFinished && (job.accessLimitCount || 0) > 0);
+  if (blockedNow !== runBlocked) {
+    runBlocked = blockedNow;
+    updateWorkerCap(blockedNow ? job.settings?.concurrentWorkers : null);
+  }
 
   els.backpressureBadge.style.display = snapshot.backpressureActive ? 'inline-flex' : 'none';
   els.stopReasonText.textContent = job?.stopReason ? `Stop: ${job.stopReason}` : '';
@@ -458,10 +474,15 @@ async function targetUrlForCap() {
   }
 }
 
-/** The slider shows the cap of the host the run reads: 4 on amazon.com, 50 on the local mock server. */
-async function updateWorkerCap() {
-  const limits = requestLimitsForUrl(await targetUrlForCap());
-  workerCap = limits.maxWorkers;
+/**
+ * The slider shows the cap of the host the run reads: 10 on amazon.com, 50 on the local mock server, and the lower
+ * after-block cap while the shown run met an access block. `runWorkers` = the worker count that run goes on with.
+ */
+async function updateWorkerCap(runWorkers = null) {
+  const url = await targetUrlForCap();
+  const limits = requestLimitsForUrl(url);
+  workerCap = workerCapFor(url, { blocked: runBlocked });
+  warnAboveWorkers = limits.local ? 5 : limits.workersAfterBlock;
   els.inputWorkersRange.max = String(workerCap);
   els.inputWorkersNum.max = String(workerCap);
   els.workersRangeLabel.textContent = limits.local
@@ -469,13 +490,15 @@ async function updateWorkerCap() {
     : `Concurrent Workers (1–${workerCap}, ${limits.pauseMinMs / 1000}–${limits.pauseMaxMs / 1000} s pause)`;
   els.concurrencyWarning.textContent = limits.local
     ? 'High concurrency (>5 workers) is intended for Mock Server / authorized benchmark testing only.'
-    : `amazon.com allows at most ${workerCap} workers.`;
+    : `More than ${limits.workersAfterBlock} workers raise the chance of a CAPTCHA. After the first block the run goes on with at most ${limits.workersAfterBlock}.`;
   const current = Number.parseInt(els.inputWorkersNum.value, 10) || 2;
-  if (current > workerCap) {
-    els.inputWorkersRange.value = workerCap;
-    els.inputWorkersNum.value = workerCap;
-    els.workersLiveHint.textContent = `${workerCap} workers`;
+  const shown = Math.min(workerCap, Number.isInteger(runWorkers) ? runWorkers : current);
+  if (shown !== current) {
+    els.inputWorkersRange.value = shown;
+    els.inputWorkersNum.value = shown;
+    els.workersLiveHint.textContent = `${shown} worker${shown > 1 ? 's' : ''}`;
   }
+  updateConcurrencyWarning(shown);
 }
 
 async function loadPresets() {
@@ -546,6 +569,12 @@ els.btnResume.addEventListener('click', async () => {
   await refreshState();
 });
 
+els.btnContinueRun.addEventListener('click', async () => {
+  const resp = await sendSwMessage({ type: 'SW_CONTINUE_RUN' });
+  if (!resp?.ok) showAlert(resp?.error);
+  await refreshState();
+});
+
 els.btnShowBlocked.addEventListener('click', async () => {
   const resp = await sendSwMessage({ type: 'SW_SHOW_BLOCKED_PAGE' });
   if (!resp?.ok) showAlert(resp?.error);
@@ -592,6 +621,8 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
   if (msg?.type === 'SYNC_STATE_CHANGED') {
     loadPresets();
+    // An ended run that was sent meanwhile can no longer be continued: read the state again.
+    if (latestSnapshot?.job?.isFinished) refreshState();
   }
 });
 

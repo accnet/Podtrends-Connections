@@ -38,6 +38,12 @@ def test_real_host_worker_cap_and_pause(page: tuple[Page, str]) -> None:
             localhost: m.requestLimitsForUrl('http://localhost:9000/s'),
             other: m.requestLimitsForUrl('https://example.org/'),
             capAmazon10: m.capWorkers(10, amazon),
+            capAmazon12: m.capWorkers(12, amazon),
+            blocked10: m.capWorkers(10, amazon, { blocked: true }),
+            blocked3: m.capWorkers(3, amazon, { blocked: true }),
+            blockedDefault: m.capWorkers(undefined, amazon, { blocked: true }),
+            blockedMock40: m.capWorkers(40, 'http://127.0.0.1:8787/s', { blocked: true }),
+            capFor: [m.workerCapFor(amazon), m.workerCapFor(amazon, { blocked: true }), m.workerCapFor('http://127.0.0.1:8787/s')],
             capAmazonDefault: m.capWorkers(undefined, amazon),
             capMock10: m.capWorkers(10, 'http://127.0.0.1:8787/s'),
             capMock60: m.capWorkers(60, 'http://127.0.0.1:8787/s'),
@@ -49,13 +55,18 @@ def test_real_host_worker_cap_and_pause(page: tuple[Page, str]) -> None:
         }""",
         base,
     )
-    assert r["amazon"]["maxWorkers"] == 4 and r["amazon"]["defaultWorkers"] == 2 and r["amazon"]["real"] is True
+    assert r["amazon"]["maxWorkers"] == 10 and r["amazon"]["defaultWorkers"] == 2 and r["amazon"]["real"] is True
+    assert r["amazon"]["workersAfterBlock"] == 4 and r["mock"]["workersAfterBlock"] == 4
     assert (r["amazon"]["pauseMinMs"], r["amazon"]["pauseMaxMs"]) == (800, 1600)
-    assert r["bare"]["maxWorkers"] == 4
+    assert r["bare"]["maxWorkers"] == 10
     assert r["mock"]["maxWorkers"] == 50 and r["mock"]["pauseMaxMs"] == 0
     assert r["localhost"]["local"] is True
-    assert r["other"]["maxWorkers"] == 4  # unknown hosts are treated like amazon.com
-    assert (r["capAmazon10"], r["capAmazonDefault"], r["capMock10"], r["capMock60"], r["capZero"]) == (4, 2, 10, 50, 1)
+    assert r["other"]["maxWorkers"] == 10  # unknown hosts are treated like amazon.com
+    assert (r["capAmazon10"], r["capAmazonDefault"], r["capMock10"], r["capMock60"], r["capZero"]) == (10, 2, 10, 50, 1)
+    assert r["capAmazon12"] == 10
+    # After an access block a run keeps at most 4 workers, and never gets more than it asked for.
+    assert (r["blocked10"], r["blocked3"], r["blockedDefault"], r["blockedMock40"]) == (4, 3, 2, 4)
+    assert r["capFor"] == [10, 4, 50]
     assert r["pauseLow"] == 800 and r["pauseHigh"] == 1600 and r["pauseMock"] == 0
 
 

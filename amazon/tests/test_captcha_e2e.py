@@ -209,3 +209,83 @@ def test_resume_after_chrome_restarted_the_service_worker(
     )
     assert result == {"waiting": "paused_rate_limit", "resumed": True, "status": "completed", "pages": 4}
     assert [(p["n"], p["status"]) for p in _pages(panel)] == [(n, "success") for n in range(1, 5)]
+
+
+def _scale_logs(panel: Page) -> list[str]:
+    return panel.evaluate(
+        """async () => {
+          const db = await import('/src/shared/db.js');
+          const job = await db.getLatestJob();
+          return (await db.getRequestLogsByJob(job.jobId, 0))
+            .filter((l) => l.taskType === 'RUNTIME_SCALE')
+            .map((l) => l.result);
+        }"""
+    )
+
+
+@pytest.mark.parametrize("where", ["list", "detail"])
+def test_first_block_brings_a_run_down_to_four_workers_until_it_ends(
+    mv3_extension_context, reset_mock_server: str, reset_fake_collector: str, where: str
+) -> None:
+    """1.1.3: amazon.com allows up to 10 workers; nothing above 4 was measured, so a block ends the faster pace."""
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    context, panel = _setup(mv3_extension_context, mock_url, fake_url)
+    if where == "list":
+        _mock(mock_url, serp_checkpoint_on_page=3, detail_delay_min_ms=300, detail_delay_max_ms=300)
+    else:
+        _mock(mock_url, rate_limit_after_n=3, rate_limit_mode="checkpoint", serp_delay_ms=150)
+    _start(panel, workers=8)
+    assert _state(panel)["job"]["settings"]["concurrentWorkers"] == 8
+
+    # Several workers can meet the block at the same moment: each is counted, the pace falls once.
+    def blocked():
+        job = _state(panel)["job"]
+        return job if job["status"] == "paused_rate_limit" and job["accessLimitCount"] >= 1 else None
+
+    job = _wait(blocked, what="first block")
+    assert job["settings"]["concurrentWorkers"] == 4
+    assert _state(panel)["metrics"]["concurrentWorkers"] == 4
+    assert _scale_logs(panel) == ["Scaled workers: 8 -> 4 after an access block (kept until the run ends)"]
+
+    # The side panel follows: the slider ends at 4 and shows 4.
+    _wait(lambda: panel.get_attribute("#inputWorkersRange", "max") == "4", what="slider capped")
+    assert panel.input_value("#inputWorkersNum") == "4"
+
+    # A person cannot raise it again in this run, and may still lower it.
+    _rpc(panel, {"type": "SW_UPDATE_SETTINGS", "settings": {"concurrentWorkers": 9}})
+    assert _state(panel)["job"]["settings"]["concurrentWorkers"] == 4
+    _rpc(panel, {"type": "SW_UPDATE_SETTINGS", "settings": {"concurrentWorkers": 3}})
+    assert _state(panel)["job"]["settings"]["concurrentWorkers"] == 3
+    _rpc(panel, {"type": "SW_UPDATE_SETTINGS", "settings": {"concurrentWorkers": 10}})
+    assert _state(panel)["job"]["settings"]["concurrentWorkers"] == 4
+
+    _mock(mock_url, serp_checkpoint_on_page=None, rate_limit_after_n=None, detail_delay_min_ms=5, detail_delay_max_ms=10)
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    done = _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})["state"]
+    assert done["job"]["status"] == "completed" and done["job"]["pagesCollected"] == 5
+    assert done["metrics"]["completedTasks"] == 30 and done["metrics"]["failedTasks"] == 0
+    assert done["job"]["settings"]["concurrentWorkers"] == 4
+    # The run ended: the slider shows the cap of the host again (10 for amazon.com, 50 for the local test server).
+    _wait(lambda: int(panel.get_attribute("#inputWorkersRange", "max")) >= 10, what="slider cap of the host again")
+
+    # The next run starts with what it asks for again.
+    _fresh(panel)
+    _start(panel, workers=8)
+    assert _state(panel)["job"]["settings"]["concurrentWorkers"] == 8
+    _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})
+
+
+def test_a_block_changes_nothing_for_a_run_of_four_workers_or_fewer(
+    mv3_extension_context, reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    context, panel = _setup(mv3_extension_context, mock_url, fake_url)
+    _mock(mock_url, serp_checkpoint_on_page=3)
+    _start(panel, workers=3)
+    job = _wait_blocked(panel)
+    assert job["settings"]["concurrentWorkers"] == 3
+    assert _scale_logs(panel) == []
+    _mock(mock_url, serp_checkpoint_on_page=None)
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    done = _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})["state"]
+    assert done["job"]["status"] == "completed" and done["job"]["settings"]["concurrentWorkers"] == 3

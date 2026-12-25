@@ -47,6 +47,8 @@ class MockState:
         self.rate_limit_mode: str = "429"  # "429" | "503" | "captcha_200" | "403" | "checkpoint"
         self.serp_captcha_on_page: int | None = None
         self.serp_checkpoint_on_page: int | None = None  # redirect to /checkpoint/continue, as amazon.com does
+        # HTTP 200 at the list address without products or CAPTCHA form (amazon.com, 2026-12-25, page 168)
+        self.serp_soft_block_on_page: int | None = None
         self.slow_asins: dict[str, float] = {}  # asin -> delay_ms
         self.transient_fail_remaining: dict[str, int] = {}  # asin -> remaining 502 count
         self.not_found_asins: set[str] = set()
@@ -106,6 +108,7 @@ async def api_config(payload: dict[str, Any]) -> JSONResponse:
         "rate_limit_mode",
         "serp_captcha_on_page",
         "serp_checkpoint_on_page",
+        "serp_soft_block_on_page",
     ):
         if key in payload:
             setattr(STATE, key, payload[key])
@@ -154,6 +157,16 @@ async def search_results(
     if STATE.serp_captcha_on_page is not None and page >= STATE.serp_captcha_on_page:
         STATE.record_status(200)
         return HTMLResponse(build_captcha_html(), status_code=200)
+
+    if STATE.serp_soft_block_on_page is not None and page >= STATE.serp_soft_block_on_page:
+        STATE.record_status(200)
+        return HTMLResponse(
+            "<!doctype html><html><head><title>Amazon.com</title></head><body>"
+            "<div class='a-box'><h4>Click the button below to continue shopping</h4>"
+            "<form method='get' action=''><button type='submit' class='a-button-text'>Continue shopping</button></form>"
+            "</div></body></html>",
+            status_code=200,
+        )
 
     if STATE.serp_checkpoint_on_page is not None and page >= STATE.serp_checkpoint_on_page:
         STATE.record_status(302)

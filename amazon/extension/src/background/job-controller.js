@@ -660,15 +660,20 @@ export class JobController {
       }
 
       const pageData = extractResp.data;
-      // No products on an address that is not the list: Amazon sent the tab elsewhere. Not the end of the list.
-      if (
-        !pageData.restricted &&
-        !pageData.items?.length &&
-        !samePath(pageData.pageContext?.sourceUrl, expectedUrl)
-      ) {
-        pageData.restricted = true;
-        pageData.accessSignal = ACCESS_SIGNAL.UNEXPECTED_PAGE;
-        pageData.errorReason = 'Amazon opened another page instead of the list';
+      // No products where the list should be is not the end of the list:
+      //  - on another address, Amazon sent the tab elsewhere;
+      //  - on the list address of a preset run, or after the first page of any run, Amazon showed a page of its own
+      //    there (2026-12-25, page 168: a CAPTCHA without the known form, read as an empty last page by 1.1.3).
+      // A person looks at the page; Resume reads it again. Only a first page without results ends a manual run.
+      if (!pageData.restricted && !pageData.items?.length) {
+        const elsewhere = !samePath(pageData.pageContext?.sourceUrl, expectedUrl);
+        if (elsewhere || this.job.preset || this.job.pagesCollected > 0) {
+          pageData.restricted = true;
+          pageData.accessSignal = ACCESS_SIGNAL.UNEXPECTED_PAGE;
+          pageData.errorReason = elsewhere
+            ? 'Amazon opened another page instead of the list'
+            : 'The list page shows no products (a CAPTCHA or another Amazon page)';
+        }
       }
       // A blocked page does not say its number, so it must not be stored over page 1.
       const pageNumber = pageData.restricted

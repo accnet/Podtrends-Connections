@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.1.3`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.1.4`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -42,6 +42,7 @@ Chrome Manifest V3 Extension (`v1.1.3`) built under a strict **Data Contract Fir
 - **CAPTCHA (1.1.1).** A CAPTCHA form, a redirect to `/checkpoint/...`, or a page without products at another address pauses the list reader and every detail worker at once. The icon shows `!`, and *Open the CAPTCHA page* brings the blocked page to the front. A person solves it and presses *Resume*; the run continues at the blocked page, also after the tab was closed or Chrome restarted the service worker. The extension never solves a CAPTCHA and never resumes by itself. *Stop* ends the run as `stopped`, so the server does not take it as a snapshot.
 - **Repeated pages and automatic sync (1.1.2).** Amazon repeats a whole list page now and then and the list goes on: such a page is kept and the run continues. Only 3 repeated pages in a row end the run as a pagination loop (`ABNORMAL_DUPLICATE_PAGE`); 1.1.1 ended at the first one. Automatic sync no longer depends on the answer stored at the last *Test connection*: turning the switch on asks the server at once, and a run that ends while the stored answer says "off" asks once more before it stays local.
 - **Up to 10 workers and Continue (1.1.3).** The worker slider on amazon.com goes to 10. A live 136-page run at 4 workers met no block; nothing above 4 was measured, so the first block of a run (CAPTCHA, 429, 403, 503) brings it down to 4 workers until it ends, and the side panel warns above 4. *Continue at page N* appears for a preset run that ended at a repeated page before its last page and was not sent as ended: the run is opened again and reads on in the same session, without fetching anything it already has.
+- **A list page without products is a block (1.1.4).** In a preset run, and after the first page of any run, a list page that shows no product pauses the run like a CAPTCHA (and brings it down to 4 workers) instead of ending it: on 2026-12-25 amazon.com answered page 168 with a page of its own at the list address, without the known CAPTCHA form, and 1.1.3 ended the run as completed and sent it. A person gets past the page and presses *Resume*; the run reads that page again.
 - **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---

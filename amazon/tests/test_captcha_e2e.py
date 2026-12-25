@@ -289,3 +289,48 @@ def test_a_block_changes_nothing_for_a_run_of_four_workers_or_fewer(
     assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
     done = _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})["state"]
     assert done["job"]["status"] == "completed" and done["job"]["settings"]["concurrentWorkers"] == 3
+
+
+def test_list_page_without_products_pauses_the_run_instead_of_ending_it(
+    mv3_extension_context, reset_mock_server: str, reset_fake_collector: str
+) -> None:
+    """
+    1.1.4. amazon.com, 2026-12-25: page 168 came back with HTTP 200 at the list address, without products and without
+    the CAPTCHA form. 1.1.3 read it as an empty last page, ended the run as completed and sent it.
+    """
+    mock_url, fake_url = reset_mock_server, reset_fake_collector
+    context, panel = _setup(mv3_extension_context, mock_url, fake_url)
+    _mock(mock_url, serp_soft_block_on_page=3, detail_delay_min_ms=300, detail_delay_max_ms=300)
+    _start(panel, workers=8)
+    job = _wait_blocked(panel)
+    assert job["isFinished"] is False and job["status"] == "paused_rate_limit"
+    assert job["blocked"]["where"] == "list" and job["blocked"]["page"] == 3
+    assert job["blocked"]["signal"] == "UNEXPECTED_PAGE" and "page=3" in job["blocked"]["url"]
+    assert "shows no products" in job["lastAlert"]
+    assert job["settings"]["concurrentWorkers"] == 4, "an unrecognised block slows the run down like any other"
+    assert [(p["n"], p["status"]) for p in _pages(panel)] == [(1, "success"), (2, "success"), (3, "blocked")]
+
+    # Nothing is asked for while it waits, and nothing was sent as an ended run.
+    time.sleep(0.6)
+    before = _requests(mock_url)
+    time.sleep(1.2)
+    assert _requests(mock_url) == before
+    assert not [r for r in _fake(fake_url)["requests"] if r["kind"] == "finalize"]
+    panel.wait_for_selector("#btnShowBlocked", state="visible", timeout=3000)
+
+    # Resume while the page is still there: one more look, and the run waits again.
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    _wait_blocked(panel, 2)
+
+    # The person got past the page: Resume reads page 3 and the run goes to its last page.
+    _mock(mock_url, serp_soft_block_on_page=None, detail_delay_min_ms=5, detail_delay_max_ms=10)
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    done = _rpc(panel, {"type": "SW_WAIT_FOR_COMPLETION", "timeoutMs": 30000})["state"]
+    assert done["job"]["status"] == "completed" and done["job"]["stopReason"] == "MAX_PAGES_REACHED"
+    assert [(p["n"], p["status"], p["items"]) for p in _pages(panel)] == [(n, "success", 8) for n in range(1, 6)]
+    assert done["metrics"]["completedTasks"] == 30 and done["metrics"]["failedTasks"] == 0
+
+    _rpc(panel, {"type": "SYNC_NOW"})
+    assert _rpc(panel, {"type": "SYNC_WAIT_IDLE"})["view"]["sessions"][0]["status"] == "finalized"
+    (session,) = _fake(fake_url)["sessions"].values()
+    assert session["body"]["collection_status"] == "completed"

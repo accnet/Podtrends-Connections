@@ -1,6 +1,6 @@
 # Amazon Collector V1 — Chrome Manifest V3 (Data Contract First)
 
-**Amazon Collector** (`v1.1.4`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+**Amazon Collector** (`v1.1.5`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 Extension chỉ thu thập đúng các trường dữ liệu được backend Best Sale sử dụng (`ProductPayload`, `PageMessage`, `detail_records`, `SnapshotCompleteness`), không thu thập dữ liệu dư thừa, không tính toán trước các chỉ số thuộc trách nhiệm backend (`Merch BSR`, `Rank Surge`, `Sales Estimate`, `Daily Signals`), và tách biệt hoàn toàn metadata vận hành/logs/benchmark khỏi gói dữ liệu sản phẩm xuất sang backend.
 
@@ -119,6 +119,7 @@ amazon/
 6. **Trang lặp và sync tự động (1.1.2)**: Amazon thỉnh thoảng lặp lại nguyên một trang rồi danh sách vẫn tiếp tục; trang đó được giữ và run chạy tiếp. Chỉ khi 3 trang liên tiếp đều lặp thì run mới dừng vì vòng lặp phân trang (`ABNORMAL_DUPLICATE_PAGE`); bản 1.1.1 dừng ngay ở trang lặp đầu tiên. Sync tự động không còn phụ thuộc vào câu trả lời lưu từ lần *Test connection* gần nhất: bật công tắc là hỏi lại server ngay, và run kết thúc khi câu trả lời đã lưu còn là "tắt" sẽ hỏi lại một lần trước khi để dữ liệu ở máy.
 7. **Tối đa 10 worker và Continue (1.1.3)**: thanh trượt trên amazon.com lên tới 10. Run live 136 trang ở 4 worker không bị chặn lần nào; trên 4 worker chưa đo, nên lần bị chặn đầu tiên trong một run (CAPTCHA, 429, 403, 503) sẽ hạ run về 4 worker cho tới khi kết thúc, và Side Panel cảnh báo khi chọn trên 4. Nút *Continue at page N* hiện với run preset đã kết thúc ở một trang lặp trước trang cuối và chưa được gửi ở trạng thái kết thúc: run được mở lại và đọc tiếp trong cùng session, không tải lại thứ đã có.
 8. **Trang danh sách không có sản phẩm là bị chặn (1.1.4)**: trong run preset, và sau trang đầu của mọi run, trang danh sách không hiện sản phẩm nào sẽ làm run tạm dừng như khi gặp CAPTCHA (và hạ về 4 worker) thay vì kết thúc. Ngày 2026-12-25 amazon.com trả trang 168 bằng một trang riêng ngay tại địa chỉ danh sách, không có form CAPTCHA quen thuộc; bản 1.1.3 đã kết thúc run ở trạng thái completed và gửi đi. Người dùng vượt qua trang đó rồi bấm *Resume*; run đọc lại đúng trang ấy.
+9. **Trang danh sách không tải được (1.1.5)**: extension tự mở lại tối đa 2 lần (sau 3 giây và 10 giây). Nếu vẫn không tải được, run tạm dừng, icon hiện `!`, bấm *Resume* để mở lại đúng trang đó; run không bị kết thúc. Ngày 2026-12-26 một trang tải quá 25 giây (115/200) đã kết thúc run của bản 1.1.4; run bị gửi đi và không quét tiếp được.
 
 ---
 

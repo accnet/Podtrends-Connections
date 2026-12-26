@@ -86,6 +86,9 @@ export class JobController {
     this._badgeText = null;
     /** The run whose list this service worker reads; null after a restart. */
     this._lifecycleJobId = null;
+    /** How long one list page may load, and the waits before the page is opened again (1.1.5). */
+    this.listPageTimeoutMs = 25000;
+    this.listPageRetryDelaysMs = [3000, 10000];
     /** Called with the job when a preset run ended (completed, stopped, failed). Set by the service worker. */
     this.onPresetRunEnded = null;
   }
@@ -598,13 +601,13 @@ export class JobController {
     let resumedAfterBlock = false;
 
     if (resumeUrl) {
-      await this._navigateTabAndWait(tabId, resumeUrl);
+      tabId = await this._openListPage(jobId, tabId, resumeUrl);
     } else if (settings.startPage > 1) {
       const tab = await chrome.tabs.get(tabId);
       const jumpUrl = this._buildStartPageUrl(tab.url, settings.startPage);
       if (jumpUrl && jumpUrl !== tab.url) {
         expectedUrl = jumpUrl;
-        await this._navigateTabAndWait(tabId, jumpUrl);
+        tabId = await this._openListPage(jobId, tabId, jumpUrl);
       }
     }
 
@@ -636,8 +639,7 @@ export class JobController {
           extractResp.data.items.length > 0 &&
           extractResp.data.pageContext?.pageNumber === expectedPage;
         if (!landed) {
-          tabId = await this._recoverTab(this.job);
-          await this._navigateTabAndWait(tabId, expectedUrl);
+          tabId = await this._openListPage(jobId, tabId, expectedUrl);
           continue;
         }
       }
@@ -942,7 +944,7 @@ export class JobController {
       }
 
       expectedUrl = pageData.pageContext.nextPageUrl;
-      await this._navigateTabAndWait(tabId, expectedUrl);
+      tabId = await this._openListPage(jobId, tabId, expectedUrl);
     }
 
     if (!this.job || this.job.jobId !== jobId) return;
@@ -1516,6 +1518,58 @@ export class JobController {
     }
   }
 
+  /**
+   * Opens a list page of the run. A page that does not load is opened again; when it still does not load, the run
+   * pauses and Resume opens the same page. It never ends the run: an ended run is sent at once and cannot go on
+   * (2026-12-26: one slow page, 115 of 200, ended a run of 1.1.4).
+   * Returns the tab id, which changes when the tab was closed. The caller checks for a stopped run.
+   */
+  async _openListPage(jobId, tabId, url) {
+    const over = () => !this.job || this.job.jobId !== jobId || this.job.isFinished || this.job.status === JOB_STATUS.STOPPED;
+    for (let failed = 0; !over(); ) {
+      let reason;
+      try {
+        tabId = await this._recoverTab(this.job);
+        await this._navigateTabAndWait(tabId, url, this.listPageTimeoutMs);
+        return tabId;
+      } catch (err) {
+        reason = err?.message || String(err);
+      }
+      if (over()) break;
+      const delayMs = this.listPageRetryDelaysMs[failed];
+      failed += 1;
+      const giveUp = delayMs === undefined;
+      await addRequestLog({
+        jobId,
+        asin: '-',
+        taskType: 'LISTING_RETRY',
+        httpStatus: 'NAV_ERR',
+        responseTimeMs: null,
+        isNetworkRequest: false,
+        ok: false,
+        result: giveUp ? 'AUTO_PAUSED' : `Opening the page again in ${delayMs / 1000} s`,
+        errorReason: reason,
+      });
+      if (over()) break;
+      if (!giveUp) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      } else if (this.job.status === JOB_STATUS.RUNNING) {
+        failed = 0;
+        this.workerPool?.pause(POOL_STATE.PAUSED);
+        this.job.status = JOB_STATUS.PAUSED;
+        const page = this.job.pageStart + this.job.pagesCollected;
+        this.job.lastAlert = `Auto-paused: list page ${page} did not load after ${this.listPageRetryDelaysMs.length + 1} tries. Check the connection, then press Resume.`;
+        await saveJob(this.job);
+        this._broadcastStateImmediate();
+      } else {
+        failed = 0; // paused meanwhile, by the person or by a blocked detail page
+      }
+      // Also when the person paused the run, or a detail page was blocked, while the page was loading.
+      await this._waitWhileJobPaused();
+    }
+    return tabId;
+  }
+
   async _navigateTabAndWait(tabId, targetUrl, timeoutMs = 25000) {
     await chrome.tabs.update(tabId, { url: targetUrl });
 
@@ -1620,9 +1674,12 @@ export class JobController {
     this._broadcastStateImmediate();
   }
 
-  /** "!" on the toolbar icon while a CAPTCHA waits for the person. */
+  /** "!" on the toolbar icon while a CAPTCHA, or a list page that does not load, waits for the person. */
   _updateBadge() {
-    const text = this.job?.status === JOB_STATUS.PAUSED_RATE_LIMIT && !this.job.isFinished ? '!' : '';
+    const waits =
+      this.job?.status === JOB_STATUS.PAUSED_RATE_LIMIT ||
+      (this.job?.status === JOB_STATUS.PAUSED && Boolean(this.job.lastAlert));
+    const text = waits && !this.job.isFinished ? '!' : '';
     if (text === this._badgeText) return;
     this._badgeText = text;
     try {

@@ -49,6 +49,9 @@ class MockState:
         self.serp_checkpoint_on_page: int | None = None  # redirect to /checkpoint/continue, as amazon.com does
         # HTTP 200 at the list address without products or CAPTCHA form (amazon.com, 2026-12-25, page 168)
         self.serp_soft_block_on_page: int | None = None
+        # The next N requests of this page hang (amazon.com, 2026-12-26, page 115)
+        self.serp_hang_on_page: int | None = None
+        self.serp_hang_times: int = 0
         self.slow_asins: dict[str, float] = {}  # asin -> delay_ms
         self.transient_fail_remaining: dict[str, int] = {}  # asin -> remaining 502 count
         self.not_found_asins: set[str] = set()
@@ -109,6 +112,8 @@ async def api_config(payload: dict[str, Any]) -> JSONResponse:
         "serp_captcha_on_page",
         "serp_checkpoint_on_page",
         "serp_soft_block_on_page",
+        "serp_hang_on_page",
+        "serp_hang_times",
     ):
         if key in payload:
             setattr(STATE, key, payload[key])
@@ -153,6 +158,10 @@ async def search_results(
     STATE.serp_requests += 1
     if STATE.serp_delay_ms > 0:
         await asyncio.sleep(STATE.serp_delay_ms / 1000.0)
+
+    if page == STATE.serp_hang_on_page and STATE.serp_hang_times > 0:
+        STATE.serp_hang_times -= 1
+        await asyncio.sleep(6)
 
     if STATE.serp_captcha_on_page is not None and page >= STATE.serp_captcha_on_page:
         STATE.record_status(200)

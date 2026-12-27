@@ -6,6 +6,7 @@ import { JobController } from './job-controller.js';
 import { ALARM_SYNC_CONTINUE, CollectorSyncClient, browserPlatform } from './sync-client.js';
 import { readSyncView, saveConnectionSettings } from './sync-view.js';
 import { getJob, getPageMessagesByJob, getSessionDetailsByJob } from '../shared/db.js';
+import { DONE_STATUSES, getOutboxSession } from '../shared/outbox.js';
 import { saveSyncSettings } from '../shared/sync-store.js';
 
 const controller = new JobController();
@@ -27,7 +28,13 @@ const syncClient = new CollectorSyncClient(
 );
 
 // Automatic sync after a preset run ended: only when switched on here and allowed by the last hello.
-controller.onPresetRunEnded = (job) => syncClient.start('automatic', [job.jobId]);
+controller.onPresetRunEnded = async (job) => {
+  // A BSR update syncs while it runs: that sync may still be busy, and may already have sent the end too.
+  await syncClient.idle();
+  if (DONE_STATUSES.includes((await getOutboxSession(job.jobId))?.status)) return;
+  await syncClient.start('automatic', [job.jobId]);
+};
+controller.onBsrReadings = (job) => syncClient.start('automatic', [job.jobId], { duringRun: true });
 
 // Open Side Panel automatically when user clicks the extension toolbar icon
 if (chrome.sidePanel?.setPanelBehavior) {
@@ -98,6 +105,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           if (!preset) throw new Error(`Unknown preset: ${message.kind}`);
           const res = await controller.startPreset({ preset, settingsOverride: message.settings || {} });
           sendResponse(res);
+          return;
+        }
+
+        case 'SW_COUNT_BSR_TARGETS': {
+          const { asins, ...about } = await syncClient.bsrTargets();
+          sendResponse({ ok: true, total: asins.length, ...about });
           return;
         }
 

@@ -17,6 +17,16 @@ export const SESSION_KIND = Object.freeze({
  */
 export const BSR_REFRESH_KIND = 'bsr_refresh';
 
+/** While a BSR update runs, its readings are sent each time this many more products were read (1.3.0). */
+export const BSR_SYNC_EVERY = 100;
+
+/** Products one worker reads in a minute on amazon.com: 58 a minute with 4 workers, live run of 2026-12-27. */
+const READS_PER_WORKER_MINUTE = 14.5;
+
+export function estimateReadMs(products, workers) {
+  return (products / (READS_PER_WORKER_MINUTE * Math.max(1, workers))) * 60000;
+}
+
 export const PRESET_LABELS = Object.freeze({
   [SESSION_KIND.BEST_SELLERS_MAIN]: 'Best Sellers MAIN',
   [SESSION_KIND.NEW_ARRIVALS_90D]: 'New Arrivals 90D',

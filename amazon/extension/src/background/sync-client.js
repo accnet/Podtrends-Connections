@@ -150,7 +150,7 @@ export class CollectorSyncClient {
   }
 
   /** Starts a sync and returns at once. A second call while one runs changes nothing. */
-  async start(trigger, jobIds = null) {
+  async start(trigger, jobIds = null, { duringRun = false } = {}) {
     if (this.running) return { started: false, reason: 'running' };
     if (trigger === 'automatic') {
       const [settings, connection, active] = await Promise.all([
@@ -172,6 +172,8 @@ export class CollectorSyncClient {
         active: true,
         trigger,
         job_ids: jobIds,
+        // Set for a BSR update that goes on: what was read so far is sent, the session stays open.
+        during_run: duringRun,
         started_at: nowIso(),
         finished_at: null,
         next_retry_at: null,
@@ -302,7 +304,7 @@ export class CollectorSyncClient {
       if (DONE_STATUSES.includes(record.status) || record.status === OUTBOX_STATUS.BLOCKED) continue;
       if (job.job_ids && !job.job_ids.includes(record.job_id)) continue;
       const ended = Boolean((await this.data.getJob(record.job_id))?.isFinished);
-      if (job.trigger === 'automatic' && !ended) continue;
+      if (job.trigger === 'automatic' && !ended && !job.during_run) continue;
       // A session is tried once while its run goes on and once more after the run ended.
       out.push({ record, key: `${record.job_id}:${ended}` });
     }

@@ -1,5 +1,5 @@
 """
-BSR update (1.2.0): the run reads only the products Merch Research names, opens no list page, and is synced as kind
+BSR update (1.2.0, card with count and progress 1.3.0): the run reads only the products Merch Research names, opens no list page, and is synced as kind
 `bsr_refresh`. Mock Amazon server and fake Collector Sync API only.
 """
 
@@ -74,7 +74,9 @@ def test_the_panel_reads_only_the_named_products_and_syncs_them(ready) -> None:
     context, panel, mock_url, fake_url = ready
     tabs = len(context.pages)
     panel.select_option("#selectPreset", "bsr_refresh")
-    _wait(lambda: "20 hours" in (panel.text_content("#presetSummary") or ""), what="summary")
+    _wait(lambda: panel.text_content("#bsrDueCount") == "12", what="count before Start")
+    assert "20 hours" in panel.text_content("#bsrDueText") and "List of today" in panel.text_content("#bsrListAge")
+    assert _state(panel)["job"] is None and _mock(mock_url)["detail_requests"] == 0
     assert not panel.is_visible("#inputMaxPages") and panel.get_attribute("#inputWorkersRange", "max") == "50"
     panel.evaluate("() => { const w = document.getElementById('inputWorkersNum'); w.value = 1; w.dispatchEvent(new Event('change')); }")
     panel.click("#btnStart")
@@ -193,7 +195,97 @@ def test_nothing_starts_without_targets_or_server_support(ready) -> None:
     ):
         httpx.post(f"{fake_url}/api/fake/config", json=config)
         panel.click("#btnStart")
-        _wait(lambda: said in (panel.text_content("#presetSummary") or ""), what=said)
+        _wait(lambda: said in (panel.text_content("#bsrDueText") or ""), what=said)
         assert not panel.is_disabled("#btnStart")
     assert _state(panel)["job"] is None and _outbox(panel) == []
     assert _mock(mock_url)["detail_requests"] == 0
+
+
+def _text(panel: Page, name: str) -> str:
+    return panel.text_content(f"#{name}") or ""
+
+
+def test_the_card_counts_before_start_and_warns_about_an_old_list(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    old = {"total": 12, "main": 9, "new_arrivals": 3, "snapshot_captured_at": "2026-01-02T00:30:00Z"}
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_about": old})
+    panel.select_option("#selectPreset", "manual")
+    assert not panel.is_visible("#bsrCard")
+    panel.select_option("#selectPreset", "bsr_refresh")
+    _wait(lambda: _text(panel, "bsrDueCount") == "12", what="count")
+    assert "MAIN 9 · New Arrivals 3" in _text(panel, "bsrDueText") and "About 1 min" in _text(panel, "bsrDueText")
+    assert "not ready yet" in _text(panel, "bsrListAge")
+    assert not panel.is_visible("#bsrProgress") and not panel.is_visible("#btnExportCsv")
+
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": TARGETS[:5], "bsr_about": {}})
+    panel.click("#btnBsrCheck")
+    _wait(lambda: _text(panel, "bsrDueCount") == "5" and "List of today" in _text(panel, "bsrListAge"), what="new count")
+    assert _state(panel)["job"] is None and _mock(mock_url)["detail_requests"] == 0
+    panel.select_option("#selectPreset", "manual")
+    assert not panel.is_visible("#bsrCard") and panel.is_visible("#btnExportCsv")
+
+
+def test_the_card_follows_reading_and_updating(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    panel.select_option("#selectPreset", "bsr_refresh")
+    _mock(mock_url, rate_limit_after_n=4, rate_limit_mode="checkpoint")
+    httpx.post(f"{fake_url}/api/fake/config", json={"sync": {"manual": True, "automatic": True}})
+    _rpc(panel, {"type": "SYNC_SET_AUTOMATIC", "automatic": True})
+    assert _rpc(panel, START)["ok"] is True
+    _wait(lambda: "solve the CAPTCHA" in _text(panel, "bsrReadText"), what="waiting for the person")
+    read = _state(panel)["bsr"]["read"]
+    assert 0 < read < 12 and not panel.is_visible("#bsrDue")
+    assert _text(panel, "bsrReadCount").startswith(f"{read} / 12")
+    # What was read is sent while the run waits; the session stays open.
+    _wait(lambda: _text(panel, "bsrSentCount").startswith(f"{read} / 12"), what="sent while waiting")
+    (session,) = _fake(fake_url)["sessions"].values()
+    assert session["status"] == "open" and len(_sent(session)) == read
+
+    _mock(mock_url, rate_limit_after_n=None)
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": []})
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    _done(panel)
+    _wait(lambda: "All readings are in Merch Research" in _text(panel, "bsrSentText"), what="all sent")
+    assert _text(panel, "bsrReadCount") == "12 / 12 · 100%" and _text(panel, "bsrSentCount") == "12 / 12 · 100%"
+    assert "Finished after" in _text(panel, "bsrReadText")
+    assert [_text(panel, i) for i in ("bsrWithBsr", "bsrWithout", "bsrNotFound", "bsrFailed")] == ["11", "1", "0", "0"]
+    _wait(lambda: "Nothing to update" in _text(panel, "bsrDueText"), what="counted again after the sync")
+    (session,) = _fake(fake_url)["sessions"].values()
+    asins = [d["asin"] for d in _sent(session)]
+    assert session["status"] == "finalized" and sorted(asins) == sorted(TARGETS), "each reading is sent once"
+
+
+def test_a_long_run_is_sent_in_parts_and_finalized_once(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    many = [index_to_asin(n) for n in range(1, 251)]
+    _mock(mock_url, detail_delay_min_ms=60, detail_delay_max_ms=60)
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": many, "sync": {"manual": True, "automatic": True}})
+    _rpc(panel, {"type": "SYNC_SET_AUTOMATIC", "automatic": True})
+    assert _rpc(panel, {**START, "settings": {"concurrentWorkers": 8}})["total"] == 250
+    part = _wait(lambda: [s for s in _fake(fake_url)["sessions"].values() if _sent(s)], what="first part")[0]
+    assert part["status"] == "open" and len(_sent(part)) < 250 and not _state(panel)["job"]["isFinished"]
+    _done(panel)
+    _wait(lambda: [s for s in _fake(fake_url)["sessions"].values() if s["status"] == "finalized"], what="end")
+    (session,) = _fake(fake_url)["sessions"].values()
+    asins = [d["asin"] for d in _sent(session)]
+    assert len(asins) == 250 and set(asins) == set(many) and session["finalize"]["expected"]["details"] == 250
+    assert len([r for r in _fake(fake_url)["requests"] if "finalize" in str(r.get("kind") or r.get("route") or r)[:200]]) == 1
+
+
+def test_progress_numbers_and_pace(ready) -> None:
+    _, panel, _, _ = ready
+    out = panel.evaluate(
+        """async () => {
+          const { computeBsrProgress } = await import('/src/shared/metrics.js');
+          const now = Date.parse('2026-12-28T03:00:00Z');
+          const at = (sec) => new Date(now - sec * 1000).toISOString();
+          const d = (detail_status, bsr_rank, sec) => ({ detail_status, bsr_rank, captured_at: at(sec) });
+          const sessionDetails = [d('ok', 5, 3000), d('ok', 9, 100), d('ok', null, 90), d('not_found', null, 60), d('detail_fetch_failed', null, 30)];
+          const job = { uniqueAsins: 13, status: 'running', isFinished: false, startedAtMs: now - 3600000, resumedAtMs: now - 120000 };
+          return [computeBsrProgress({ job, sessionDetails, nowMs: now }),
+                  computeBsrProgress({ job: { ...job, status: 'paused' }, sessionDetails, nowMs: now })];
+        }"""
+    )
+    # Four readings in the two minutes since Resume: 2 a minute, 8 products left.
+    assert out[0] == {"total": 13, "read": 5, "withBsr": 2, "withoutBsr": 1, "notFound": 1, "failed": 1, "perMin": 2, "remainingMs": 240000}
+    assert out[1]["perMin"] is None and out[1]["remainingMs"] is None

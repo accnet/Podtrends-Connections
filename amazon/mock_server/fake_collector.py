@@ -60,6 +60,7 @@ class FakeState:
         self.policy = {"live_collection": True, "synthetic_only": False}
         self.primary_enabled = False
         self.bsr_targets: list[str] | None = []  # None: a server before contract 1.1.0
+        self.bsr_about: dict[str, Any] = {}  # other values of the bsr-targets answer
         self.presets: dict[str, Any] = {}
         self.limits = {"max_body_bytes": 1_000_000, "max_pages": 10, "max_items_per_page": 100, "max_details": 400}
         self.minimum_extension_version = "1.1.0"
@@ -127,7 +128,7 @@ async def fake_reset() -> JSONResponse:
 @app.post("/api/fake/config")
 async def fake_config(payload: dict[str, Any]) -> JSONResponse:
     with LOCK:
-        for key in ("sync", "policy", "primary_enabled", "bsr_targets", "presets", "limits", "minimum_extension_version",
+        for key in ("sync", "policy", "primary_enabled", "bsr_targets", "bsr_about", "presets", "limits", "minimum_extension_version",
                     "session_status", "fail", "expire_session_once", "forget_batches_once", "seed_batches"):
             if key in payload:
                 setattr(STATE, key, payload[key])
@@ -190,7 +191,7 @@ async def bsr_targets(request: Request) -> JSONResponse:
         asins = STATE.bsr_targets or []
         return JSONResponse({"generated_at": _now(), "max_age_hours": 20, "snapshot_id": "bestsellers_20261224",
                              "snapshot_captured_at": _now(), "total": len(asins), "main": len(asins), "new_arrivals": 0,
-                             "asins": asins})
+                             "asins": asins, **STATE.bsr_about})
 
 
 @app.put("/collectors/v1/sessions/{session_id}")

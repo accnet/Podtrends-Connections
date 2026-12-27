@@ -3,6 +3,7 @@
  */
 
 import { JOB_STATUS } from '../shared/constants.js';
+import { renderBsrPanel } from './bsr-panel.js';
 import { BSR_REFRESH_KIND, PRESET_LABELS, requestLimitsForUrl, workerCapFor } from '../shared/presets.js';
 
 const els = {
@@ -92,10 +93,12 @@ let warnAboveWorkers = 5;
 let runBlocked = false;
 /** `kind:zip` the person already confirmed to start despite a ZIP mismatch. */
 let zipConfirmedFor = null;
-/** What the last Start of a BSR update said when it started nothing. */
-let refreshNote = null;
-/** `max_age_hours` of the last answer of Merch Research; null when unknown. */
-let refreshMaxAgeHours = null;
+/** What Merch Research says is due for a BSR update: null, `{ asking }`, `{ error }` or its answer. */
+let bsrDue = null;
+let bsrAsked = 0;
+/** What the last count was made for. A new choice, connection, end of a run or end of its sync asks again. */
+let bsrCountedFor = null;
+let syncView = null;
 
 let latestSnapshot = null;
 let settingsLoadedOnce = false;
@@ -157,6 +160,37 @@ function selectedPreset() {
 
 function isBsrRefresh() {
   return els.selectPreset.value === BSR_REFRESH_KIND;
+}
+
+function renderBsr() {
+  const job = latestSnapshot?.job;
+  if (latestSnapshot && syncView && isBsrRefresh() && !(job && !job.isFinished)) {
+    const sent = syncView.sessions.find((s) => s.job_id === job?.jobId)?.status === 'finalized';
+    const now = [job?.jobId, sent, syncView.base_url, syncView.token_hint, syncView.connection?.ok].join('|');
+    if (now !== bsrCountedFor) {
+      bsrCountedFor = now;
+      countBsrDue();
+      return;
+    }
+  }
+  renderBsrPanel({
+    selected: isBsrRefresh(),
+    state: latestSnapshot,
+    sync: syncView,
+    due: bsrDue,
+    workers: Number.parseInt(els.inputWorkersNum.value, 10) || 2,
+  });
+}
+
+/** Asks how many products are due. Reads nothing from Amazon. */
+async function countBsrDue() {
+  const asked = ++bsrAsked;
+  bsrDue = { asking: true };
+  renderBsr();
+  const resp = await sendSwMessage({ type: 'SW_COUNT_BSR_TARGETS' }).catch((error) => ({ ok: false, error: error?.message }));
+  if (asked !== bsrAsked) return;
+  bsrDue = resp?.ok ? resp : { error: resp?.error || 'Merch Research did not answer.' };
+  renderBsr();
 }
 
 function readSettingsFromForm() {
@@ -348,6 +382,7 @@ function renderDashboard(snapshot) {
   els.perfNetworkUsage.textContent = formatBytes(m.totalResponseBytes ?? 0);
   els.perfNetworkUsage.title = `Avg per ASIN: ${formatBytes(m.avgBytesPerAsin ?? 0)}`;
 
+  renderBsr();
   renderLogs(snapshot.logs || []);
 }
 
@@ -438,17 +473,7 @@ function renderPreset() {
     const holder = els[id].closest('.fly-field, .fly-switch');
     if (holder) holder.style.display = locked ? 'none' : '';
   }
-  if (refresh) {
-    const age = refreshMaxAgeHours ? ` (not read for ${refreshMaxAgeHours} hours)` : '';
-    els.presetSummary.style.display = 'block';
-    els.presetSummary.title = '';
-    els.presetSummary.textContent =
-      refreshNote ||
-      `Merch Research names the listed products with an old BSR${age}; only their product pages are read, best sellers first. No list page is opened.`;
-    els.presetOrigin.textContent = '';
-    showZipWarning(null);
-    return;
-  }
+  renderBsr();
   if (!preset) {
     els.presetSummary.style.display = 'none';
     els.presetOrigin.textContent = '';
@@ -527,7 +552,7 @@ async function loadPresets() {
   const resp = await sendSwMessage({ type: 'SYNC_GET_STATE' }).catch(() => null);
   if (resp?.ok) {
     presets = resp.view.presets;
-    refreshMaxAgeHours = resp.view.connection?.bsr_refresh?.max_age_hours || null;
+    syncView = resp.view;
     renderPreset();
     await updateWorkerCap();
   }
@@ -538,7 +563,7 @@ els.selectPreset.addEventListener('change', async () => {
     localStorage.setItem(PRESET_STORAGE_KEY, els.selectPreset.value);
   } catch (_) {}
   zipConfirmedFor = null;
-  refreshNote = null;
+  bsrCountedFor = null;
   els.btnStart.textContent = 'Start';
   renderPreset();
   await updateWorkerCap();
@@ -553,8 +578,6 @@ els.btnStart.addEventListener('click', async () => {
   let resp;
   if (isBsrRefresh()) {
     els.btnStart.disabled = true;
-    refreshNote = 'Asking Merch Research which products need a new BSR…';
-    renderPreset();
     resp = await sendSwMessage({
       type: 'SW_START_BSR_REFRESH',
       settings: {
@@ -564,12 +587,9 @@ els.btnStart.addEventListener('click', async () => {
       },
     }).catch((error) => ({ ok: false, error: error?.message }));
     els.btnStart.disabled = false;
-    refreshNote = !resp?.ok
-      ? `The BSR update did not start: ${resp?.error || 'no answer'}`
-      : resp.total === 0
-        ? 'Nothing to update: Merch Research names no product with an old BSR.'
-        : null;
-    renderPreset();
+    bsrAsked += 1; // an answer still under way is older than this one
+    if (!resp?.ok) bsrDue = { error: `The BSR update did not start: ${resp?.error || 'no answer'}` };
+    else if (resp.total === 0) bsrDue = resp;
     await refreshState();
     return;
   }
@@ -603,6 +623,8 @@ els.btnStart.addEventListener('click', async () => {
     await refreshState();
   }
 });
+
+document.getElementById('btnBsrCheck').addEventListener('click', countBsrDue);
 
 els.btnPause.addEventListener('click', async () => {
   const resp = await sendSwMessage({ type: 'SW_PAUSE_COLLECTION' });

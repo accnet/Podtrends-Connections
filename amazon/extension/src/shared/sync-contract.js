@@ -153,6 +153,9 @@ export function readBsrTargets(raw) {
   return {
     asins: [...new Set(raw.asins.filter((asin) => typeof asin === 'string' && ASIN_REGEX.test(asin)))],
     max_age_hours: isCount(raw.max_age_hours) ? raw.max_age_hours : null,
+    main: Number.isInteger(raw.main) ? raw.main : null,
+    new_arrivals: Number.isInteger(raw.new_arrivals) ? raw.new_arrivals : null,
+    snapshot_captured_at: isTime(raw.snapshot_captured_at) ? raw.snapshot_captured_at : null,
   };
 }
 

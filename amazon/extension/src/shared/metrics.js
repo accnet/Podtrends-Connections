@@ -181,6 +181,30 @@ export function computeJobMetrics({
   };
 }
 
+/** The pace is measured over the last minutes, so a pause or a slower start does not distort the time left. */
+const PACE_WINDOW_MS = 5 * 60000;
+const PACE_MIN_MS = 15000;
+
+/** Where a BSR update stands: products read, what the readings hold, and the time left (null while unknown). */
+export function computeBsrProgress({ job, sessionDetails = [], nowMs = Date.now() }) {
+  const total = job.uniqueAsins || 0;
+  const out = { total, read: sessionDetails.length, withBsr: 0, withoutBsr: 0, notFound: 0, failed: 0, perMin: null, remainingMs: null };
+  const from = Math.max(nowMs - PACE_WINDOW_MS, job.resumedAtMs || job.startedAtMs || 0);
+  let recent = 0;
+  for (const d of sessionDetails) {
+    if (d.detail_status === DETAIL_STATUS.NOT_FOUND) out.notFound += 1;
+    else if (d.detail_status !== DETAIL_STATUS.OK && d.detail_status !== DETAIL_STATUS.EMPTY_DETAIL) out.failed += 1;
+    else if (typeof d.bsr_rank === 'number' && d.bsr_rank > 0) out.withBsr += 1;
+    else out.withoutBsr += 1;
+    if (Date.parse(d.captured_at) >= from) recent += 1;
+  }
+  if (job.status === 'running' && !job.isFinished && recent > 0 && nowMs - from >= PACE_MIN_MS) {
+    out.perMin = round2(recent / ((nowMs - from) / 60000));
+    out.remainingMs = Math.round((Math.max(0, total - out.read) / out.perMin) * 60000);
+  }
+  return out;
+}
+
 export function createEmptyMetrics() {
   return {
     jobId: null,

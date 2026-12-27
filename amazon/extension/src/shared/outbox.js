@@ -118,6 +118,7 @@ function countsOf(batches) {
     pages: batches.reduce((s, b) => s + b.pages, 0),
     items: batches.reduce((s, b) => s + b.items, 0),
     details: batches.reduce((s, b) => s + b.details, 0),
+    details_confirmed: batches.reduce((s, b) => s + (b.status === BATCH_STATUS.CONFIRMED ? b.details : 0), 0),
   };
 }
 

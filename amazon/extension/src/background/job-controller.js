@@ -42,7 +42,7 @@ import {
   exportBestSellerSnapshotCsv,
   exportNormalizedBestSalePackageJson,
 } from '../shared/exporters.js';
-import { computeJobMetrics, createEmptyMetrics, sampleSelfMemory } from '../shared/metrics.js';
+import { computeBsrProgress, computeJobMetrics, createEmptyMetrics, sampleSelfMemory } from '../shared/metrics.js';
 import {
   buildCrawlJobId,
   buildSessionDetailRecord,
@@ -51,6 +51,7 @@ import {
 import { DONE_STATUSES, createOutboxSession, getOutboxSession, listOutboxSessions } from '../shared/outbox.js';
 import {
   BSR_REFRESH_KIND,
+  BSR_SYNC_EVERY,
   PRESET_LABELS,
   PRESET_MIN_LISTINGS,
   PRESET_MIN_REQUESTS,
@@ -93,6 +94,9 @@ export class JobController {
     this.listPageRetryDelaysMs = [3000, 10000];
     /** Called with the job when a preset run ended (completed, stopped, failed). Set by the service worker. */
     this.onPresetRunEnded = null;
+    /** Called with the job each time a BSR update has readings to send while it goes on. Set by the service worker. */
+    this.onBsrReadings = null;
+    this._bsrUnsent = 0;
   }
 
   async init() {
@@ -290,6 +294,7 @@ export class JobController {
         }
 
         this._syncJobCountersFromPool();
+        this._noteBsrReading();
         this._broadcastStateThrottled();
       },
 
@@ -343,6 +348,7 @@ export class JobController {
           },
         });
         this._syncJobCountersFromPool();
+        this._noteBsrReading();
         this._broadcastStateThrottled();
       },
 
@@ -383,6 +389,7 @@ export class JobController {
 
         this._syncJobCountersFromPool();
         await saveJob(this.job);
+        this._sendBsrReadings();
         this._broadcastStateImmediate();
       },
 
@@ -528,6 +535,7 @@ export class JobController {
       endedAt: null,
       endedAtMs: null,
     };
+    this._bsrUnsent = 0;
     this._buildWorkerPool(settings);
     const pool = this.workerPool;
 
@@ -1112,6 +1120,20 @@ export class JobController {
     this._notifyPresetRunEnded();
   }
 
+  _noteBsrReading() {
+    if (this.job?.kind !== BSR_REFRESH_KIND) return;
+    this._bsrUnsent += 1;
+    if (this._bsrUnsent >= BSR_SYNC_EVERY) this._sendBsrReadings();
+  }
+
+  /** Lets the sync take what a BSR update read so far: every BSR_SYNC_EVERY products, and when the run has to wait. */
+  _sendBsrReadings() {
+    if (this.job?.kind !== BSR_REFRESH_KIND || this.job.isFinished || this._bsrUnsent === 0) return;
+    this._bsrUnsent = 0;
+    if (typeof this.onBsrReadings !== 'function') return;
+    Promise.resolve(this.onBsrReadings(this.job)).catch(() => {});
+  }
+
   _notifyPresetRunEnded() {
     if (!this.job?.kind || !this.job.isFinished || typeof this.onPresetRunEnded !== 'function') return;
     try {
@@ -1140,6 +1162,7 @@ export class JobController {
       result: 'Paused by user',
       errorReason: null,
     });
+    this._sendBsrReadings();
     this._broadcastStateImmediate();
     return { ok: true, status: this.job.status };
   }
@@ -1153,6 +1176,7 @@ export class JobController {
       return { ok: false, error: 'No paused collection job to resume' };
     }
     this.job.status = JOB_STATUS.RUNNING;
+    this.job.resumedAtMs = Date.now();
     this.job.lastAlert = null;
     this.job.blocked = null;
     if (this.job.stopReason === STOP_REASON.ACCESS_RESTRICTED) this.job.stopReason = null;
@@ -1506,6 +1530,8 @@ export class JobController {
       continueAtPage: whyNot ? null : job.pageStart + job.pagesCollected,
       backpressureActive: this.backpressureActive,
       metrics,
+      // Progress of a BSR update; null for every other run.
+      bsr: job.kind === BSR_REFRESH_KIND ? computeBsrProgress({ job, sessionDetails }) : null,
       logs: recentLogs,
     };
   }

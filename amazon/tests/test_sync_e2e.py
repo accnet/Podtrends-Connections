@@ -150,7 +150,7 @@ def test_presets_from_hello_batches_within_limits_and_manual_sync(
     panel = _open_panel(context, ext_id)
     _fresh(panel)
     assert panel.locator("#selectPreset option").all_text_contents()[1:] == [
-        "Best Sellers MAIN", "New Arrivals 90D", "Update BSR (products with an old BSR)"]
+        "Best Sellers MAIN", "New Arrivals 90D", "Update BSR"]
 
     # Before any hello the built-in presets of the integration guide are used.
     view = _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]
@@ -168,7 +168,7 @@ def test_presets_from_hello_batches_within_limits_and_manual_sync(
     state = _fake(fake_url)
     assert state["collector_id"] == view["collector_id"]
     hello = [r for r in state["requests"] if r["kind"] == "hello"][-1]
-    assert hello["body"]["extension_version"] == "1.2.0"
+    assert hello["body"]["extension_version"] == "1.3.0"
 
     view = _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]
     assert view["presets"]["best_sellers_main"]["origin"] == "server"

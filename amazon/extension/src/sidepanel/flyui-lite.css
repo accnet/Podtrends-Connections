@@ -549,3 +549,64 @@ body {
 .fly-list .row-snapshot {
   margin-top: 3px;
 }
+
+/* BSR update (1.3.0): one card for what is due and how far it is; the parts about lists are not shown with it. */
+body:not([data-mode='bsr']) .bsr-only,
+body[data-mode='bsr'] .list-only {
+  display: none !important;
+}
+
+.fly-btn-inline {
+  flex: 0 0 auto;
+}
+
+.fly-big-number {
+  font-family: var(--fly-mono);
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.fly-lines {
+  white-space: pre-line;
+}
+
+.fly-note:empty {
+  display: none;
+}
+
+.fly-note.is-warn {
+  color: #fde68a;
+}
+
+.fly-step-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.fly-step-count {
+  font-family: var(--fly-mono);
+  color: var(--fly-text-muted);
+}
+
+#bsrProgress .fly-progress-track {
+  height: 8px;
+  margin-bottom: 0;
+}
+
+.fly-progress-bar.is-read {
+  background: var(--fly-primary);
+}
+
+.fly-progress-bar.is-sent {
+  background: var(--fly-success);
+}
+
+#bsrDue:not([hidden]) + #bsrProgress:not([hidden]) {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--fly-border);
+}

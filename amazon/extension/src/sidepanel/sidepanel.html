@@ -43,7 +43,7 @@
           <option value="manual">Manual (current page and settings below)</option>
           <option value="best_sellers_main">Best Sellers MAIN</option>
           <option value="new_arrivals_90d">New Arrivals 90D</option>
-          <option value="bsr_refresh">Update BSR (products with an old BSR)</option>
+          <option value="bsr_refresh">Update BSR</option>
         </select>
       </div>
       <div id="presetSummary" class="fly-note" style="display:none;"></div>
@@ -63,10 +63,39 @@
         <button id="btnStop" class="fly-btn fly-btn-danger" type="button" disabled>Stop</button>
       </div>
       <div class="fly-btn-row">
-        <button id="btnExportCsv" class="fly-btn fly-btn-xs" type="button" title="Export BestSellerService Snapshot CSV">Snapshot CSV</button>
-        <button id="btnExportJson" class="fly-btn fly-btn-xs" type="button" title="Export Normalized Best Sale Contract Package JSON">Package JSON</button>
-        <button id="btnExportBenchmark" class="fly-btn fly-btn-xs" type="button">Benchmark MD</button>
+        <button id="btnExportCsv" class="list-only fly-btn fly-btn-xs" type="button" title="Export BestSellerService Snapshot CSV">Snapshot CSV</button>
+        <button id="btnExportJson" class="list-only fly-btn fly-btn-xs" type="button" title="Export Normalized Best Sale Contract Package JSON">Package JSON</button>
+        <button id="btnExportBenchmark" class="list-only fly-btn fly-btn-xs" type="button">Benchmark MD</button>
         <button id="btnClearSession" class="fly-btn fly-btn-xs fly-btn-danger" type="button">Clear Session</button>
+      </div>
+    </section>
+
+    <!-- BSR update: what is due, then how far reading and updating are -->
+    <section id="bsrCard" class="fly-card bsr-only" aria-label="BSR update">
+      <div id="bsrDue">
+        <div class="fly-card-header">
+          <span class="fly-card-title">Products to update</span>
+          <button id="btnBsrCheck" class="fly-btn fly-btn-xs fly-btn-inline" type="button">Check again</button>
+        </div>
+        <div id="bsrDueCount" class="fly-big-number" aria-live="polite">–</div>
+        <p id="bsrDueText" class="fly-note fly-lines"></p>
+        <p id="bsrListAge" class="fly-note"></p>
+      </div>
+      <div id="bsrProgress" hidden>
+        <div class="fly-card-header"><span id="bsrProgressTitle" class="fly-card-title">This update</span></div>
+        <div class="fly-step-head"><span>Read from Amazon</span><span id="bsrReadCount" class="fly-step-count"></span></div>
+        <div id="bsrReadTrack" class="fly-progress-track" role="progressbar" aria-label="Read from Amazon" aria-valuemin="0" aria-valuemax="100"><div id="bsrReadBar" class="fly-progress-bar is-read"></div></div>
+        <p id="bsrReadText" class="fly-note"></p>
+        <div class="fly-step-head"><span>Updated in Merch Research</span><span id="bsrSentCount" class="fly-step-count"></span></div>
+        <div id="bsrSentTrack" class="fly-progress-track" role="progressbar" aria-label="Updated in Merch Research" aria-valuemin="0" aria-valuemax="100"><div id="bsrSentBar" class="fly-progress-bar is-sent"></div></div>
+        <p id="bsrSentText" class="fly-note"></p>
+        <div class="fly-stats-grid-4">
+          <div class="fly-stat"><div class="fly-stat-label">New BSR</div><div id="bsrWithBsr" class="fly-stat-value text-success">0</div></div>
+          <div class="fly-stat"><div class="fly-stat-label">No BSR</div><div id="bsrWithout" class="fly-stat-value">0</div></div>
+          <div class="fly-stat"><div class="fly-stat-label">Not found</div><div id="bsrNotFound" class="fly-stat-value">0</div></div>
+          <div class="fly-stat"><div class="fly-stat-label">Failed</div><div id="bsrFailed" class="fly-stat-value text-danger">0</div></div>
+        </div>
+        <p id="bsrFailedHint" class="fly-note"></p>
       </div>
     </section>
 
@@ -114,7 +143,7 @@
           <input id="inputMaxListings" class="fly-input" type="number" min="1" max="50000" value="500">
         </div>
 
-        <div class="fly-field fly-field-full">
+        <div class="fly-field fly-field-full list-only">
           <label class="fly-label" for="selectCollectionMode">Collection Mode</label>
           <select id="selectCollectionMode" class="fly-select">
             <option value="pipeline">Pipeline Mode (Overlap Pagination + Queue)</option>
@@ -141,7 +170,7 @@
             <label class="fly-label" for="inputTimeoutMs">Timeout (ms)</label>
             <input id="inputTimeoutMs" class="fly-input" type="number" min="1000" max="120000" step="500" value="15000">
           </div>
-          <div class="fly-field">
+          <div class="fly-field list-only">
             <label class="fly-label" for="inputQueueCapacity">Queue Capacity</label>
             <input id="inputQueueCapacity" class="fly-input" type="number" min="5" max="10000" value="250">
           </div>
@@ -172,7 +201,7 @@
         <button id="btnSyncRetry" class="fly-btn fly-btn-xs" type="button" style="display:none;">Retry blocked</button>
       </div>
       <label class="fly-switch">
-        <span>Sync each preset run by itself when it ends (only while Merch Research allows automatic sync)</span>
+        <span>Sync each run by itself: when it ends, a BSR update also while it runs (only while Merch Research allows automatic sync)</span>
         <input id="toggleAutoSync" type="checkbox">
       </label>
       <div id="syncJobLine" class="fly-note"></div>
@@ -180,7 +209,7 @@
     </section>
 
     <!-- Collection Progress -->
-    <section class="fly-card" aria-label="Collection Progress">
+    <section class="fly-card list-only" aria-label="Collection Progress">
       <div class="fly-card-header">
         <span class="fly-card-title">Session Progress</span>
         <span id="progressPctText" style="font-family:var(--fly-mono);font-size:10.5px;color:var(--fly-text-muted);">0%</span>
@@ -225,7 +254,7 @@
     </section>
 
     <!-- Performance Monitor -->
-    <section class="fly-card" aria-label="Performance Monitor">
+    <section class="fly-card list-only" aria-label="Performance Monitor">
       <div class="fly-card-header">
         <span class="fly-card-title">Performance &amp; Contract Coverage</span>
         <span id="dupRateLabel" style="font-size:10px;color:var(--fly-text-muted);">Dup: 0% | Limits: 0</span>

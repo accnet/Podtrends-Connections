@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.2.0`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.3.0`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -45,6 +45,7 @@ Chrome Manifest V3 Extension (`v1.2.0`) built under a strict **Data Contract Fir
 - **A list page without products is a block (1.1.4).** In a preset run, and after the first page of any run, a list page that shows no product pauses the run like a CAPTCHA (and brings it down to 4 workers) instead of ending it: on 2026-12-25 amazon.com answered page 168 with a page of its own at the list address, without the known CAPTCHA form, and 1.1.3 ended the run as completed and sent it. A person gets past the page and presses *Resume*; the run reads that page again.
 - **A list page that does not load (1.1.5).** It is opened again up to twice (after 3 s and 10 s). If it still does not load, the run pauses with `!` on the icon and *Resume* opens the same page; the run is not ended. On 2026-12-26 one page over 25 s (115 of 200) ended a run of 1.1.4, which was then sent and could not go on.
 - **Update BSR (1.2.0).** For days when Merch Research crawled the lists itself. *Start* asks `GET /collectors/v1/bsr-targets` for the listed products whose BSR was not read for 20 hours (the server decides the age) and reads only their product pages, best sellers first, with the workers, pauses, CAPTCHA pause, *Resume* and *Stop* of a preset run. No list page is opened. The readings are synced as kind `bsr_refresh`, also when the run was stopped; such a run is never a day's snapshot. Needs Merch Research with contract 1.1.0; an older server or an empty list is said in the panel and nothing is read.
+- **Count and progress of Update BSR (1.3.0).** Choosing it shows how many products are due (MAIN / New Arrivals), an estimated duration and the time of the list, with a warning when the list is not of today; this asks Merch Research only. During the run two bars show what was read from Amazon (pace, time left) and what Merch Research confirmed. With automatic sync on, readings are sent every 100 products and when the run has to wait; the session is finalized once, at the end.
 - **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---

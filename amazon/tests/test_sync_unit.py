@@ -260,7 +260,7 @@ def test_indexeddb_v2_to_v3_keeps_data_and_adds_outbox(page: tuple[Page, str]) -
     assert r["product"]["title"] == "kept"
     assert r["pages"] == 1 and r["job"] is True
     assert r["after"]["next_seq"] == 1 and r["after"]["planned_details"] == {"B0POD00001": "2026-12-24T01:31:10Z"}
-    assert r["after"]["counts"] == {"batches": 1, "confirmed": 0, "pages": 0, "items": 0, "details": 1}
+    assert r["after"]["counts"] == {"batches": 1, "confirmed": 0, "pages": 0, "items": 0, "details": 1, "details_confirmed": 0}
     assert r["batches"][0]["seq"] == 0 and r["batches"][0]["status"] == "stored"
 
 

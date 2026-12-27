@@ -3,7 +3,7 @@
  */
 
 import { JOB_STATUS } from '../shared/constants.js';
-import { PRESET_LABELS, requestLimitsForUrl, workerCapFor } from '../shared/presets.js';
+import { BSR_REFRESH_KIND, PRESET_LABELS, requestLimitsForUrl, workerCapFor } from '../shared/presets.js';
 
 const els = {
   contractProfileMeta: document.getElementById('contractProfileMeta'),
@@ -92,6 +92,10 @@ let warnAboveWorkers = 5;
 let runBlocked = false;
 /** `kind:zip` the person already confirmed to start despite a ZIP mismatch. */
 let zipConfirmedFor = null;
+/** What the last Start of a BSR update said when it started nothing. */
+let refreshNote = null;
+/** `max_age_hours` of the last answer of Merch Research; null when unknown. */
+let refreshMaxAgeHours = null;
 
 let latestSnapshot = null;
 let settingsLoadedOnce = false;
@@ -149,6 +153,10 @@ function updateConcurrencyWarning(workers) {
 function selectedPreset() {
   const kind = els.selectPreset.value;
   return kind && kind !== 'manual' && presets ? presets[kind] || null : null;
+}
+
+function isBsrRefresh() {
+  return els.selectPreset.value === BSR_REFRESH_KIND;
 }
 
 function readSettingsFromForm() {
@@ -422,11 +430,24 @@ function showZipWarning(text) {
 
 function renderPreset() {
   const preset = selectedPreset();
+  const refresh = isBsrRefresh();
+  const locked = Boolean(preset) || refresh;
   for (const id of PRESET_LOCKED_CONTROLS) {
-    els[id].disabled = Boolean(preset);
+    els[id].disabled = locked;
     // The preset decides these values, so the manual ones are not shown next to it.
     const holder = els[id].closest('.fly-field, .fly-switch');
-    if (holder) holder.style.display = preset ? 'none' : '';
+    if (holder) holder.style.display = locked ? 'none' : '';
+  }
+  if (refresh) {
+    const age = refreshMaxAgeHours ? ` (not read for ${refreshMaxAgeHours} hours)` : '';
+    els.presetSummary.style.display = 'block';
+    els.presetSummary.title = '';
+    els.presetSummary.textContent =
+      refreshNote ||
+      `Merch Research names the listed products with an old BSR${age}; only their product pages are read, best sellers first. No list page is opened.`;
+    els.presetOrigin.textContent = '';
+    showZipWarning(null);
+    return;
   }
   if (!preset) {
     els.presetSummary.style.display = 'none';
@@ -463,6 +484,7 @@ async function targetUrlForCap() {
   const job = latestSnapshot?.job;
   if (job && !job.isFinished && job.initialUrl) return job.initialUrl;
   if (preset) return preset.source_url;
+  if (isBsrRefresh() && presets) return presets.best_sellers_main.source_url;
   try {
     const tabs = await chrome.tabs.query({ currentWindow: true });
     const supported = (u = '') =>
@@ -505,6 +527,7 @@ async function loadPresets() {
   const resp = await sendSwMessage({ type: 'SYNC_GET_STATE' }).catch(() => null);
   if (resp?.ok) {
     presets = resp.view.presets;
+    refreshMaxAgeHours = resp.view.connection?.bsr_refresh?.max_age_hours || null;
     renderPreset();
     await updateWorkerCap();
   }
@@ -515,6 +538,8 @@ els.selectPreset.addEventListener('change', async () => {
     localStorage.setItem(PRESET_STORAGE_KEY, els.selectPreset.value);
   } catch (_) {}
   zipConfirmedFor = null;
+  refreshNote = null;
+  els.btnStart.textContent = 'Start';
   renderPreset();
   await updateWorkerCap();
   const preset = selectedPreset();
@@ -526,6 +551,28 @@ els.btnStart.addEventListener('click', async () => {
   const settings = readSettingsFromForm();
   const preset = selectedPreset();
   let resp;
+  if (isBsrRefresh()) {
+    els.btnStart.disabled = true;
+    refreshNote = 'Asking Merch Research which products need a new BSR…';
+    renderPreset();
+    resp = await sendSwMessage({
+      type: 'SW_START_BSR_REFRESH',
+      settings: {
+        concurrentWorkers: settings.concurrentWorkers,
+        requestTimeoutMs: settings.requestTimeoutMs,
+        detailStrategy: settings.detailStrategy,
+      },
+    }).catch((error) => ({ ok: false, error: error?.message }));
+    els.btnStart.disabled = false;
+    refreshNote = !resp?.ok
+      ? `The BSR update did not start: ${resp?.error || 'no answer'}`
+      : resp.total === 0
+        ? 'Nothing to update: Merch Research names no product with an old BSR.'
+        : null;
+    renderPreset();
+    await refreshState();
+    return;
+  }
   if (preset) {
     const { zip, warning } = await checkPresetZip(preset);
     const key = `${preset.kind}:${zip}`;

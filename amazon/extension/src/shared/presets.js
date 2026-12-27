@@ -11,9 +11,16 @@ export const SESSION_KIND = Object.freeze({
   NEW_ARRIVALS_90D: 'new_arrivals_90d',
 });
 
+/**
+ * Not a preset: a run that reads only the products Merch Research names, to update their BSR (1.2.0).
+ * It opens no list page and can never be the day's snapshot.
+ */
+export const BSR_REFRESH_KIND = 'bsr_refresh';
+
 export const PRESET_LABELS = Object.freeze({
   [SESSION_KIND.BEST_SELLERS_MAIN]: 'Best Sellers MAIN',
   [SESSION_KIND.NEW_ARRIVALS_90D]: 'New Arrivals 90D',
+  [BSR_REFRESH_KIND]: 'Update BSR',
 });
 
 /** Equal to the values of the Amazon integration guide (Merch Research), section 2. */

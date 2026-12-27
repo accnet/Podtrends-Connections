@@ -163,6 +163,8 @@ export const STOP_REASON = Object.freeze({
   ACCESS_RESTRICTED: 'ACCESS_RESTRICTED',
   USER_STOPPED: 'USER_STOPPED',
   NAVIGATION_ERROR: 'NAVIGATION_ERROR',
+  /** A BSR update read every product it was given (1.2.0). */
+  ALL_TARGETS_READ: 'ALL_TARGETS_READ',
 });
 
 /**

@@ -2,7 +2,7 @@
  * Side panel: the connection to Merch Research and the sync of preset runs.
  */
 
-import { PRESET_LABELS } from '../shared/presets.js';
+import { BSR_REFRESH_KIND, PRESET_LABELS } from '../shared/presets.js';
 import { hostPermissionPattern, normalizeBaseUrl, parseConnectionConfig } from '../shared/sync-contract.js';
 
 const $ = (id) => document.getElementById(id);
@@ -161,7 +161,8 @@ function renderSessions() {
     li.append(
       el('div', 'row-meta', `batches ${c.confirmed ?? 0}/${c.batches ?? 0} · pages ${c.pages ?? 0} · items ${c.items ?? 0} · details ${c.details ?? 0}`)
     );
-    if (row.snapshot) {
+    // A BSR update is never a snapshot, so "not eligible" would read like a fault.
+    if (row.snapshot && row.kind !== BSR_REFRESH_KIND) {
       const snap = el('div', 'row-snapshot', snapshotText(row.snapshot));
       snap.dataset.role = 'snapshot';
       li.append(snap);

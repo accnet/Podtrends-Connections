@@ -1,7 +1,7 @@
 """
 Fake Merch Research Collector Sync API (Amazon, protocol 1) for tests.
 
-Implements hello / PUT session / PUT batch / POST finalize / GET session with the rules of the Amazon integration
+Implements hello / PUT session / PUT batch / POST finalize / GET session / GET bsr-targets with the rules of the Amazon integration
 guide of Merch Research and the shared protocol (Redbubble guide sections 2-3, 6-7):
 
   - Bearer token + `X-Collector-Protocol: 1` (426 otherwise); the first `collector_id` binds the connection.
@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse
 TOKEN = "ptc_live_" + "A" * 32
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{7,199}$")
 IMMUTABLE = ("kind", "market", "data_class", "started_at", "source_url", "zipcode", "page_start", "page_end")
-KINDS = ("best_sellers_main", "new_arrivals_90d")
+KINDS = ("best_sellers_main", "new_arrivals_90d", "bsr_refresh")
 PAGE_STATUSES = ("success", "empty", "blocked", "error")
 DETAIL_STATUSES = ("ok", "empty_detail", "not_found", "blocked", "timeout", "asin_mismatch", "error")
 ITEM_KEYS = {"position", "asin", "title", "image_url", "product_url", "is_sponsored", "rating", "review_count", "bought_past_month"}
@@ -59,6 +59,7 @@ class FakeState:
         self.sync = {"manual": True, "automatic": False}
         self.policy = {"live_collection": True, "synthetic_only": False}
         self.primary_enabled = False
+        self.bsr_targets: list[str] | None = []  # None: a server before contract 1.1.0
         self.presets: dict[str, Any] = {}
         self.limits = {"max_body_bytes": 1_000_000, "max_pages": 10, "max_items_per_page": 100, "max_details": 400}
         self.minimum_extension_version = "1.1.0"
@@ -126,7 +127,7 @@ async def fake_reset() -> JSONResponse:
 @app.post("/api/fake/config")
 async def fake_config(payload: dict[str, Any]) -> JSONResponse:
     with LOCK:
-        for key in ("sync", "policy", "primary_enabled", "presets", "limits", "minimum_extension_version",
+        for key in ("sync", "policy", "primary_enabled", "bsr_targets", "presets", "limits", "minimum_extension_version",
                     "session_status", "fail", "expire_session_once", "forget_batches_once", "seed_batches"):
             if key in payload:
                 setattr(STATE, key, payload[key])
@@ -161,7 +162,7 @@ async def hello(request: Request) -> JSONResponse:
             "connection_id": "00000000-0000-4000-8000-000000000001",
             "platform": "amazon",
             "protocols": [1],
-            "contract_version": "1.0.0",
+            "contract_version": "1.0.0" if STATE.bsr_targets is None else "1.1.0",
             "minimum_extension_version": STATE.minimum_extension_version,
             "server_time": _now(),
             "limits": STATE.limits,
@@ -173,8 +174,23 @@ async def hello(request: Request) -> JSONResponse:
                 "presets": STATE.presets,
                 "cutoff": {"timezone": "Asia/Ho_Chi_Minh", "local_time": "11:00", "utc_time": "04:00"},
                 "primary_enabled": STATE.primary_enabled,
+                **({} if STATE.bsr_targets is None else {"bsr_refresh": {"max_age_hours": 20}}),
             },
         })
+
+
+@app.get("/collectors/v1/bsr-targets")
+async def bsr_targets(request: Request) -> JSONResponse:
+    if (refused := _auth(request)) is not None:
+        return refused
+    with LOCK:
+        _record(request, "bsr_targets")
+        if (injected := _injected("bsr_targets")) is not None:
+            return injected
+        asins = STATE.bsr_targets or []
+        return JSONResponse({"generated_at": _now(), "max_age_hours": 20, "snapshot_id": "bestsellers_20261224",
+                             "snapshot_captured_at": _now(), "total": len(asins), "main": len(asins), "new_arrivals": 0,
+                             "asins": asins})
 
 
 @app.put("/collectors/v1/sessions/{session_id}")
@@ -268,6 +284,8 @@ async def put_batch(request: Request, session_id: str, seq: int) -> JSONResponse
             return _error(409, "batch_conflict", "Other bytes under this seq", seq=seq)
         doc = json.loads(raw)
         problem = _check_batch(doc)
+        if not problem and doc["pages"] and session["body"]["kind"] == "bsr_refresh":
+            problem = "pages"
         if problem:
             return _error(422, "invalid_payload", "Bad batch", fields=[{"field": problem, "rule": "contract"}])
         entry = {
@@ -285,6 +303,9 @@ async def put_batch(request: Request, session_id: str, seq: int) -> JSONResponse
 
 def _verdict(session: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     reg = session["body"]
+    if reg["kind"] == "bsr_refresh":
+        return {"eligible": False, "reasons": [], "business_day": reg["started_at"][:10], "primary": "not_eligible",
+                "detail_coverage": None}
     pages: dict[int, dict[str, Any]] = {}
     details: dict[str, str] = {}
     for b in session["batches"].values():

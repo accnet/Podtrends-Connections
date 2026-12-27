@@ -6,6 +6,8 @@
  * Nothing here touches the network, chrome.* or the database, so every function can be tested in a plain page.
  */
 
+import { ASIN_REGEX } from './constants.js';
+
 export const COLLECTOR_PROTOCOL = 1;
 export const API_PREFIX = '/collectors/v1';
 export const PLATFORM = 'amazon';
@@ -137,6 +139,20 @@ export function readHello(raw) {
     presets: isObject(amazon.presets) ? amazon.presets : null,
     cutoff: isObject(amazon.cutoff) ? amazon.cutoff : null,
     primary_enabled: amazon.primary_enabled === true,
+    // null: this server does not offer the BSR update (contract before 1.1.0).
+    bsr_refresh:
+      isObject(amazon.bsr_refresh) && isCount(amazon.bsr_refresh.max_age_hours)
+        ? { max_age_hours: amazon.bsr_refresh.max_age_hours }
+        : null,
+  };
+}
+
+/** The answer of GET /bsr-targets: the ASINs to read, in the server's order and each one once; null when unusable. */
+export function readBsrTargets(raw) {
+  if (!isObject(raw) || !Array.isArray(raw.asins)) return null;
+  return {
+    asins: [...new Set(raw.asins.filter((asin) => typeof asin === 'string' && ASIN_REGEX.test(asin)))],
+    max_age_hours: isCount(raw.max_age_hours) ? raw.max_age_hours : null,
   };
 }
 

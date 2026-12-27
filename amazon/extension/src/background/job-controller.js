@@ -19,6 +19,7 @@ import {
 import {
   addRequestLog,
   clearSessionData,
+  createDetailTasks,
   getAllBenchmarkResults,
   getLatestJob,
   getPageMessagesByJob,
@@ -49,6 +50,7 @@ import {
 } from '../shared/models.js';
 import { DONE_STATUSES, createOutboxSession, getOutboxSession, listOutboxSessions } from '../shared/outbox.js';
 import {
+  BSR_REFRESH_KIND,
   PRESET_LABELS,
   PRESET_MIN_LISTINGS,
   PRESET_MIN_REQUESTS,
@@ -130,6 +132,8 @@ export class JobController {
 
     const resetTasks = await resetInProgressTasksForJob(latest.jobId);
     const pendingTasks = await getTasksByJob(latest.jobId, TASK_STATUS.PENDING);
+    // The store answers in ASIN order; the run goes on in list order, best sellers first.
+    pendingTasks.sort((a, b) => a.pageNumber - b.pageNumber || a.position - b.position);
     const counts = await getQueueCounts(latest.jobId);
 
     this.job.completedTasks = counts.completed;
@@ -197,11 +201,7 @@ export class JobController {
     if (latest.status === JOB_STATUS.RUNNING) {
       this._startKeepaliveAlarm();
       this.workerPool.start();
-      this.workerPool.waitForIdle().then(async () => {
-        if (this.job && this.job.jobId === latest.jobId && this.job.status === JOB_STATUS.RUNNING) {
-          await this._finalizeJob(this.job.stopReason || STOP_REASON.COMPLETED_SINGLE_PAGE);
-        }
-      });
+      this._finalizeWhenIdle(latest.jobId);
     } else if (latest.status === JOB_STATUS.PAUSED_RATE_LIMIT) {
       this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
     } else {
@@ -409,6 +409,17 @@ export class JobController {
     });
   }
 
+  /** Ends a run whose list is complete once its last detail is read. */
+  _finalizeWhenIdle(jobId) {
+    this.workerPool.waitForIdle().then(async () => {
+      if (this.job && this.job.jobId === jobId && this.job.status === JOB_STATUS.RUNNING && !this.job.isFinished) {
+        const done =
+          this.job.kind === BSR_REFRESH_KIND ? STOP_REASON.ALL_TARGETS_READ : STOP_REASON.COMPLETED_SINGLE_PAGE;
+        await this._finalizeJob(this.job.stopReason || done);
+      }
+    });
+  }
+
   _syncJobCountersFromPool() {
     if (!this.job || !this.workerPool) return;
     const st = this.workerPool.getStats();
@@ -445,6 +456,107 @@ export class JobController {
       label: label || PRESET_LABELS[preset.kind],
       preset,
     });
+  }
+
+  /**
+   * Starts a BSR update (1.2.0): reads the detail page of each given ASIN once, in the given order, and nothing else.
+   * No list page is opened and no tab is needed. Workers, pauses, access blocks, Pause/Resume/Stop, recovery and sync
+   * are those of a preset run; `preset` (Best Sellers MAIN) only gives the site and the ZIP.
+   */
+  async startBsrRefresh({ asins, preset, settingsOverride = {} }) {
+    await this.init();
+    const saved = await getSettings();
+    if (this.job && !this.job.isFinished) {
+      throw new Error('A collection session is already running. Resume or Stop it first.');
+    }
+    const base = { ...saved, ...(settingsOverride || {}) };
+    const origin = new URL(preset.source_url).origin;
+    const settings = normalizeSettings({
+      ...base,
+      autoPagination: false,
+      startPage: 1,
+      maxPages: 1,
+      // Every product may need its retries; the cap must not cut the run short.
+      maxRequestsPerCollection: Math.max(Number(base.maxRequestsPerCollection) || 0, PRESET_MIN_REQUESTS, asins.length * 3),
+      crawlProfileKey: preset.crawl_profile_key,
+      zipcode: preset.zipcode,
+    });
+    settings.concurrentWorkers = capWorkers(settings.concurrentWorkers, origin);
+
+    const now = new Date();
+    const jobId = buildCrawlJobId(BSR_REFRESH_KIND, now);
+    this.seenAsinsInSession = new Set();
+    this.backpressureActive = false;
+    this.job = {
+      jobId,
+      label: PRESET_LABELS[BSR_REFRESH_KIND],
+      source: DEFAULT_SOURCE,
+      marketplace: 'US',
+      crawlProfileKey: preset.crawl_profile_key,
+      zipcode: preset.zipcode,
+      tabId: null,
+      initialUrl: `${origin}/`,
+      kind: BSR_REFRESH_KIND,
+      preset: null,
+      nextPageUrl: null,
+      ownsTab: false,
+      status: JOB_STATUS.RUNNING,
+      isFinished: false,
+      // There is no list to read: the run ends with its last product.
+      paginationComplete: true,
+      settings,
+      pageStart: 1,
+      pageEnd: 1,
+      pagesPlanned: 1,
+      currentPage: 0,
+      pagesCollected: 0,
+      totalListings: 0,
+      uniqueAsins: asins.length,
+      completedTasks: 0,
+      pendingTasks: asins.length,
+      failedTasks: 0,
+      peakQueueSize: 0,
+      peakActiveWorkers: 0,
+      accessLimitCount: 0,
+      pageSignatures: [],
+      repeatedPagesInRow: 0,
+      pageTimingsMs: [],
+      stopReason: null,
+      lastAlert: null,
+      startedAt: now.toISOString(),
+      startedAtMs: now.getTime(),
+      endedAt: null,
+      endedAtMs: null,
+    };
+    this._buildWorkerPool(settings);
+    const pool = this.workerPool;
+
+    // The job is stored last: a worker that stops before this point leaves no half-made run behind.
+    const tasks = await createDetailTasks({ jobId, asins, origin });
+    await createOutboxSession({ jobId, sessionId: newSessionId(now), kind: BSR_REFRESH_KIND });
+    await saveJob(this.job);
+    await addRequestLog({
+      jobId,
+      asin: '-',
+      taskType: 'JOB_START',
+      httpStatus: 'INFO',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: true,
+      result: `Started (BSR update of ${asins.length} products, ${settings.concurrentWorkers}w)`,
+      errorReason: null,
+    });
+    // Stopped or paused by the person while the tasks were being stored.
+    if (this.job.jobId === jobId && !this.job.isFinished) {
+      this._startKeepaliveAlarm();
+      pool.enqueueMany(tasks);
+      if (this.job.status === JOB_STATUS.RUNNING) {
+        pool.start();
+        this._finalizeWhenIdle(jobId);
+      }
+    }
+    this._broadcastStateImmediate();
+    return { ok: true, jobId, total: asins.length, job: this.job };
   }
 
   async startCollection({ settingsOverride = null, tabId = null, startUrl = null, label = null, preset = null } = {}) {
@@ -1055,16 +1167,7 @@ export class JobController {
     if (this.workerPool) {
       this.workerPool.resume();
       if (this.job.paginationComplete) {
-        const currentJobId = this.job.jobId;
-        this.workerPool.waitForIdle().then(async () => {
-          if (
-            this.job &&
-            this.job.jobId === currentJobId &&
-            this.job.status === JOB_STATUS.RUNNING
-          ) {
-            await this._finalizeJob(this.job.stopReason || STOP_REASON.COMPLETED_SINGLE_PAGE);
-          }
-        });
+        this._finalizeWhenIdle(this.job.jobId);
       }
     }
 

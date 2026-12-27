@@ -333,6 +333,31 @@ export async function persistPageObservationBatch({
 
 // ---------- Task Queue & Service Worker Crash Recovery ----------
 
+/** Stores the detail tasks of a run that reads given ASINs instead of a list (BSR update). Keeps their order. */
+export async function createDetailTasks({ jobId, asins, origin }) {
+  const now = Date.now();
+  const tasks = asins.map((asin, index) => ({
+    taskId: `${jobId}:${asin}`,
+    jobId,
+    asin,
+    productUrl: `${origin}/dp/${asin}`,
+    pageNumber: 1,
+    position: index + 1,
+    isRefreshOfExistingAsin: true,
+    status: TASK_STATUS.PENDING,
+    attempts: 0,
+    lastError: null,
+    createdAtMs: now,
+    updatedAtMs: now,
+  }));
+  const db = await openDatabase();
+  const tx = db.transaction(STORES.TASK_QUEUE, 'readwrite');
+  const store = tx.objectStore(STORES.TASK_QUEUE);
+  for (const task of tasks) store.put(task);
+  await txDone(tx);
+  return tasks;
+}
+
 export async function updateTaskStatus(taskId, patch = {}) {
   const db = await openDatabase();
   const tx = db.transaction(STORES.TASK_QUEUE, 'readwrite');

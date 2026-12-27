@@ -101,6 +101,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
+        case 'SW_START_BSR_REFRESH': {
+          await controller.init();
+          if (controller.job && !controller.job.isFinished) {
+            throw new Error('A collection session is already running. Resume or Stop it first.');
+          }
+          const { asins, max_age_hours: hours } = await syncClient.bsrTargets();
+          if (asins.length === 0) {
+            sendResponse({ ok: true, total: 0, max_age_hours: hours });
+            return;
+          }
+          const preset = (await readSyncView()).presets.best_sellers_main;
+          sendResponse(await controller.startBsrRefresh({ asins, preset, settingsOverride: message.settings || {} }));
+          return;
+        }
+
         case 'SW_READ_PAGE_ZIPCODE': {
           sendResponse(await controller.readPageZipcode());
           return;

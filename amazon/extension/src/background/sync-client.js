@@ -23,6 +23,7 @@ import {
   hostPermissionPattern,
   normalizeBaseUrl,
   planBatches,
+  readBsrTargets,
   readHello,
   readSessionAnswer,
   readSnapshot,
@@ -30,6 +31,7 @@ import {
   toDetailPayload,
   toPagePayload,
 } from '../shared/sync-contract.js';
+import { BSR_REFRESH_KIND } from '../shared/presets.js';
 import {
   BATCH_STATUS,
   DONE_STATUSES,
@@ -125,6 +127,26 @@ export class CollectorSyncClient {
     }
     this.notify();
     return getSyncConnection();
+  }
+
+  /**
+   * The products whose BSR Merch Research wants read again, best sellers first. Refused before anything is read when
+   * the server does not offer it or would not take the readings now.
+   */
+  async bsrTargets() {
+    try {
+      const target = await this.target();
+      const hello = await this.hello(target);
+      this.notify();
+      if (!hello.bsr_refresh) throw new SyncError('bsr_refresh_unsupported', 'This Merch Research does not offer the BSR update');
+      this.checkAllowed(hello, 'manual');
+      const answer = readBsrTargets(await this.request(target, 'GET', '/bsr-targets'));
+      if (!answer) throw new SyncError('bad_answer', 'Unexpected answer to the BSR list');
+      return answer;
+    } catch (error) {
+      if (!(error instanceof SyncError)) throw error;
+      throw new Error(problemOf(error).message);
+    }
   }
 
   /** Starts a sync and returns at once. A second call while one runs changes nothing. */
@@ -326,12 +348,13 @@ export class CollectorSyncClient {
 
       let current = await getOutboxSession(jobId);
       if (!current.registration) {
-        const pages = await this.data.getPages(jobId);
-        if (pages.length === 0) {
+        const refresh = local.kind === BSR_REFRESH_KIND;
+        const collected = refresh ? await this.data.getDetails(jobId) : await this.data.getPages(jobId);
+        if (collected.length === 0) {
           // Nothing to say yet: the ZIP and the first page come with page 1.
           await updateOutboxSession(jobId, {
             status: local.isFinished ? OUTBOX_STATUS.CLOSED : OUTBOX_STATUS.PENDING,
-            problem: { code: 'nothing_collected', message: 'No page was collected in this run, so there is nothing to send.' },
+            problem: { code: 'nothing_collected', message: `No ${refresh ? 'product' : 'page'} was collected in this run, so there is nothing to send.` },
           });
           return;
         }
@@ -563,6 +586,7 @@ export class CollectorSyncClient {
       automatic_allowed: answer.sync.automatic,
       live_collection: answer.policy.live_collection,
       primary_enabled: answer.primary_enabled,
+      bsr_refresh: answer.bsr_refresh,
       presets: answer.presets,
       cutoff: answer.cutoff,
       limits: answer.limits,

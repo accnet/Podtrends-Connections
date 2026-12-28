@@ -4,7 +4,7 @@
 
 import { JOB_STATUS } from '../shared/constants.js';
 import { renderBsrPanel } from './bsr-panel.js';
-import { BSR_REFRESH_KIND, PRESET_LABELS, requestLimitsForUrl, workerCapFor } from '../shared/presets.js';
+import { BSR_DEFAULT_WORKERS, BSR_REFRESH_KIND, PRESET_LABELS, requestLimitsForUrl, workerCapFor } from '../shared/presets.js';
 
 const els = {
   contractProfileMeta: document.getElementById('contractProfileMeta'),
@@ -193,6 +193,19 @@ async function countBsrDue() {
   renderBsr();
 }
 
+/** A BSR update has a worker count of its own: that of its run, or the slow default. It is not saved as a setting. */
+function showWorkersOfMode() {
+  const job = latestSnapshot?.job;
+  const running = job && !job.isFinished ? job.settings?.concurrentWorkers : null;
+  const wanted = running || (isBsrRefresh() ? BSR_DEFAULT_WORKERS : latestSnapshot?.settings?.concurrentWorkers);
+  if (!wanted) return;
+  const shown = Math.min(workerCap, wanted);
+  els.inputWorkersRange.value = shown;
+  els.inputWorkersNum.value = shown;
+  els.workersLiveHint.textContent = `${shown} worker${shown > 1 ? 's' : ''}`;
+  updateConcurrencyWarning(shown);
+}
+
 function readSettingsFromForm() {
   return {
     concurrentWorkers: Math.min(workerCap, Number.parseInt(els.inputWorkersNum.value, 10) || 2),
@@ -313,6 +326,7 @@ function renderDashboard(snapshot) {
   if (!settingsLoadedOnce && snapshot.settings) {
     populateFormFromSettings(snapshot.settings);
     settingsLoadedOnce = true;
+    showWorkersOfMode();
   }
   document.body.dataset.ready = 'true';
 
@@ -418,6 +432,11 @@ function syncWorkersInputs(rawValue) {
   els.inputWorkersNum.value = clamped;
   els.workersLiveHint.textContent = `${clamped} worker${clamped > 1 ? 's' : ''}`;
   updateConcurrencyWarning(clamped);
+  const job = latestSnapshot?.job;
+  if (isBsrRefresh() && !(job && !job.isFinished)) {
+    renderBsr(); // sent with Start, not saved for the other runs; the estimate follows it
+    return;
+  }
   sendSwMessage({
     type: 'SW_UPDATE_SETTINGS',
     settings: { concurrentWorkers: clamped },
@@ -529,9 +548,11 @@ async function targetUrlForCap() {
  */
 async function updateWorkerCap(runWorkers = null) {
   const url = await targetUrlForCap();
-  const limits = requestLimitsForUrl(url);
+  const active = latestSnapshot?.job && !latestSnapshot.job.isFinished ? latestSnapshot.job : null;
+  const bsr = active ? active.kind === BSR_REFRESH_KIND : isBsrRefresh();
+  const limits = requestLimitsForUrl(url, bsr ? BSR_REFRESH_KIND : null);
   workerCap = workerCapFor(url, { blocked: runBlocked });
-  warnAboveWorkers = limits.local ? 5 : limits.workersAfterBlock;
+  warnAboveWorkers = limits.local ? 5 : bsr ? BSR_DEFAULT_WORKERS : limits.workersAfterBlock;
   els.inputWorkersRange.max = String(workerCap);
   els.inputWorkersNum.max = String(workerCap);
   els.workersRangeLabel.textContent = limits.local
@@ -539,7 +560,9 @@ async function updateWorkerCap(runWorkers = null) {
     : `Concurrent Workers (1–${workerCap}, ${limits.pauseMinMs / 1000}–${limits.pauseMaxMs / 1000} s pause)`;
   els.concurrencyWarning.textContent = limits.local
     ? 'High concurrency (>5 workers) is intended for Mock Server / authorized benchmark testing only.'
-    : `More than ${limits.workersAfterBlock} workers raise the chance of a CAPTCHA. After the first block the run goes on with at most ${limits.workersAfterBlock}.`;
+    : bsr
+      ? 'Reading faster makes Amazon leave the BSR out: with 4 workers it did so after 3 to 5 minutes. 1 worker is safest.'
+      : `More than ${limits.workersAfterBlock} workers raise the chance of a CAPTCHA. After the first block the run goes on with at most ${limits.workersAfterBlock}.`;
   const current = Number.parseInt(els.inputWorkersNum.value, 10) || 2;
   const shown = Math.min(workerCap, Number.isInteger(runWorkers) ? runWorkers : current);
   if (shown !== current) {
@@ -566,6 +589,7 @@ els.selectPreset.addEventListener('change', async () => {
   } catch (_) {}
   zipConfirmedFor = null;
   bsrCountedFor = null;
+  showWorkersOfMode();
   els.btnStart.textContent = 'Start';
   renderPreset();
   await updateWorkerCap();

@@ -41,7 +41,7 @@ def ready(mv3_extension_context, reset_mock_server: str, reset_fake_collector: s
 @pytest.fixture(autouse=True)
 def ranks_shown(reset_mock_server: str):
     yield
-    _mock(reset_mock_server, withhold_bsr=False)
+    _mock(reset_mock_server, withhold_bsr=0)
 
 
 def _mock(mock_url: str, **config) -> dict:
@@ -316,7 +316,7 @@ def test_pages_without_a_bsr_pause_the_run_and_are_read_again(ready) -> None:
     _mock(mock_url, detail_delay_min_ms=80, detail_delay_max_ms=80)
     assert _rpc(panel, {**START, "settings": {"concurrentWorkers": 6}})["ok"] is True
     _wait(lambda: _state(panel)["bsr"]["read"] >= 8, what="first products")
-    _mock(mock_url, withhold_bsr=True)
+    _mock(mock_url, withhold_bsr=1)
     state = _withheld(panel)
     good = state["bsr"]["read"]
     assert 8 <= good < 30 and state["bsr"]["withBsr"] == good and state["bsr"]["withoutBsr"] == 0
@@ -335,7 +335,7 @@ def test_pages_without_a_bsr_pause_the_run_and_are_read_again(ready) -> None:
     _wait(lambda: _mock(mock_url)["detail_requests"] > held, what="reading again")
     assert _withheld(panel)["bsr"]["read"] == good
 
-    _mock(mock_url, withhold_bsr=False)
+    _mock(mock_url, withhold_bsr=0)
     assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
     done = _done(panel)
     assert done["job"]["stopReason"] == "ALL_TARGETS_READ" and done["bsr"]["withBsr"] == 60
@@ -363,7 +363,7 @@ def test_products_that_really_have_no_bsr_do_not_hold_the_run_for_ever(ready) ->
 def test_the_count_of_missing_ranks_survives_a_worker_restart(ready) -> None:
     _, panel, mock_url, fake_url = ready
     httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": RANKED})
-    _mock(mock_url, withhold_bsr=True, detail_delay_min_ms=60, detail_delay_max_ms=60)
+    _mock(mock_url, withhold_bsr=1, detail_delay_min_ms=60, detail_delay_max_ms=60)
     assert _rpc(panel, START)["ok"] is True
     _wait(lambda: _state(panel)["bsr"]["read"] >= 10, what="ten products")
     assert _rpc(panel, {"type": "SW_PAUSE_COLLECTION"})["ok"] is True
@@ -382,3 +382,73 @@ def test_the_count_of_missing_ranks_survives_a_worker_restart(ready) -> None:
     )
     assert signal == ["BSR_WITHHELD", 0]
     assert before < 25 and _mock(mock_url)["detail_requests"] == 25
+
+
+def test_a_bsr_missing_now_and_then_on_main_pauses_and_nothing_is_lost(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": RANKED, "bsr_about": {"main": 60, "new_arrivals": 0},
+                                                    "sync": {"manual": True, "automatic": True}})
+    _rpc(panel, {"type": "SYNC_SET_AUTOMATIC", "automatic": True})
+    _mock(mock_url, withhold_bsr=3)
+    assert _rpc(panel, START)["ok"] is True
+    state = _withheld(panel)
+    assert _mock(mock_url)["detail_requests"] == 15, "the fifth missing rank among the last 20 pauses the run"
+    assert (state["bsr"]["read"], state["bsr"]["withoutBsr"], state["metrics"]["pendingTasks"]) == (10, 0, 50)
+    _mock(mock_url, withhold_bsr=0)
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    assert _done(panel)["bsr"]["withBsr"] == 60
+    _wait(lambda: [s for s in _fake(fake_url)["sessions"].values() if s["status"] == "finalized"], what="end")
+    (session,) = _fake(fake_url)["sessions"].values()
+    sent = _sent(session)
+    assert len(sent) == 60 and {d["asin"] for d in sent} == set(RANKED) and all(d["bsr_rank"] for d in sent)
+
+
+def test_a_main_product_without_a_bsr_is_read_twice_and_then_believed(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_about": {"main": 12, "new_arrivals": 0}})
+    assert _rpc(panel, START)["ok"] is True
+    done = _done(panel)
+    assert (done["job"]["status"], done["bsr"]["withBsr"], done["bsr"]["withoutBsr"]) == ("completed", 11, 1)
+    assert _mock(mock_url)["detail_requests"] == 13 and done["metrics"]["completedTasks"] == 12
+    assert _read_order(panel)[-1] == index_to_asin(40)
+
+
+def test_the_bsr_update_has_a_slow_worker_count_of_its_own(ready) -> None:
+    _, panel, mock_url, _ = ready
+    shown = lambda: panel.input_value("#inputWorkersNum")  # noqa: E731
+    panel.select_option("#selectPreset", "manual")
+    panel.fill("#inputWorkersNum", "3")
+    panel.dispatch_event("#inputWorkersNum", "change")
+    _wait(lambda: _state(panel)["settings"]["concurrentWorkers"] == 3, what="saved")
+    panel.select_option("#selectPreset", "bsr_refresh")
+    _wait(lambda: shown() == "1", what="slow default")
+    panel.fill("#inputWorkersNum", "4")
+    panel.dispatch_event("#inputWorkersNum", "change")
+    assert _state(panel)["settings"]["concurrentWorkers"] == 3, "chosen for this run only"
+    panel.fill("#inputWorkersNum", "1")
+    panel.dispatch_event("#inputWorkersNum", "change")
+    _mock(mock_url, detail_delay_min_ms=300, detail_delay_max_ms=300)
+    panel.click("#btnStart")
+    _wait(lambda: (_state(panel).get("job") or {}).get("kind") == "bsr_refresh", what="run started")
+    assert _state(panel)["job"]["settings"]["concurrentWorkers"] == 1
+    panel.fill("#inputWorkersNum", "2")
+    panel.dispatch_event("#inputWorkersNum", "change")
+    _wait(lambda: _state(panel)["job"]["settings"]["concurrentWorkers"] == 2, what="live change")
+    assert _state(panel)["settings"]["concurrentWorkers"] == 3
+    _rpc(panel, {"type": "SW_STOP_COLLECTION"})
+    _wait(lambda: _state(panel)["job"]["isFinished"], what="stopped")
+    time.sleep(0.5)
+    panel.select_option("#selectPreset", "manual")
+    _wait(lambda: shown() == "3", what="saved count again")
+
+
+def test_the_bsr_update_pauses_longer_on_amazon(ready) -> None:
+    _, panel, _, _ = ready
+    assert panel.evaluate(
+        """async () => {
+          const m = await import('/src/shared/presets.js');
+          const url = 'https://www.amazon.com/';
+          return [m.pauseBeforeRequestMs(url, () => 0, 'bsr_refresh'), m.pauseBeforeRequestMs(url, () => 1, 'bsr_refresh'),
+                  m.pauseBeforeRequestMs(url, () => 0), m.pauseBeforeRequestMs(url, () => 1), Math.round(m.estimateReadMs(840, 1) / 60000)];
+        }"""
+    ) == [1500, 3000, 800, 1600, 60]

@@ -52,6 +52,8 @@ import {
 } from '../shared/models.js';
 import { DONE_STATUSES, createOutboxSession, getOutboxSession, listOutboxSessions } from '../shared/outbox.js';
 import {
+  BSR_MAIN_MISSING_BEFORE_PAUSE,
+  BSR_MAIN_WINDOW,
   BSR_MISSING_BEFORE_PAUSE,
   BSR_REFRESH_KIND,
   BSR_SYNC_EVERY,
@@ -106,8 +108,10 @@ export class JobController {
   /** Products of a BSR update read without a BSR since the last one that had it. */
   _resetBsrDoubt() {
     this._bsrMissing = [];
-    /** Tasks put back by a pause, and whether a BSR was read after it: then a second reading without one is true. */
-    this._bsrPutBack = new Set();
+    /** Whether the last products of MAIN came without a BSR. */
+    this._bsrMainMissing = [];
+    /** How often a task was put back, and whether a BSR was read after the last pause. */
+    this._bsrPutBack = new Map();
     this._bsrSeenSincePutBack = false;
   }
 
@@ -241,7 +245,7 @@ export class JobController {
       maxRetries: norm.maxRetries,
       retryBaseDelayMs: norm.retryBaseDelayMs,
       // amazon.com: a random 0.8-1.6 s pause per worker before every request after its first one
-      pauseBeforeRequestMsFn: () => pauseBeforeRequestMs(this.job?.initialUrl),
+      pauseBeforeRequestMsFn: () => pauseBeforeRequestMs(this.job?.initialUrl, Math.random, this.job?.kind),
 
       executeTaskFn: async (task, { signal, timeoutMs }) => {
         const res = await executeDetailStrategy(this.job.settings.detailStrategy, {
@@ -277,11 +281,8 @@ export class JobController {
           detailRecord.detail_status === DETAIL_STATUS.OK ||
           detailRecord.detail_status === DETAIL_STATUS.EMPTY_DETAIL;
 
-        const doubtful =
-          isOk &&
-          this.job.kind === BSR_REFRESH_KIND &&
-          !detailRecord.bsr_rank &&
-          !(this._bsrPutBack.has(task.taskId) && this._bsrSeenSincePutBack);
+        const missing = isOk && this.job.kind === BSR_REFRESH_KIND && !detailRecord.bsr_rank;
+        const doubtful = missing && !this._reallyHasNoBsr(task);
         if (doubtful) detailRecord.bsr_doubt = true;
 
         const bsrSummary = detailRecord.bsr_rank ? `BSR #${detailRecord.bsr_rank}` : 'No BSR';
@@ -317,8 +318,8 @@ export class JobController {
           this.workerPool.completedCount = Math.max(0, this.workerPool.completedCount - 1);
           this.workerPool.failedCount += 1;
         }
-        if (doubtful) await this._noteMissingBsr(task);
-        else if (detailRecord.bsr_rank && this.job.kind === BSR_REFRESH_KIND) await this._noteFoundBsr();
+        if (missing) await this._noteMissingBsr(task, doubtful);
+        else if (detailRecord.bsr_rank && this.job.kind === BSR_REFRESH_KIND) await this._noteFoundBsr(task);
 
         this._syncJobCountersFromPool();
         this._noteBsrReading();
@@ -497,7 +498,7 @@ export class JobController {
    * No list page is opened and no tab is needed. Workers, pauses, access blocks, Pause/Resume/Stop, recovery and sync
    * are those of a preset run; `preset` (Best Sellers MAIN) only gives the site and the ZIP.
    */
-  async startBsrRefresh({ asins, preset, settingsOverride = {} }) {
+  async startBsrRefresh({ asins, main = 0, preset, settingsOverride = {} }) {
     await this.init();
     const saved = await getSettings();
     if (this.job && !this.job.isFinished) {
@@ -546,6 +547,7 @@ export class JobController {
       pagesCollected: 0,
       totalListings: 0,
       uniqueAsins: asins.length,
+      bsrMain: main || 0,
       completedTasks: 0,
       pendingTasks: asins.length,
       failedTasks: 0,
@@ -1149,7 +1151,24 @@ export class JobController {
     this._notifyPresetRunEnded();
   }
 
-  async _noteFoundBsr() {
+  /** The server names the products of Best Sellers MAIN first. */
+  _isMainTarget(task) {
+    return task.position <= (this.job.bsrMain || 0);
+  }
+
+  _noteMainReading(missing) {
+    this._bsrMainMissing.push(missing);
+    if (this._bsrMainMissing.length > BSR_MAIN_WINDOW) this._bsrMainMissing.shift();
+  }
+
+  /** A product read again without a BSR, while others show theirs, really has none. The third time ends the doubt. */
+  _reallyHasNoBsr(task) {
+    const times = this._bsrPutBack.get(task.taskId) || 0;
+    return times >= 3 || (times >= 1 && this._bsrSeenSincePutBack);
+  }
+
+  async _noteFoundBsr(task) {
+    if (this._isMainTarget(task)) this._noteMainReading(false);
     // A request sent before the pause says nothing about the time after it.
     if (this.job.status === JOB_STATUS.RUNNING) this._bsrSeenSincePutBack = true;
     const confirmed = this._bsrMissing.splice(0);
@@ -1157,29 +1176,37 @@ export class JobController {
   }
 
   /**
-   * One more product without a BSR. Too many in a row mean that Amazon leaves the rank out: the run pauses, and these
-   * products go to the end of the queue to be read again after Resume.
+   * One more product without a BSR. One of MAIN goes to the end of the queue to be read again. Too many of MAIN among
+   * the last ones, or too many of any list in a row, mean that Amazon leaves the rank out: the run pauses, and the
+   * doubtful products are read again after Resume.
    */
-  async _noteMissingBsr(task) {
-    this._bsrMissing.push(task);
+  async _noteMissingBsr(task, doubtful) {
+    const main = this._isMainTarget(task);
+    if (main) this._noteMainReading(true);
+    else if (doubtful) this._bsrMissing.push(task);
     const withheld = this.job.blocked?.signal === ACCESS_SIGNAL.BSR_WITHHELD;
-    if (!withheld && this._bsrMissing.length < BSR_MISSING_BEFORE_PAUSE) return;
-    const tasks = this._bsrMissing.splice(0);
+    const tooMany =
+      this._bsrMainMissing.filter(Boolean).length >= BSR_MAIN_MISSING_BEFORE_PAUSE ||
+      this._bsrMissing.length >= BSR_MISSING_BEFORE_PAUSE;
+    const tasks = withheld || tooMany ? this._bsrMissing.splice(0) : [];
+    if (main && doubtful) tasks.push(task);
+    if (withheld || tooMany) this._bsrMainMissing = [];
     // A CAPTCHA that already holds the run keeps its own page and message.
-    const pauseNow = !withheld && !this.job.isFinished && this.job.status !== JOB_STATUS.PAUSED_RATE_LIMIT;
+    const pauseNow = tooMany && !withheld && !this.job.isFinished && this.job.status !== JOB_STATUS.PAUSED_RATE_LIMIT;
+    if (tasks.length === 0 && !pauseNow) return;
     if (pauseNow) {
       this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
       this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
       this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
       this.job.blocked = { where: 'detail', url: task.productUrl, page: null, signal: ACCESS_SIGNAL.BSR_WITHHELD };
       this.job.lastAlert =
-        `Auto-paused: the last ${tasks.length} products came without a Best Sellers Rank, so Amazon is probably leaving it out. ` +
+        'Auto-paused: too many products came without a Best Sellers Rank, so Amazon is probably leaving it out. ' +
         'Open the product page: when it shows no Best Sellers Rank, wait some hours before you press Resume. These products will be read again.';
       this._bsrSeenSincePutBack = false;
     }
     if (this.job.isFinished) return;
     await putBackDoubtfulDetails(this.job.jobId, tasks);
-    for (const t of tasks) this._bsrPutBack.add(t.taskId);
+    for (const t of tasks) this._bsrPutBack.set(t.taskId, (this._bsrPutBack.get(t.taskId) || 0) + 1);
     this.workerPool.completedCount = Math.max(0, this.workerPool.completedCount - tasks.length);
     this.workerPool.enqueueMany(tasks);
     if (!pauseNow) return;
@@ -1195,7 +1222,7 @@ export class JobController {
       isNetworkRequest: false,
       ok: false,
       result: 'AUTO_PAUSED',
-      errorReason: `${ACCESS_SIGNAL.BSR_WITHHELD}: ${tasks.length} products in a row without a BSR`,
+      errorReason: `${ACCESS_SIGNAL.BSR_WITHHELD}: too many products without a BSR, ${tasks.length} put back`,
     });
     this._sendBsrReadings();
     this._broadcastStateImmediate();
@@ -1433,7 +1460,10 @@ export class JobController {
 
   async updateSettingsLive(partial = {}) {
     await this.init();
-    const updated = await saveSettings(partial);
+    // The worker count of a BSR update is its own; the saved one belongs to the other runs.
+    const { concurrentWorkers: _, ...others } = partial;
+    const ofBsrRun = this.job?.kind === BSR_REFRESH_KIND && !this.job.isFinished;
+    const updated = await saveSettings(ofBsrRun ? others : partial);
 
     if (this.job && !this.job.isFinished) {
       const prevWorkers = this.job.settings.concurrentWorkers;

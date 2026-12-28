@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.3.1`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.3.2`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -47,6 +47,7 @@ Chrome Manifest V3 Extension (`v1.3.1`) built under a strict **Data Contract Fir
 - **Update BSR (1.2.0).** For days when Merch Research crawled the lists itself. *Start* asks `GET /collectors/v1/bsr-targets` for the listed products whose BSR was not read for 20 hours (the server decides the age) and reads only their product pages, best sellers first, with the workers, pauses, CAPTCHA pause, *Resume* and *Stop* of a preset run. No list page is opened. The readings are synced as kind `bsr_refresh`, also when the run was stopped; such a run is never a day's snapshot. Needs Merch Research with contract 1.1.0; an older server or an empty list is said in the panel and nothing is read.
 - **Count and progress of Update BSR (1.3.0).** Choosing it shows how many products are due (MAIN / New Arrivals), an estimated duration and the time of the list, with a warning when the list is not of today; this asks Merch Research only. During the run two bars show what was read from Amazon (pace, time left) and what Merch Research confirmed. With automatic sync on, readings are sent every 100 products and when the run has to wait; the session is finalized once, at the end.
 - **Pages without a BSR (1.3.1).** After a CAPTCHA Amazon may keep answering with product pages that leave the Best Sellers Rank out. When 25 products in a row come without one, the BSR update pauses, says so, and puts these products at the end of the queue; *Resume* reads them again. Readings without a BSR are not sent before a later product had one or the run ended.
+- **Slower BSR update (1.3.2).** On 2026-12-28 Amazon left the rank out after 3 to 5 minutes at 74 products a minute, first on some pages only. A BSR update now starts with 1 worker and pauses 1.5–3 s between products (its worker count is not saved for other runs). Products of Best Sellers MAIN nearly always have a BSR: one without it is read again at the end, and 5 among the last 20 pause the run.
 - **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---

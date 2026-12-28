@@ -190,7 +190,7 @@ async def bsr_targets(request: Request) -> JSONResponse:
             return injected
         asins = STATE.bsr_targets or []
         return JSONResponse({"generated_at": _now(), "max_age_hours": 20, "snapshot_id": "bestsellers_20261224",
-                             "snapshot_captured_at": _now(), "total": len(asins), "main": len(asins), "new_arrivals": 0,
+                             "snapshot_captured_at": _now(), "total": len(asins), "main": 0, "new_arrivals": len(asins),
                              "asins": asins, **STATE.bsr_about})
 
 

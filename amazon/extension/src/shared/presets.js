@@ -26,8 +26,24 @@ export const BSR_SYNC_EVERY = 100;
  */
 export const BSR_MISSING_BEFORE_PAUSE = 25;
 
-/** Products one worker reads in a minute on amazon.com: 58 a minute with 4 workers, live run of 2026-12-27. */
-const READS_PER_WORKER_MINUTE = 14.5;
+/**
+ * Products of Best Sellers MAIN nearly always have a BSR (6,970 of 6,974 on 2026-12-27). One without it is read again
+ * at the end of the run, and this many among the last ones read pause it (1.3.2): Amazon first leaves the rank out of
+ * some pages only.
+ */
+export const BSR_MAIN_WINDOW = 20;
+export const BSR_MAIN_MISSING_BEFORE_PAUSE = 5;
+
+/**
+ * A BSR update reads slowly (1.3.2): on 2026-12-28 Amazon left the rank out after 3-5 minutes at 74 products a minute
+ * (4 workers, 0.8-1.6 s pause).
+ */
+export const BSR_DEFAULT_WORKERS = 1;
+const BSR_PAUSE_MIN_MS = 1500;
+const BSR_PAUSE_MAX_MS = 3000;
+
+/** Products one worker reads in a minute: about 2 s for the page (live runs of 2026-12) and the pause above. */
+const READS_PER_WORKER_MINUTE = 14;
 
 export function estimateReadMs(products, workers) {
   return (products / (READS_PER_WORKER_MINUTE * Math.max(1, workers))) * 60000;
@@ -120,6 +136,7 @@ const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
  * - amazon.com: at most 10 workers (2 by default) and a random 0.8-1.6 s pause per worker before every request
  *   after its first one (integration guide, section 7). A live 136-page run at 4 workers (2026-12-25, 5,153 detail
  *   requests) met no block; nothing above 4 was measured, hence `workersAfterBlock`.
+ *   A BSR update pauses longer (`BSR_PAUSE_MIN_MS`, `BSR_PAUSE_MAX_MS`).
  * - The local mock server (127.0.0.1 / localhost): 1-50 workers and no pause, for tests and benchmarks.
  * - Any other host is treated like amazon.com.
  *
@@ -128,7 +145,7 @@ const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
  */
 export const WORKERS_AFTER_BLOCK = 4;
 
-export function requestLimitsForUrl(url) {
+export function requestLimitsForUrl(url, kind = null) {
   let host = '';
   try {
     host = new URL(String(url || '')).hostname.toLowerCase();
@@ -153,8 +170,8 @@ export function requestLimitsForUrl(url) {
     maxWorkers: 10,
     defaultWorkers: 2,
     workersAfterBlock: WORKERS_AFTER_BLOCK,
-    pauseMinMs: 800,
-    pauseMaxMs: 1600,
+    pauseMinMs: kind === BSR_REFRESH_KIND ? BSR_PAUSE_MIN_MS : 800,
+    pauseMaxMs: kind === BSR_REFRESH_KIND ? BSR_PAUSE_MAX_MS : 1600,
   };
 }
 
@@ -173,8 +190,8 @@ export function capWorkers(requested, url, { blocked = false } = {}) {
 }
 
 /** A random pause in milliseconds for this host, 0 when the host needs none. `random` is injectable for tests. */
-export function pauseBeforeRequestMs(url, random = Math.random) {
-  const { pauseMinMs, pauseMaxMs } = requestLimitsForUrl(url);
+export function pauseBeforeRequestMs(url, random = Math.random, kind = null) {
+  const { pauseMinMs, pauseMaxMs } = requestLimitsForUrl(url, kind);
   if (!pauseMaxMs) return 0;
   return Math.round(pauseMinMs + (pauseMaxMs - pauseMinMs) * random());
 }

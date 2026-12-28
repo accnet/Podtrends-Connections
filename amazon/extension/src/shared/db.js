@@ -492,6 +492,37 @@ export async function persistSessionDetailOutcome({
   await txDone(tx);
 }
 
+/** Doubtful readings of a BSR update (1.3.1): confirmed when a BSR was read after them. */
+export async function confirmDoubtfulDetails(crawlJobId, asins) {
+  const db = await openDatabase();
+  const tx = db.transaction(STORES.SESSION_DETAILS, 'readwrite');
+  const store = tx.objectStore(STORES.SESSION_DETAILS);
+  const wanted = new Set(asins);
+  for (const row of await reqToPromise(store.index('crawl_job_id').getAll(crawlJobId))) {
+    if (!row.bsr_doubt || !wanted.has(row.asin)) continue;
+    const { bsr_doubt: _, ...rest } = row;
+    store.put(rest);
+  }
+  await txDone(tx);
+}
+
+/** Forgets doubtful readings and makes their products pending again. */
+export async function putBackDoubtfulDetails(crawlJobId, tasks) {
+  const db = await openDatabase();
+  const tx = db.transaction([STORES.SESSION_DETAILS, STORES.TASK_QUEUE], 'readwrite');
+  const details = tx.objectStore(STORES.SESSION_DETAILS);
+  const queue = tx.objectStore(STORES.TASK_QUEUE);
+  const wanted = new Set(tasks.map((t) => t.asin));
+  for (const row of await reqToPromise(details.index('crawl_job_id').getAll(crawlJobId))) {
+    if (row.bsr_doubt && wanted.has(row.asin)) details.delete(row.session_detail_key);
+  }
+  for (const { taskId } of tasks) {
+    const task = await reqToPromise(queue.get(taskId));
+    if (task) queue.put({ ...task, status: TASK_STATUS.PENDING, completedAtMs: null, updatedAtMs: Date.now() });
+  }
+  await txDone(tx);
+}
+
 // ---------- Readers for Session Export & Operational Telemetry ----------
 
 export async function getPageMessagesByJob(crawlJobId) {

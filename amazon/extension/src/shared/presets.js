@@ -20,6 +20,12 @@ export const BSR_REFRESH_KIND = 'bsr_refresh';
 /** While a BSR update runs, its readings are sent each time this many more products were read (1.3.0). */
 export const BSR_SYNC_EVERY = 100;
 
+/**
+ * A BSR update pauses after this many products in a row without a BSR (1.3.1): Amazon then leaves the rank out of its
+ * pages. Products that really have none stand together too, at most 15 in a row in the New Arrivals runs of 2026-12.
+ */
+export const BSR_MISSING_BEFORE_PAUSE = 25;
+
 /** Products one worker reads in a minute on amazon.com: 58 a minute with 4 workers, live run of 2026-12-27. */
 const READS_PER_WORKER_MINUTE = 14.5;
 

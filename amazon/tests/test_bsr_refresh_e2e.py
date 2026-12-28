@@ -38,6 +38,12 @@ def ready(mv3_extension_context, reset_mock_server: str, reset_fake_collector: s
     return context, panel, reset_mock_server, reset_fake_collector
 
 
+@pytest.fixture(autouse=True)
+def ranks_shown(reset_mock_server: str):
+    yield
+    _mock(reset_mock_server, withhold_bsr=False)
+
+
 def _mock(mock_url: str, **config) -> dict:
     return httpx.post(f"{mock_url}/api/mock/config", json=config).json()["stats"]
 
@@ -289,3 +295,90 @@ def test_progress_numbers_and_pace(ready) -> None:
     # Four readings in the two minutes since Resume: 2 a minute, 8 products left.
     assert out[0] == {"total": 13, "read": 5, "withBsr": 2, "withoutBsr": 1, "notFound": 1, "failed": 1, "perMin": 2, "remainingMs": 240000}
     assert out[1]["perMin"] is None and out[1]["remainingMs"] is None
+
+
+#: 60 products the mock server gives a BSR, so that only `withhold_bsr` takes it away.
+RANKED = [index_to_asin(n) for n in range(1, 80) if n % 10][:60]
+
+
+def _withheld(panel: Page) -> dict:
+    job = _wait(lambda: (lambda j: j if j["status"] == "paused_rate_limit" else None)(_state(panel)["job"]), what="pause")
+    assert job["blocked"]["signal"] == "BSR_WITHHELD"
+    time.sleep(1)
+    return _state(panel)
+
+
+def test_pages_without_a_bsr_pause_the_run_and_are_read_again(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    panel.select_option("#selectPreset", "bsr_refresh")
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": RANKED, "sync": {"manual": True, "automatic": True}})
+    _rpc(panel, {"type": "SYNC_SET_AUTOMATIC", "automatic": True})
+    _mock(mock_url, detail_delay_min_ms=80, detail_delay_max_ms=80)
+    assert _rpc(panel, {**START, "settings": {"concurrentWorkers": 6}})["ok"] is True
+    _wait(lambda: _state(panel)["bsr"]["read"] >= 8, what="first products")
+    _mock(mock_url, withhold_bsr=True)
+    state = _withheld(panel)
+    good = state["bsr"]["read"]
+    assert 8 <= good < 30 and state["bsr"]["withBsr"] == good and state["bsr"]["withoutBsr"] == 0
+    assert state["metrics"]["pendingTasks"] == 60 - good and state["job"]["settings"]["concurrentWorkers"] == 4
+    held = _mock(mock_url)["detail_requests"]
+    assert good + 25 <= held <= good + 31
+    assert "without a BSR" in _text(panel, "bsrReadText") and "without a Best Sellers Rank" in panel.text_content("body")
+    assert panel.text_content("#btnShowBlocked") == "Open a product page" and panel.is_visible("#btnShowBlocked")
+    # Only the readings with a BSR were sent.
+    _wait(lambda: _text(panel, "bsrSentCount").startswith(f"{good} / 60"), what="sent")
+    (session,) = _fake(fake_url)["sessions"].values()
+    assert session["status"] == "open" and all(d["bsr_rank"] for d in _sent(session))
+
+    # Still withheld after Resume: it pauses again and loses nothing.
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    _wait(lambda: _mock(mock_url)["detail_requests"] > held, what="reading again")
+    assert _withheld(panel)["bsr"]["read"] == good
+
+    _mock(mock_url, withhold_bsr=False)
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    done = _done(panel)
+    assert done["job"]["stopReason"] == "ALL_TARGETS_READ" and done["bsr"]["withBsr"] == 60
+    _wait(lambda: [s for s in _fake(fake_url)["sessions"].values() if s["status"] == "finalized"], what="end")
+    (session,) = _fake(fake_url)["sessions"].values()
+    sent = _sent(session)
+    assert len(sent) == 60 and {d["asin"] for d in sent} == set(RANKED) and all(d["bsr_rank"] for d in sent)
+
+
+def test_products_that_really_have_no_bsr_do_not_hold_the_run_for_ever(ready) -> None:
+    _, panel, _, fake_url = ready
+    none = [index_to_asin(n) for n in range(10, 310, 10)]  # 30 in a row without a BSR
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": none + RANKED[:10]})
+    assert _rpc(panel, START)["total"] == 40
+    _withheld(panel)
+    assert _rpc(panel, {"type": "SW_RESUME_COLLECTION"})["ok"] is True
+    done = _done(panel)
+    assert done["job"]["status"] == "completed"
+    assert (done["bsr"]["withBsr"], done["bsr"]["withoutBsr"]) == (10, 30)
+    assert _sync(panel)["status"] == "finalized"
+    (session,) = _fake(fake_url)["sessions"].values()
+    assert len(_sent(session)) == 40
+
+
+def test_the_count_of_missing_ranks_survives_a_worker_restart(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    httpx.post(f"{fake_url}/api/fake/config", json={"bsr_targets": RANKED})
+    _mock(mock_url, withhold_bsr=True, detail_delay_min_ms=60, detail_delay_max_ms=60)
+    assert _rpc(panel, START)["ok"] is True
+    _wait(lambda: _state(panel)["bsr"]["read"] >= 10, what="ten products")
+    assert _rpc(panel, {"type": "SW_PAUSE_COLLECTION"})["ok"] is True
+    time.sleep(0.6)
+    before = _mock(mock_url)["detail_requests"]
+    signal = panel.evaluate(
+        """async () => {
+          const { JobController } = await import('/src/background/job-controller.js');
+          const restarted = new JobController();
+          await restarted.init();
+          await restarted.resumeCollection();
+          for (let i = 0; i < 100 && restarted.job.status === 'running'; i += 1) await new Promise((r) => setTimeout(r, 100));
+          await new Promise((r) => setTimeout(r, 500));
+          return [restarted.job.blocked?.signal, (await restarted.getFullDashboardState()).bsr.read];
+        }"""
+    )
+    assert signal == ["BSR_WITHHELD", 0]
+    assert before < 25 and _mock(mock_url)["detail_requests"] == 25

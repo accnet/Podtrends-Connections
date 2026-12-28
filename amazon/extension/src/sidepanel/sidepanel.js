@@ -266,6 +266,8 @@ function renderActionButtons(job) {
   els.btnStop.disabled = !(isRunning || isPaused);
   els.btnShowBlocked.style.display =
     status === JOB_STATUS.PAUSED_RATE_LIMIT && !job?.isFinished && job?.blocked ? 'inline-flex' : 'none';
+  els.btnShowBlocked.textContent =
+    job?.blocked?.signal === 'BSR_WITHHELD' ? 'Open a product page' : 'Open the CAPTCHA page';
 }
 
 function renderLogs(logs = []) {

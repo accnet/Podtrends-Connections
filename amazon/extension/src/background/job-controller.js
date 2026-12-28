@@ -19,6 +19,7 @@ import {
 import {
   addRequestLog,
   clearSessionData,
+  confirmDoubtfulDetails,
   createDetailTasks,
   getAllBenchmarkResults,
   getLatestJob,
@@ -30,6 +31,7 @@ import {
   getTasksByJob,
   persistPageObservationBatch,
   persistSessionDetailOutcome,
+  putBackDoubtfulDetails,
   resetInProgressTasksForJob,
   saveBenchmarkResult,
   saveJob,
@@ -50,6 +52,7 @@ import {
 } from '../shared/models.js';
 import { DONE_STATUSES, createOutboxSession, getOutboxSession, listOutboxSessions } from '../shared/outbox.js';
 import {
+  BSR_MISSING_BEFORE_PAUSE,
   BSR_REFRESH_KIND,
   BSR_SYNC_EVERY,
   PRESET_LABELS,
@@ -97,6 +100,15 @@ export class JobController {
     /** Called with the job each time a BSR update has readings to send while it goes on. Set by the service worker. */
     this.onBsrReadings = null;
     this._bsrUnsent = 0;
+    this._resetBsrDoubt();
+  }
+
+  /** Products of a BSR update read without a BSR since the last one that had it. */
+  _resetBsrDoubt() {
+    this._bsrMissing = [];
+    /** Tasks put back by a pause, and whether a BSR was read after it: then a second reading without one is true. */
+    this._bsrPutBack = new Set();
+    this._bsrSeenSincePutBack = false;
   }
 
   async init() {
@@ -189,6 +201,12 @@ export class JobController {
     this.workerPool.completedCount = counts.completed;
     this.workerPool.failedCount = counts.failed;
     this.workerPool.enqueueMany(pendingTasks);
+    if (latest.kind === BSR_REFRESH_KIND) {
+      const doubtful = new Set((await getSessionDetailsByJob(latest.jobId)).filter((d) => d.bsr_doubt).map((d) => d.asin));
+      if (doubtful.size > 0) {
+        this._bsrMissing = (await getTasksByJob(latest.jobId, TASK_STATUS.COMPLETED)).filter((t) => doubtful.has(t.asin));
+      }
+    }
 
     await addRequestLog({
       jobId: latest.jobId,
@@ -259,6 +277,13 @@ export class JobController {
           detailRecord.detail_status === DETAIL_STATUS.OK ||
           detailRecord.detail_status === DETAIL_STATUS.EMPTY_DETAIL;
 
+        const doubtful =
+          isOk &&
+          this.job.kind === BSR_REFRESH_KIND &&
+          !detailRecord.bsr_rank &&
+          !(this._bsrPutBack.has(task.taskId) && this._bsrSeenSincePutBack);
+        if (doubtful) detailRecord.bsr_doubt = true;
+
         const bsrSummary = detailRecord.bsr_rank ? `BSR #${detailRecord.bsr_rank}` : 'No BSR';
         const artSummary = detailRecord.artwork_url ? 'artwork.png' : 'no-art';
 
@@ -292,6 +317,8 @@ export class JobController {
           this.workerPool.completedCount = Math.max(0, this.workerPool.completedCount - 1);
           this.workerPool.failedCount += 1;
         }
+        if (doubtful) await this._noteMissingBsr(task);
+        else if (detailRecord.bsr_rank && this.job.kind === BSR_REFRESH_KIND) await this._noteFoundBsr();
 
         this._syncJobCountersFromPool();
         this._noteBsrReading();
@@ -536,6 +563,7 @@ export class JobController {
       endedAtMs: null,
     };
     this._bsrUnsent = 0;
+    this._resetBsrDoubt();
     this._buildWorkerPool(settings);
     const pool = this.workerPool;
 
@@ -1085,7 +1113,8 @@ export class JobController {
   }
 
   async _finalizeJob(stopReason) {
-    if (!this.job) return;
+    // Stop and the list reader may both get here for the same run: it ends once.
+    if (!this.job || this.job.isFinished) return;
     this._syncJobCountersFromPool();
     this.backpressureActive = false;
     this.job.stopReason = stopReason;
@@ -1118,6 +1147,58 @@ export class JobController {
     this._resolveJobDoneWaiters();
     this._broadcastStateImmediate();
     this._notifyPresetRunEnded();
+  }
+
+  async _noteFoundBsr() {
+    // A request sent before the pause says nothing about the time after it.
+    if (this.job.status === JOB_STATUS.RUNNING) this._bsrSeenSincePutBack = true;
+    const confirmed = this._bsrMissing.splice(0);
+    if (confirmed.length > 0) await confirmDoubtfulDetails(this.job.jobId, confirmed.map((t) => t.asin));
+  }
+
+  /**
+   * One more product without a BSR. Too many in a row mean that Amazon leaves the rank out: the run pauses, and these
+   * products go to the end of the queue to be read again after Resume.
+   */
+  async _noteMissingBsr(task) {
+    this._bsrMissing.push(task);
+    const withheld = this.job.blocked?.signal === ACCESS_SIGNAL.BSR_WITHHELD;
+    if (!withheld && this._bsrMissing.length < BSR_MISSING_BEFORE_PAUSE) return;
+    const tasks = this._bsrMissing.splice(0);
+    // A CAPTCHA that already holds the run keeps its own page and message.
+    const pauseNow = !withheld && !this.job.isFinished && this.job.status !== JOB_STATUS.PAUSED_RATE_LIMIT;
+    if (pauseNow) {
+      this.workerPool.pause(POOL_STATE.PAUSED_RATE_LIMIT);
+      this.job.status = JOB_STATUS.PAUSED_RATE_LIMIT;
+      this.job.accessLimitCount = (this.job.accessLimitCount || 0) + 1;
+      this.job.blocked = { where: 'detail', url: task.productUrl, page: null, signal: ACCESS_SIGNAL.BSR_WITHHELD };
+      this.job.lastAlert =
+        `Auto-paused: the last ${tasks.length} products came without a Best Sellers Rank, so Amazon is probably leaving it out. ` +
+        'Open the product page: when it shows no Best Sellers Rank, wait some hours before you press Resume. These products will be read again.';
+      this._bsrSeenSincePutBack = false;
+    }
+    if (this.job.isFinished) return;
+    await putBackDoubtfulDetails(this.job.jobId, tasks);
+    for (const t of tasks) this._bsrPutBack.add(t.taskId);
+    this.workerPool.completedCount = Math.max(0, this.workerPool.completedCount - tasks.length);
+    this.workerPool.enqueueMany(tasks);
+    if (!pauseNow) return;
+    await this._stepDownAfterBlock();
+    this._syncJobCountersFromPool();
+    await saveJob(this.job);
+    await addRequestLog({
+      jobId: this.job.jobId,
+      asin: '-',
+      taskType: 'RATE_LIMIT_PAUSE',
+      httpStatus: 'WARN',
+      responseTimeMs: null,
+      isNetworkRequest: false,
+      ok: false,
+      result: 'AUTO_PAUSED',
+      errorReason: `${ACCESS_SIGNAL.BSR_WITHHELD}: ${tasks.length} products in a row without a BSR`,
+    });
+    this._sendBsrReadings();
+    this._broadcastStateImmediate();
   }
 
   _noteBsrReading() {

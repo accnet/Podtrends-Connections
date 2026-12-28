@@ -183,6 +183,8 @@ export const ACCESS_SIGNAL = Object.freeze({
   ACCESS_DENIED_BODY: 'ACCESS_DENIED_BODY',
   DOG_ERROR_PAGE: 'DOG_ERROR_PAGE',
   UNEXPECTED_PAGE: 'UNEXPECTED_PAGE',
+  /** Product pages keep coming, but without the Best Sellers Rank (amazon.com, 2026-12-28, after a CAPTCHA). */
+  BSR_WITHHELD: 'BSR_WITHHELD',
 });
 
 /**

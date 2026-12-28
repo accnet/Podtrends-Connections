@@ -391,6 +391,8 @@ export class CollectorSyncClient {
       .filter((pm) => record.planned_pages[pm.page_number] !== pm.crawl_time)
       .map(toPagePayload);
     const newDetails = details
+      // Merch Research keeps the first final reading of a product per session, so a doubtful one waits (1.3.1).
+      .filter((dr) => local.isFinished || !dr.bsr_doubt)
       .filter((dr) => record.planned_details[dr.asin] !== dr.captured_at)
       .map(toDetailPayload);
     if (newPages.length === 0 && newDetails.length === 0) return;

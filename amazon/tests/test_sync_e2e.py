@@ -168,7 +168,7 @@ def test_presets_from_hello_batches_within_limits_and_manual_sync(
     state = _fake(fake_url)
     assert state["collector_id"] == view["collector_id"]
     hello = [r for r in state["requests"] if r["kind"] == "hello"][-1]
-    assert hello["body"]["extension_version"] == "1.3.0"
+    assert hello["body"]["extension_version"] == "1.3.1"
 
     view = _rpc(panel, {"type": "SYNC_GET_STATE"})["view"]
     assert view["presets"]["best_sellers_main"]["origin"] == "server"

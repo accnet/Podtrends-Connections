@@ -53,6 +53,7 @@ function readText(job, p, elapsedMs) {
     const how = job.status === 'completed' ? 'Finished' : job.status === 'stopped' ? 'Stopped' : 'Ended with an error';
     return `${how} after ${durationText(elapsedMs)}.`;
   }
+  if (job.blocked?.signal === 'BSR_WITHHELD') return 'Paused: Amazon sends product pages without a BSR. See the message at the top.';
   if (job.status === 'paused_rate_limit') return 'Waiting for you: solve the CAPTCHA, then press Resume.';
   if (job.status === 'paused') return 'Paused.';
   if (!p.perMin) return 'Reading…';

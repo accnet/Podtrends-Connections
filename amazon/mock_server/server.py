@@ -52,6 +52,7 @@ class MockState:
         # The next N requests of this page hang (amazon.com, 2026-12-26, page 115)
         self.serp_hang_on_page: int | None = None
         self.serp_hang_times: int = 0
+        self.withhold_bsr: bool = False  # product pages without the rank (amazon.com, 2026-12-28)
         self.slow_asins: dict[str, float] = {}  # asin -> delay_ms
         self.transient_fail_remaining: dict[str, int] = {}  # asin -> remaining 502 count
         self.not_found_asins: set[str] = set()
@@ -114,6 +115,7 @@ async def api_config(payload: dict[str, Any]) -> JSONResponse:
         "serp_soft_block_on_page",
         "serp_hang_on_page",
         "serp_hang_times",
+        "withhold_bsr",
     ):
         if key in payload:
             setattr(STATE, key, payload[key])
@@ -286,6 +288,8 @@ async def product_detail(request: Request, asin: str, ref_slug: str = "") -> HTM
                 STATE.html_cache[cache_key] = cached
 
         STATE.record_status(200)
+        if STATE.withhold_bsr:
+            return HTMLResponse(cached.replace("Best Sellers Rank", "Rank").replace('id="SalesRank"', ""), status_code=200)
         return HTMLResponse(cached, status_code=200)
     finally:
         STATE.current_inflight_details -= 1

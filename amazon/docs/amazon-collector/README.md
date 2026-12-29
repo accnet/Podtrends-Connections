@@ -1,6 +1,6 @@
 # Amazon Collector V1 — Chrome Manifest V3 (Data Contract First)
 
-**Amazon Collector** (`v1.3.2`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+**Amazon Collector** (`v1.3.3`) là Chrome Extension (Manifest V3) được thiết kế theo nguyên tắc **Data Contract First** để phục vụ chuyên biệt pipeline **Amazon Best Sale** hiện tại của hệ thống [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 Extension chỉ thu thập đúng các trường dữ liệu được backend Best Sale sử dụng (`ProductPayload`, `PageMessage`, `detail_records`, `SnapshotCompleteness`), không thu thập dữ liệu dư thừa, không tính toán trước các chỉ số thuộc trách nhiệm backend (`Merch BSR`, `Rank Surge`, `Sales Estimate`, `Daily Signals`), và tách biệt hoàn toàn metadata vận hành/logs/benchmark khỏi gói dữ liệu sản phẩm xuất sang backend.
 
@@ -124,6 +124,7 @@ amazon/
 11. **Số lượng và tiến trình Update BSR (1.3.0)**: chọn *Update BSR* là Side Panel hiện ngay số sản phẩm cần đọc (MAIN / New Arrivals), thời gian ước tính theo số worker và giờ của danh sách; danh sách không phải của hôm nay thì có cảnh báo. Bước này chỉ hỏi Merch Research, không mở Amazon. Khi chạy có hai thanh: *Read from Amazon* (kèm tốc độ 5 phút gần nhất và thời gian còn lại) và *Updated in Merch Research* (số kết quả server đã xác nhận). Khi automatic sync bật, kết quả được gửi sau mỗi 100 sản phẩm và khi run dừng chờ (Pause, CAPTCHA), phiên chỉ được finalize một lần khi run kết thúc; khi tắt thì bấm *Sync now*.
 12. **Trang thiếu BSR (1.3.1)**: sau CAPTCHA, Amazon có thể vẫn trả trang sản phẩm nhưng bỏ dòng Best Sellers Rank. Khi 25 sản phẩm liên tiếp không có BSR, run *Update BSR* tự tạm dừng, báo rõ và đưa các sản phẩm đó về cuối hàng đợi; *Resume* sẽ đọc lại chúng. Kết quả không có BSR chỉ được gửi khi một sản phẩm đọc sau đó có BSR, hoặc khi run đã kết thúc.
 13. **Update BSR chậm hơn (1.3.2)**: ngày 2026-12-28 Amazon bỏ BSR sau 3–5 phút ở tốc độ 74 sản phẩm/phút, lúc đầu chỉ ở một số trang. Run *Update BSR* nay mặc định 1 worker và nghỉ 1,5–3 giây giữa các sản phẩm (số worker này không lưu cho run khác). Sản phẩm MAIN gần như luôn có BSR: sản phẩm nào thiếu được đọc lại ở cuối run, và 5 trong 20 sản phẩm MAIN gần nhất thiếu thì run tự tạm dừng.
+14. **Sản phẩm đã bị xóa không phải CAPTCHA (1.3.3)**: trang "Page Not Found" (HTTP 404) của Amazon có cùng dòng ghi chú ẩn dành cho robot như trang chặn, nên bản 1.3.2 tạm dừng ở sản phẩm đã xóa và *Resume* lại gặp đúng trang đó. Nay sản phẩm được ghi là `not_found` và run chạy tiếp; CAPTCHA, 403, 429, 503 vẫn làm run tạm dừng như trước.
 
 ---
 

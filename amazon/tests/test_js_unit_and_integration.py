@@ -9,6 +9,7 @@ import json
 import pytest
 from playwright.sync_api import Page, sync_playwright
 
+from mock_server.fixtures_gen import build_not_found_html
 from tests.conftest import NO_REAL_AMAZON
 
 
@@ -284,7 +285,7 @@ def test_detail_parser_v1_contract_artwork_bsr_and_errors(unit_page: tuple[Page,
 def test_access_restriction_detector(unit_page: tuple[Page, str]) -> None:
     page, base_url = unit_page
     res = page.evaluate(
-        """async (baseUrl) => {
+        """async ([baseUrl, deletedHtml]) => {
           const { detectAccessRestriction } = await import(`${baseUrl}/extension/src/shared/parsers/access-detector.js`);
           const captchaHtml = await (await fetch(`${baseUrl}/tests/fixtures/captcha_challenge.html`)).text();
           const dogHtml = await (await fetch(`${baseUrl}/tests/fixtures/dog_503_throttle.html`)).text();
@@ -299,6 +300,13 @@ def test_access_restriction_detector(unit_page: tuple[Page, str]) -> None:
               httpStatus: 200,
               html: normalHtml.replace('Retro Cat', 'Retro Robot Toy'),
             }),
+            r404Deleted: detectAccessRestriction({ httpStatus: 404, html: deletedHtml }),
+            r200Deleted: detectAccessRestriction({ httpStatus: 200, html: deletedHtml }),
+            r503Deleted: detectAccessRestriction({ httpStatus: 503, html: deletedHtml }),
+            r404Captcha: detectAccessRestriction({ httpStatus: 404, html: captchaHtml }),
+            rNoticeOnly200: detectAccessRestriction({
+              httpStatus: 200, html: deletedHtml.replace('Page Not Found', 'Amazon.com'),
+            }),
             r404Normal: detectAccessRestriction({ httpStatus: 404, html: '<html><body>Not Found</body></html>' }),
             rCheckpoint: detectAccessRestriction({
               httpStatus: 200, url: 'https://www.amazon.com/checkpoint/continue?token=v1.x', html: '<html></html>',
@@ -308,7 +316,7 @@ def test_access_restriction_detector(unit_page: tuple[Page, str]) -> None:
             }),
           };
         }""",
-        base_url,
+        [base_url, build_not_found_html()],
     )
 
     assert res["r429"]["restricted"] is True and res["r429"]["signal"] == "HTTP_429"
@@ -317,6 +325,11 @@ def test_access_restriction_detector(unit_page: tuple[Page, str]) -> None:
     assert res["rCaptcha200"]["restricted"] is True
     assert res["rNormalWithRobotWord"]["restricted"] is False
     assert res["r404Normal"]["restricted"] is False
+    # A deleted product: Amazon's 404 page carries its notice to robots, and is no block (1.3.3).
+    assert res["r404Deleted"]["restricted"] is False and res["r200Deleted"]["restricted"] is False
+    assert res["r503Deleted"]["restricted"] is True
+    assert res["r404Captcha"]["restricted"] is True
+    assert res["rNoticeOnly200"]["restricted"] is True and res["rNoticeOnly200"]["signal"] == "ROBOT_CHECK"
     assert res["rCheckpoint"]["restricted"] is True and res["rCheckpoint"]["signal"] == "CAPTCHA_PAGE"
     assert res["rCheckpointWordInSearch"]["restricted"] is False
 

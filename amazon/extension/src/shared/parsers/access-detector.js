@@ -15,9 +15,15 @@ const CAPTCHA_MARKERS = [
 const ROBOT_MARKERS = [
   'sorry, we just need to make sure you\'re not a robot',
   'not a robot',
+];
+
+/**
+ * Amazon's notice to robots, in an HTML comment. Block pages carry it, but so does the plain "Page Not Found" page of a
+ * deleted product (2026-12-29, B0BPYQCGZN: HTTP 404), where it says nothing about a block.
+ */
+const AUTOMATION_NOTICE_MARKERS = [
   'api-services-support@amazon.com',
   'automated access to amazon data',
-  'to discuss automated access to amazon data please contact',
 ];
 
 const ACCESS_DENIED_MARKERS = [
@@ -134,7 +140,9 @@ export function detectAccessRestriction({
       }
     }
 
-    for (const marker of ROBOT_MARKERS) {
+    const isMissingPage = httpStatus === 404 || titleText.trim() === 'page not found';
+    const robotMarkers = isMissingPage ? ROBOT_MARKERS : [...ROBOT_MARKERS, ...AUTOMATION_NOTICE_MARKERS];
+    for (const marker of robotMarkers) {
       if (sampleText.includes(marker)) {
         return {
           restricted: true,

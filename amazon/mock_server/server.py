@@ -20,6 +20,7 @@ from mock_server.fixtures_gen import (
     build_bestsellers_category_html,
     build_captcha_html,
     build_dog_503_html,
+    build_not_found_html,
     build_product_detail_html,
     build_search_page_html,
 )
@@ -273,7 +274,7 @@ async def product_detail(request: Request, asin: str, ref_slug: str = "") -> HTM
         # 4. 404 deleted product simulation
         if asin in STATE.not_found_asins:
             STATE.record_status(404)
-            return HTMLResponse("<html><head><title>Page Not Found</title></head><body>404 Not Found</body></html>", status_code=404)
+            return HTMLResponse(build_not_found_html(), status_code=404)
 
         base = _base_url(request)
         cache_key = (asin, STATE.detail_payload_kb, base)

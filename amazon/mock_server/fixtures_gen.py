@@ -576,6 +576,25 @@ def build_captcha_html() -> str:
 </html>"""
 
 
+def build_not_found_html() -> str:
+    """The page of a deleted product as amazon.com sent it on 2026-12-29 (HTTP 404): no CAPTCHA, but the notice to robots."""
+    return """<!DOCTYPE html>
+<!--
+        To discuss automated access to Amazon data please contact api-services-support@amazon.com.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>
+      Page Not Found
+    </title></head>
+<body>
+  <a href="/ref=cs_404_logo"><img src="/images/G/01/error/logo.png" alt="Amazon"></a>
+  <form action="/s" accept-charset="utf-8"><input name="k" placeholder="Search"><input type="submit" value="Go"></form>
+  <div><img src="/images/G/01/error/title.png" alt="Sorry! We couldn't find that page. Try searching or go to Amazon's home page."></div>
+  <a href="/dogsofamazon"><img alt="Dogs of Amazon" src="/images/G/01/error/dog.jpg"></a>
+</body>
+</html>"""
+
+
 def build_dog_503_html() -> str:
     return """<!DOCTYPE html>
 <html lang="en">

@@ -147,6 +147,24 @@ def test_a_captcha_stops_every_request_and_resume_reads_the_rest(ready) -> None:
     assert {d["asin"]: d["detail_status"] for d in _sent(session)} == {asin: "ok" for asin in TARGETS}
 
 
+def test_a_deleted_product_is_no_captcha(ready) -> None:
+    _, panel, mock_url, fake_url = ready
+    gone = TARGETS[3]
+    _mock(mock_url, not_found_asins=[gone])
+    try:
+        assert _rpc(panel, START)["ok"] is True
+        job = _done(panel)["job"]
+    finally:
+        _mock(mock_url, not_found_asins=[])
+    assert (job["status"], job["stopReason"], job["accessLimitCount"]) == ("completed", "ALL_TARGETS_READ", 0)
+    # Asked for once, and the products after it are read.
+    assert _mock(mock_url)["detail_requests"] == 12
+    assert _sync(panel)["status"] == "finalized"
+    (session,) = _fake(fake_url)["sessions"].values()
+    status = {d["asin"]: d["detail_status"] for d in _sent(session)}
+    assert set(status) == set(TARGETS) and [a for a, s in status.items() if s == "not_found"] == [gone]
+
+
 def test_pause_resume_and_stop_keep_and_sync_what_was_read(ready) -> None:
     _, panel, mock_url, fake_url = ready
     _mock(mock_url, detail_delay_min_ms=200, detail_delay_max_ms=200)

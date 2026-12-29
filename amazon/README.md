@@ -1,6 +1,6 @@
 # Amazon Collector V1 (`amazon/`)
 
-Chrome Manifest V3 Extension (`v1.3.2`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
+Chrome Manifest V3 Extension (`v1.3.3`) built under a strict **Data Contract First** architecture for the **Amazon Best Sale** pipeline of [`accnet/merch-research`](https://github.com/accnet/merch-research) (PodTrends).
 
 ---
 
@@ -48,6 +48,7 @@ Chrome Manifest V3 Extension (`v1.3.2`) built under a strict **Data Contract Fir
 - **Count and progress of Update BSR (1.3.0).** Choosing it shows how many products are due (MAIN / New Arrivals), an estimated duration and the time of the list, with a warning when the list is not of today; this asks Merch Research only. During the run two bars show what was read from Amazon (pace, time left) and what Merch Research confirmed. With automatic sync on, readings are sent every 100 products and when the run has to wait; the session is finalized once, at the end.
 - **Pages without a BSR (1.3.1).** After a CAPTCHA Amazon may keep answering with product pages that leave the Best Sellers Rank out. When 25 products in a row come without one, the BSR update pauses, says so, and puts these products at the end of the queue; *Resume* reads them again. Readings without a BSR are not sent before a later product had one or the run ended.
 - **Slower BSR update (1.3.2).** On 2026-12-28 Amazon left the rank out after 3 to 5 minutes at 74 products a minute, first on some pages only. A BSR update now starts with 1 worker and pauses 1.5–3 s between products (its worker count is not saved for other runs). Products of Best Sellers MAIN nearly always have a BSR: one without it is read again at the end, and 5 among the last 20 pause the run.
+- **A deleted product is no CAPTCHA (1.3.3).** Amazon's "Page Not Found" page (HTTP 404) carries the same hidden notice to robots as its block pages, so 1.3.2 paused at a deleted product, and *Resume* met it again. It is now stored as `not_found` and the run goes on; a CAPTCHA, 403, 429 or 503 pauses as before.
 - **Clear Session** refuses while a preset run is not synced; a second click discards it.
 
 ---
